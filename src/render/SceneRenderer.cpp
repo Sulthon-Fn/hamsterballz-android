@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 #if defined(HAMSTERBALL_HAS_LIBPNG)
 #include <png.h>
@@ -411,6 +412,94 @@ bool SceneRenderer::upload_mesh_model(const hb::core::MeshModel& model,
     gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
     gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
     return !out_gpu.sub_objects.empty();
+}
+
+bool SceneRenderer::upload_meshworld_as_model(const hb::core::MeshWorld& world,
+                                              GpuMeshModel& out_gpu,
+                                              std::string& error_out) {
+    if (!initialized_) {
+        error_out = "SceneRenderer not initialized";
+        return false;
+    }
+    destroy_mesh_model(out_gpu);
+
+    constexpr GLsizei stride = static_cast<GLsizei>(sizeof(hb::core::MeshVertex));
+    for (const auto& geom : world.geoms) {
+        if (geom.flags.no_render || geom.indices.empty()) {
+            continue;
+        }
+
+        std::vector<hb::core::MeshVertex> local_verts;
+        std::vector<uint32_t> local_indices;
+        local_indices.reserve(geom.indices.size());
+        std::unordered_map<uint32_t, uint32_t> remap;
+        remap.reserve(geom.indices.size());
+
+        bool valid_geom = true;
+        for (uint32_t src_idx : geom.indices) {
+            if (src_idx >= world.vertices.size()) {
+                valid_geom = false;
+                break;
+            }
+            auto it = remap.find(src_idx);
+            if (it == remap.end()) {
+                const auto dst_idx = static_cast<uint32_t>(local_verts.size());
+                local_verts.push_back(world.vertices[src_idx]);
+                remap.emplace(src_idx, dst_idx);
+                local_indices.push_back(dst_idx);
+            } else {
+                local_indices.push_back(it->second);
+            }
+        }
+        if (!valid_geom || local_verts.empty() || local_indices.empty()) {
+            continue;
+        }
+
+        GpuMeshSubObject sub;
+        sub.material = geom.material;
+        sub.texture_id = (geom.material.has_texture && !geom.material.texture_filename.empty())
+                             ? textures_.get_or_load(geom.material.texture_filename)
+                             : textures_.white_texture();
+
+        gl_.GenVertexArrays(1, &sub.vao);
+        gl_.BindVertexArray(sub.vao);
+
+        gl_.GenBuffers(1, &sub.vbo);
+        gl_.BindBuffer(GL_ARRAY_BUFFER, sub.vbo);
+        gl_.BufferData(GL_ARRAY_BUFFER,
+                       static_cast<GLsizeiptr>(local_verts.size() * sizeof(hb::core::MeshVertex)),
+                       local_verts.data(),
+                       GL_STATIC_DRAW);
+
+        gl_.GenBuffers(1, &sub.ebo);
+        gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, sub.ebo);
+        gl_.BufferData(GL_ELEMENT_ARRAY_BUFFER,
+                       static_cast<GLsizeiptr>(local_indices.size() * sizeof(uint32_t)),
+                       local_indices.data(),
+                       GL_STATIC_DRAW);
+        sub.index_count = static_cast<GLsizei>(local_indices.size());
+
+        gl_.EnableVertexAttribArray(0);
+        gl_.VertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride,
+                                reinterpret_cast<const void*>(offsetof(hb::core::MeshVertex, x)));
+        gl_.EnableVertexAttribArray(1);
+        gl_.VertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, stride,
+                                reinterpret_cast<const void*>(offsetof(hb::core::MeshVertex, nx)));
+        gl_.EnableVertexAttribArray(2);
+        gl_.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
+                                reinterpret_cast<const void*>(offsetof(hb::core::MeshVertex, u)));
+
+        gl_.BindVertexArray(0);
+        out_gpu.sub_objects.push_back(sub);
+    }
+
+    gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
+    gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    if (out_gpu.sub_objects.empty()) {
+        error_out = "Prefab MeshWorld had no renderable geometry";
+        return false;
+    }
+    return true;
 }
 
 void SceneRenderer::destroy_mesh_model(GpuMeshModel& gpu) {

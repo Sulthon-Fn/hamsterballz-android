@@ -1,4 +1,5 @@
 #include "game/RaceController.hpp"
+#include "game/DynamicWorld.hpp"
 
 #include <algorithm>
 
@@ -80,7 +81,8 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
                                 const hb::physics::CollisionWorld& world,
                                 const hb::math::Vec3& input_dir,
                                 float input_mag,
-                                std::vector<GameEvent>* out_events) {
+                                std::vector<GameEvent>* out_events,
+                                DynamicWorld* dynamic_world) {
     if (banner_ticks_ > 0) {
         --banner_ticks_;
         if (banner_ticks_ == 0) {
@@ -107,11 +109,24 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
         ball.prev_position = spawn_pos_;
         ball.display_pos = spawn_pos_;
 
+        if (dynamic_world != nullptr) {
+            dynamic_world->step_idle();
+        }
+
         --countdown_ticks_;
         if (countdown_ticks_ <= 0) {
             countdown_ticks_ = 0;
             phase_ = RacePhase::Racing;
             go_banner_ticks_ = kGoBannerTicks;
+        }
+        return;
+    }
+
+    if (phase_ == RacePhase::GoalReached) {
+        ball.hamster_frame = hb::physics::HamsterAnimFrame::Victory;
+        ball.victory_anim_time += hb::physics::BallState::kFixedDt;
+        if (dynamic_world != nullptr) {
+            dynamic_world->step_idle();
         }
         return;
     }
@@ -134,6 +149,11 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
     scratch_game_events_.clear();
     EventDispatcher::translate(scratch_phys_events_, ball, scratch_game_events_);
 
+    int32_t bonus_ticks = 0;
+    if (dynamic_world != nullptr) {
+        dynamic_world->step_fixed(ball, world, bonus_ticks, &scratch_game_events_);
+    }
+
     for (const auto& ge : scratch_game_events_) {
         if (!ge.message.empty() && ge.kind != GameEvent::Kind::WallBounce) {
             set_banner(ge.message);
@@ -144,7 +164,7 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
     }
 
     ++elapsed_ticks_;
-    remaining_ticks_ = std::max<int32_t>(0, remaining_ticks_ - 1);
+    remaining_ticks_ = std::max<int32_t>(0, remaining_ticks_ - 1) + bonus_ticks;
 
     if (ball.goal_reached) {
         phase_ = RacePhase::GoalReached;

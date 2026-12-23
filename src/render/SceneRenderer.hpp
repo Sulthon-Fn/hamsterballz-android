@@ -72,6 +72,9 @@ public:
     [[nodiscard]] bool upload_mesh_model(const hb::core::MeshModel& model,
                                          GpuMeshModel& out_gpu,
                                          std::string& error_out);
+    [[nodiscard]] bool upload_meshworld_as_model(const hb::core::MeshWorld& world,
+                                                 GpuMeshModel& out_gpu,
+                                                 std::string& error_out);
     void destroy_mesh_model(GpuMeshModel& gpu);
 
     void render(const CameraView& camera,

@@ -1,0 +1,960 @@
+#include "game/DynamicWorld.hpp"
+#include "game/TagParser.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <cstdlib>
+#include <unordered_set>
+
+namespace hb::game {
+
+namespace {
+
+constexpr float kDt = hb::physics::BallState::kFixedDt;  // 0.01s @ 100 Hz
+
+std::string to_upper(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+bool starts_with(std::string_view s, std::string_view prefix) {
+    return s.size() >= prefix.size() && s.substr(0, prefix.size()) == prefix;
+}
+
+bool contains(std::string_view s, std::string_view needle) {
+    return s.find(needle) != std::string_view::npos;
+}
+
+float lerp_angle(float a, float b, float t) {
+    return a + (b - a) * t;
+}
+
+bool is_finite_vec(const hb::math::Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+std::optional<float> parse_float_tag(const std::vector<TagNode>& tags, std::string_view name) {
+    if (const auto val = TagParser::find_child_value(tags, name)) {
+        char* end = nullptr;
+        const float parsed = std::strtof(val->c_str(), &end);
+        if (end != val->c_str() && std::isfinite(parsed)) {
+            return parsed;
+        }
+    }
+    return std::nullopt;
+}
+
+int parse_trailing_digit(std::string_view upper_name, std::string_view prefix, int fallback = 1) {
+    if (upper_name.size() <= prefix.size()) {
+        return fallback;
+    }
+    const char ch = upper_name[prefix.size()];
+    if (ch >= '1' && ch <= '9') {
+        return ch - '0';
+    }
+    return fallback;
+}
+
+std::vector<hb::math::Vec3> find_spline_points(const hb::core::MeshWorld& world,
+                                               std::string_view name_upper) {
+    for (const auto& sp : world.splines) {
+        if (to_upper(sp.name) == name_upper) {
+            std::vector<hb::math::Vec3> pts;
+            pts.reserve(sp.points.size());
+            for (const auto& p : sp.points) {
+                pts.emplace_back(p);
+            }
+            return pts;
+        }
+    }
+    return {};
+}
+
+hb::math::Mat4 base_rotation_matrix(const hb::math::Vec3& rot_rad) {
+    return hb::math::Mat4::rotate_y(rot_rad.y) *
+           hb::math::Mat4::rotate_x(rot_rad.x) *
+           hb::math::Mat4::rotate_z(rot_rad.z);
+}
+
+bool is_ignored_marker(std::string_view upper_name) {
+    static constexpr std::string_view kIgnoredPrefixes[] = {
+        "START",
+        "SAFESPOT",
+        "SAFEPOS",
+        "FLAG",
+        "JUMPPIPE",
+        "PIPERANDOM",
+        "SHRINKCENTER",
+        "HAMMERAREA",
+        "HAMMERSAFESMACK",
+        "LAUNCHPOINT",
+        "EXPLODEHELPER",
+        "NOTHING",
+        "BIGNOTHING",
+        "BRANCH",
+        "VAC-",
+        "SIGN-",
+        "CAMERA",
+    };
+    for (const std::string_view p : kIgnoredPrefixes) {
+        if (starts_with(upper_name, p)) {
+            return true;
+        }
+    }
+    if (contains(upper_name, "-BREAK")) {
+        return true;
+    }
+    return false;
+}
+
+void push_event(std::vector<GameEvent>* out_events,
+                GameEvent::Kind kind,
+                std::string message,
+                int32_t score_delta,
+                const hb::math::Vec3& pos) {
+    if (out_events != nullptr) {
+        out_events->push_back(GameEvent{kind, std::move(message), score_delta, pos});
+    }
+}
+
+void apply_radial_knockback(hb::physics::BallState& ball,
+                            const hb::math::Vec3& center,
+                            float push_speed,
+                            float up_boost,
+                            bool dizzy_bump) {
+    hb::math::Vec3 dir = ball.position - center;
+    dir.y = 0.0f;
+    if (dir.length_sq() < 1e-4f) {
+        dir = {1.0f, 0.0f, 0.0f};
+    } else {
+        dir = dir.normalized();
+    }
+    ball.velocity.x += dir.x * push_speed;
+    ball.velocity.z += dir.z * push_speed;
+    if (up_boost > 0.0f) {
+        ball.velocity.y = std::max(ball.velocity.y, up_boost);
+    }
+    if (dizzy_bump && ball.dizzy_immunity_timer == 0 && !ball.is_shrunk) {
+        ball.impact_count = std::max(ball.impact_count, 35);
+    }
+}
+
+}  // namespace
+
+void DynamicWorld::clear() {
+    initial_entities_.clear();
+    entities_.clear();
+}
+
+void DynamicWorld::reset() {
+    entities_ = initial_entities_;
+}
+
+size_t DynamicWorld::count_kind(DynamicEntityKind kind) const noexcept {
+    size_t n = 0;
+    for (const auto& e : entities_) {
+        if (e.kind == kind) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+std::vector<std::string> DynamicWorld::unique_asset_paths() const {
+    std::unordered_set<std::string> seen;
+    std::vector<std::string> out;
+    auto push = [&](const std::string& p) {
+        if (!p.empty() && seen.insert(p).second) {
+            out.push_back(p);
+        }
+    };
+    for (const auto& e : initial_entities_) {
+        push(e.primary_asset);
+        push(e.secondary_asset);
+    }
+    return out;
+}
+
+void DynamicWorld::clamp_vec_finite(hb::math::Vec3& v, float max_len) {
+    if (!is_finite_vec(v)) {
+        v = {};
+        return;
+    }
+    const float len_sq = v.length_sq();
+    if (len_sq > max_len * max_len && len_sq > 1e-8f) {
+        v *= (max_len / std::sqrt(len_sq));
+    }
+}
+
+void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
+                                        std::string_view level_stem) {
+    clear();
+    const std::string stem_upper = to_upper(level_stem);
+
+    int tarbubble_idx = 0;
+    int entity_idx = 0;
+
+    for (const auto& rp : world.ref_points) {
+        const std::string upper_name = to_upper(rp.name);
+        if (upper_name.empty()) {
+            continue;
+        }
+
+        const auto tags = TagParser::parse_tags(rp.name);
+        std::string match_name = upper_name;
+        if (const auto ent_tag = TagParser::find_child_value(tags, "ENTITY")) {
+            match_name = to_upper(*ent_tag);
+        } else if (is_ignored_marker(upper_name)) {
+            continue;
+        }
+
+        // Trim whitespace/tag suffix to inspect primary prefix cleanly.
+        DynamicEntity e;
+        e.name = rp.name;
+        e.home_pos = hb::math::Vec3(rp.position);
+        e.position = e.home_pos;
+        e.prev_position = e.home_pos;
+        e.base_rot_rad = {
+            rp.rotation.x * hb::math::kDegToRad,
+            rp.rotation.y * hb::math::kDegToRad,
+            rp.rotation.z * hb::math::kDegToRad,
+        };
+        e.phase = static_cast<float>(entity_idx) * 0.65f;
+
+        if (!is_finite_vec(e.home_pos) || !is_finite_vec(e.base_rot_rad)) {
+            continue;
+        }
+
+        bool matched = true;
+
+        if (starts_with(match_name, "BADBALL")) {
+            e.kind = DynamicEntityKind::BadBall;
+            e.primary_asset = "Meshes/8Ball.MESH";
+            e.radius = hb::physics::BallState::kEightBallRadius;
+            e.scale = e.radius / 25.0f;  // 8Ball.MESH base radius is ~25 units
+            if (auto c = parse_float_tag(tags, "CHASE")) {
+                e.param_chase = *c;
+            }
+            if (auto h = parse_float_tag(tags, "HOME")) {
+                e.param_home = *h;
+            }
+        } else if (starts_with(match_name, "MOUSETRAP")) {
+            e.kind = DynamicEntityKind::MouseTrap;
+            e.primary_asset = "Levels/MouseTrap.MESHWORLD";
+            e.radius = 42.0f;
+        } else if (starts_with(match_name, "DRAWBRIDGE")) {
+            e.kind = DynamicEntityKind::Bridge;
+            e.primary_asset = "Levels/Level4-Drawbridge.MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "BBRIDGE1")) {
+            e.kind = DynamicEntityKind::Bridge;
+            e.primary_asset = "Levels/Level10-Bridge1.MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "BBRIDGE2")) {
+            e.kind = DynamicEntityKind::Bridge;
+            e.primary_asset = "Levels/Level10-Bridge2.MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "BRIDGE")) {
+            e.kind = DynamicEntityKind::Bridge;
+            e.primary_asset = (stem_upper == "LEVEL5")
+                                  ? "Levels/Level5-Bridge.MESHWORLD"
+                                  : "Levels/Level2-Bridge.MESHWORLD";
+            e.radius = 90.0f;
+            if (contains(upper_name, "NEG")) {
+                e.direction_sign = -1.0f;
+            }
+        } else if (starts_with(match_name, "TIPPER")) {
+            e.kind = DynamicEntityKind::Tipper;
+            e.primary_asset = "Levels/Level3-Tipper.MESHWORLD";
+            e.radius = 95.0f;
+        } else if (starts_with(match_name, "WATERWHEEL")) {
+            e.kind = DynamicEntityKind::WaterWheel;
+            e.primary_asset = "Levels/Level3-WaterWheel.MESHWORLD";
+            e.radius = 120.0f;
+        } else if (starts_with(match_name, "SWIRL")) {
+            e.kind = DynamicEntityKind::Swirl;
+            e.primary_asset = "Levels/Level3-Swirl.MESHWORLD";
+            e.radius = 150.0f;
+        } else if (starts_with(match_name, "GLUEBIE")) {
+            e.kind = DynamicEntityKind::Gluebie;
+            e.primary_asset = "Levels/Level3-Gluebie.MESHWORLD";
+            e.radius = 45.0f;
+        } else if (starts_with(match_name, "TARBUBBLE")) {
+            e.kind = DynamicEntityKind::TarBubble;
+            e.primary_asset = "Meshes/TarBubble.MESH";
+            e.radius = 20.0f;
+            e.scale = 0.22f;
+            e.phase = static_cast<float>(tarbubble_idx++) * 0.85f;
+        } else if (starts_with(match_name, "CATAPULT")) {
+            e.kind = DynamicEntityKind::Catapult;
+            e.primary_asset = "Levels/Level4-Catapult.MESHWORLD";
+            e.radius = 52.0f;
+        } else if (starts_with(match_name, "MACE")) {
+            e.kind = DynamicEntityKind::Mace;
+            e.primary_asset = "Levels/Level4-Mace.MESHWORLD";
+            e.radius = 55.0f;
+        } else if (starts_with(match_name, "WINDMILL")) {
+            e.kind = DynamicEntityKind::Windmill;
+            e.primary_asset = "Levels/Level4-Windmill.MESHWORLD";
+            e.radius = 85.0f;
+        } else if (starts_with(match_name, "TRAPDOOR")) {
+            e.kind = DynamicEntityKind::Trapdoor;
+            e.primary_asset = (stem_upper == "LEVEL9")
+                                  ? "Levels/Level9-TrapDoor.MESHWORLD"
+                                  : "Levels/Level4-Trapdoor1.MESHWORLD";
+            e.radius = 75.0f;
+        } else if (starts_with(match_name, "CHOMPER")) {
+            e.kind = DynamicEntityKind::Chomper;
+            e.primary_asset = "Meshes/Chomper.MESH";
+            e.radius = 58.0f;
+        } else if (starts_with(match_name, "LIFTER")) {
+            e.kind = DynamicEntityKind::Lifter;
+            e.primary_asset = (stem_upper == "LEVEL6" || stem_upper == "LEVELIMPOSSIBLE")
+                                  ? "Levels/Level6-Lifter.MESHWORLD"
+                                  : "Levels/LevelUp-Lifter.MESHWORLD";
+            e.radius = 75.0f;
+        } else if (starts_with(match_name, "SPEEDCYLINDER")) {
+            e.kind = DynamicEntityKind::SpeedCylinder;
+            e.primary_asset = "Levels/LevelUp-SpeedCylinder.MESHWORLD";
+            e.radius = 65.0f;
+        } else if (starts_with(match_name, "TIMEBUTTON")) {
+            e.kind = DynamicEntityKind::TimeButton;
+            e.primary_asset = "Levels/LevelUp-Button.MESHWORLD";
+            e.radius = 38.0f;
+        } else if (starts_with(match_name, "FAN")) {
+            e.kind = DynamicEntityKind::Fan;
+            e.primary_asset = "Meshes/FanBody.MESH";
+            e.secondary_asset = "Meshes/Fanblades.MESH";
+            e.radius = 70.0f;
+            e.flag_slow = contains(upper_name, "SLOW");
+            e.flag_super = contains(upper_name, "SUPER");
+            e.flag_up = contains(upper_name, "UP");
+        } else if (starts_with(match_name, "SAWBLADE") || starts_with(match_name, "SAW")) {
+            e.kind = DynamicEntityKind::Sawblade;
+            e.primary_asset = (stem_upper == "LEVEL8")
+                                  ? "Levels/Level8-Saw.MESHWORLD"
+                                  : "Meshes/Sawblade.MESH";
+            e.radius = 72.0f;
+        } else if (starts_with(match_name, "BONK")) {
+            e.kind = DynamicEntityKind::Bonk;
+            e.primary_asset = "Levels/Level5-Bonk.MESHWORLD";
+            e.radius = 55.0f;
+        } else if (starts_with(match_name, "BELL")) {
+            e.kind = DynamicEntityKind::Bell;
+            e.primary_asset = "Meshes/Bell.MESH";
+            e.radius = 36.0f;
+        } else if (starts_with(match_name, "JUDGE")) {
+            e.kind = DynamicEntityKind::Judge;
+            e.primary_asset = "Meshes/HammyJudge.MESH";
+            e.radius = 35.0f;
+        } else if (starts_with(match_name, "GLASSBONUS") || starts_with(match_name, "SMASHER")) {
+            e.kind = DynamicEntityKind::GlassBonus;
+            e.primary_asset = "Meshes/GlassBonus.MESH";
+            e.secondary_asset = "Meshes/GlassBonus-Smashed.MESH";
+            e.radius = 45.0f;
+        } else if (starts_with(match_name, "SECRETUNLOCK")) {
+            e.kind = DynamicEntityKind::SecretUnlock;
+            e.primary_asset = "Levels/Secret-Unlock.MESHWORLD";
+            e.radius = 36.0f;
+        } else if (starts_with(match_name, "SECRET")) {
+            e.kind = DynamicEntityKind::Secret;
+            e.primary_asset = "Levels/Secret.MESHWORLD";
+            e.radius = 36.0f;
+        } else if (starts_with(match_name, "SPINNY")) {
+            e.kind = DynamicEntityKind::Spinny;
+            e.primary_asset = "Levels/Level8-Spinny.MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "BLOCKDAWG")) {
+            e.kind = DynamicEntityKind::BlockDawg;
+            const bool is_two = starts_with(match_name, "BLOCKDAWG2");
+            e.primary_asset = is_two ? "Levels/Level8-Blockdawg2.MESHWORLD"
+                                     : "Levels/Level8-Blockdawg1.MESHWORLD";
+            e.path_points = find_spline_points(world, is_two ? "DAWGPATH2" : "DAWGPATH1");
+            e.radius = 52.0f;
+        } else if (starts_with(match_name, "WOBBLY")) {
+            e.kind = DynamicEntityKind::Wobbly;
+            const int idx = std::clamp(parse_trailing_digit(match_name, "WOBBLY", 1), 1, 8);
+            e.primary_asset = "Levels/Level7-Wobbly" + std::to_string(idx) + ".MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "WAVY")) {
+            e.kind = DynamicEntityKind::Wavy;
+            e.primary_asset = "Levels/Level7-Wavy1.MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "DFLOOR")) {
+            e.kind = DynamicEntityKind::DFloor;
+            const int idx = std::clamp(parse_trailing_digit(match_name, "DFLOOR", 1), 1, 4);
+            e.primary_asset = "Levels/LevelDark-DFloor" + std::to_string(idx) + ".MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "TRODE")) {
+            e.kind = DynamicEntityKind::Trode;
+            e.primary_asset = "Levels/LevelDark-Trode.MESHWORLD";
+            e.radius = 45.0f;
+        } else if (starts_with(match_name, "POPCYLINDER")) {
+            e.kind = DynamicEntityKind::PopCylinder;
+            e.primary_asset = "Levels/Level9-PopCylinder1.MESHWORLD";
+            e.radius = 45.0f;
+        } else if (starts_with(match_name, "PILLAR")) {
+            e.kind = DynamicEntityKind::SkyPillar;
+            e.primary_asset = "Meshes/SkyPillar.MESH";
+            e.radius = 35.0f;
+        } else if (starts_with(match_name, "BIGGEAR")) {
+            e.kind = DynamicEntityKind::BigGear;
+            e.primary_asset = "Levels/LevelImpossible-BigGear.MESHWORLD";
+            e.scale = 0.5f;  // Per factory_objects_comprehensive.md (0x3F000000 = 0.5f)
+            e.radius = 110.0f;
+        } else if (starts_with(match_name, "GEAR")) {
+            e.kind = DynamicEntityKind::Gear;
+            e.primary_asset = "Levels/LevelImpossible-Gear.MESHWORLD";
+            e.radius = 85.0f;
+        } else if (starts_with(match_name, "ROTATOR")) {
+            e.kind = DynamicEntityKind::Rotator;
+            e.primary_asset = "Levels/LevelImpossible-Rotator.MESHWORLD";
+            e.direction_sign = ((entity_idx & 1) == 0) ? 1.0f : -1.0f;
+            e.radius = 95.0f;
+        } else if (starts_with(match_name, "PENDULUM")) {
+            e.kind = DynamicEntityKind::Pendulum;
+            e.primary_asset = "Levels/LevelImpossible-Pendulum.MESHWORLD";
+            e.radius = 65.0f;
+        } else if (starts_with(match_name, "LOOPER")) {
+            e.kind = DynamicEntityKind::Looper;
+            e.primary_asset = "Levels/LevelImpossible-Looper.MESHWORLD";
+            e.radius = 110.0f;
+        } else {
+            matched = false;
+        }
+
+        if (matched) {
+            initial_entities_.push_back(std::move(e));
+            ++entity_idx;
+        }
+    }
+
+    entities_ = initial_entities_;
+}
+
+void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
+    e.prev_position = e.position;
+    e.prev_anim_angle = e.anim_angle;
+    if (e.cooldown_ticks > 0) {
+        --e.cooldown_ticks;
+    }
+    if (e.action_ticks > 0) {
+        --e.action_ticks;
+    }
+    e.phase += kDt;
+
+    switch (e.kind) {
+        case DynamicEntityKind::Fan: {
+            const float spin = e.flag_slow ? 0.12f : (e.flag_super ? 0.36f : 0.24f);
+            e.anim_angle += spin;
+            break;
+        }
+        case DynamicEntityKind::SpeedCylinder:
+            e.anim_angle += 0.14f;
+            break;
+        case DynamicEntityKind::Secret:
+        case DynamicEntityKind::SecretUnlock:
+            e.anim_angle += 0.045f;
+            e.position.y = e.home_pos.y + std::sin(e.phase * 3.0f) * 8.0f;
+            break;
+        case DynamicEntityKind::GlassBonus:
+            if (!e.consumed) {
+                e.anim_angle += 0.03f;
+                e.position.y = e.home_pos.y + std::sin(e.phase * 2.5f) * 5.0f;
+            }
+            break;
+        case DynamicEntityKind::TarBubble:
+            e.scale = 0.14f + 0.14f * (0.5f + 0.5f * std::sin(e.phase * 3.2f));
+            break;
+        case DynamicEntityKind::Lifter:
+            e.position.y = e.home_pos.y + std::sin(e.phase * 1.2f) * 90.0f;
+            break;
+        case DynamicEntityKind::WaterWheel:
+            e.anim_angle += 0.018f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Swirl:
+            e.anim_angle += 0.025f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Spinny:
+            e.anim_angle += 0.022f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Gluebie:
+            e.position.y = e.home_pos.y + std::sin(e.phase * 2.2f) * 6.0f;
+            e.anim_angle += 0.015f;
+            break;
+        case DynamicEntityKind::Chomper:
+            e.anim_angle = std::sin(e.phase * 3.6f) * 0.45f;
+            break;
+        case DynamicEntityKind::Mace:
+            e.anim_angle = std::sin(e.phase * 2.1f) * 0.85f;
+            break;
+        case DynamicEntityKind::Windmill:
+            e.anim_angle += 0.028f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Sawblade:
+            e.anim_angle += 0.18f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Bonk:
+            e.anim_angle = std::sin(e.phase * 2.6f) * 0.70f;
+            break;
+        case DynamicEntityKind::Bell:
+            if (e.action_ticks > 0) {
+                const float decay = static_cast<float>(e.action_ticks) / 60.0f;
+                e.anim_angle = std::sin(e.phase * 14.0f) * 0.55f * decay;
+            } else {
+                e.anim_angle *= 0.92f;
+            }
+            break;
+        case DynamicEntityKind::MouseTrap:
+        case DynamicEntityKind::Catapult:
+            if (e.action_ticks > 0) {
+                const float t = static_cast<float>(e.action_ticks) / 30.0f;
+                e.anim_angle = std::sin(t * hb::math::kPi) * 0.95f;
+            } else {
+                e.anim_angle *= 0.85f;
+            }
+            break;
+        case DynamicEntityKind::PopCylinder: {
+            const float wave = std::sin(e.phase * 2.4f);
+            e.position.y = e.home_pos.y + std::max(0.0f, wave) * 48.0f;
+            break;
+        }
+        case DynamicEntityKind::Gear:
+        case DynamicEntityKind::BigGear:
+            e.anim_angle += 0.020f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Rotator:
+            e.anim_angle += 0.024f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Pendulum:
+            e.anim_angle = std::sin(e.phase * 1.9f) * 0.90f;
+            break;
+        case DynamicEntityKind::Tipper:
+            e.anim_angle = std::sin(e.phase * 1.4f) * 0.25f;
+            break;
+        case DynamicEntityKind::Bridge:
+            e.anim_angle += 0.012f * e.direction_sign;
+            break;
+        case DynamicEntityKind::Trapdoor:
+            e.anim_angle = std::max(0.0f, std::sin(e.phase * 1.2f) - 0.35f) * 1.1f;
+            break;
+        case DynamicEntityKind::Wobbly:
+            e.anim_angle = std::sin(e.phase * 2.0f) * 0.16f;
+            break;
+        case DynamicEntityKind::Wavy:
+            e.position.y = e.home_pos.y + std::sin(e.phase * 2.4f) * 14.0f;
+            break;
+        case DynamicEntityKind::BlockDawg:
+            if (e.path_points.size() >= 2) {
+                e.path_t += kDt * 0.35f * e.path_dir;
+                if (e.path_t >= 1.0f) {
+                    e.path_t = 1.0f;
+                    e.path_dir = -1.0f;
+                } else if (e.path_t <= 0.0f) {
+                    e.path_t = 0.0f;
+                    e.path_dir = 1.0f;
+                }
+                const size_t seg_count = e.path_points.size() - 1;
+                const float scaled = e.path_t * static_cast<float>(seg_count);
+                const size_t idx = std::min(static_cast<size_t>(scaled), seg_count - 1);
+                const float frac = scaled - static_cast<float>(idx);
+                e.position = hb::math::Vec3::lerp(e.path_points[idx], e.path_points[idx + 1], frac);
+            } else {
+                e.position.x = e.home_pos.x + std::sin(e.phase * 1.5f) * 75.0f;
+            }
+            break;
+        case DynamicEntityKind::Trode:
+            e.anim_angle += 0.06f;
+            break;
+        case DynamicEntityKind::Judge:
+            e.position.y = e.home_pos.y + std::sin(e.phase * 2.8f) * 4.0f;
+            break;
+        case DynamicEntityKind::BadBall:
+        case DynamicEntityKind::TimeButton:
+        case DynamicEntityKind::DFloor:
+        case DynamicEntityKind::SkyPillar:
+        case DynamicEntityKind::Looper:
+            break;
+    }
+
+    if (e.anim_angle > hb::math::kPi * 200.0f || e.anim_angle < -hb::math::kPi * 200.0f) {
+        e.anim_angle = std::fmod(e.anim_angle, hb::math::kPi * 2.0f);
+        e.prev_anim_angle = e.anim_angle;
+    }
+    e.velocity = e.position - e.prev_position;
+    clamp_vec_finite(e.position, 50000.0f);
+    clamp_vec_finite(e.velocity, 50.0f);
+}
+
+void DynamicWorld::step_idle() {
+    for (auto& e : entities_) {
+        if (!e.active) {
+            continue;
+        }
+        step_kinematic_only(e);
+    }
+}
+
+void DynamicWorld::step_fixed(hb::physics::BallState& ball,
+                              const hb::physics::CollisionWorld& /*world*/,
+                              int32_t& out_bonus_ticks,
+                              std::vector<GameEvent>* out_events) {
+    out_bonus_ticks = 0;
+    const bool ball_interactable = !ball.needs_respawn && !ball.goal_reached;
+
+    for (auto& e : entities_) {
+        if (!e.active) {
+            continue;
+        }
+
+        if (e.kind == DynamicEntityKind::BadBall) {
+            e.prev_position = e.position;
+            e.prev_anim_angle = e.anim_angle;
+            if (e.cooldown_ticks > 0) {
+                --e.cooldown_ticks;
+            }
+            e.phase += kDt;
+
+            hb::math::Vec3 to_ball = ball.position - e.position;
+            to_ball.y = 0.0f;
+            hb::math::Vec3 to_home = e.home_pos - e.position;
+            to_home.y = 0.0f;
+            const float dist_ball = to_ball.length();
+            const float dist_home = to_home.length();
+
+            hb::math::Vec3 desired_dir{0.0f, 0.0f, 0.0f};
+            if (ball_interactable && dist_ball < e.param_chase && dist_home < e.param_home &&
+                dist_ball > 1e-3f) {
+                desired_dir = to_ball * (1.0f / dist_ball);
+            } else if (dist_home > 4.0f) {
+                desired_dir = to_home * (1.0f / dist_home);
+            }
+
+            e.velocity += desired_dir * 0.16f;
+            e.velocity.x *= 0.94f;
+            e.velocity.z *= 0.94f;
+            e.velocity.y = 0.0f;
+            clamp_vec_finite(e.velocity, 3.6f);
+            e.position += e.velocity;
+            e.position.y = e.home_pos.y;
+
+            const float disp_len = e.velocity.length();
+            if (disp_len > 1e-4f && e.radius > 1e-3f) {
+                const hb::math::Vec3 roll_axis = hb::math::Vec3{0.0f, 1.0f, 0.0f}
+                                                     .cross(e.velocity)
+                                                     .normalized();
+                if (roll_axis.length_sq() > 0.5f) {
+                    const hb::math::Quat q_delta =
+                        hb::math::Quat::from_axis_angle(roll_axis, disp_len / e.radius);
+                    e.roll_quat = (q_delta * e.roll_quat).normalized();
+                }
+            }
+
+            if (ball_interactable) {
+                const hb::math::Vec3 delta = ball.position - e.position;
+                const float min_dist = ball.radius + e.radius;
+                const float dist_sq = delta.length_sq();
+                if (dist_sq < min_dist * min_dist) {
+                    const float dist = std::sqrt(std::max(dist_sq, 1e-6f));
+                    const hb::math::Vec3 n =
+                        (dist > 1e-3f) ? (delta * (1.0f / dist)) : hb::math::Vec3{1.0f, 0.0f, 0.0f};
+                    const float overlap = min_dist - dist;
+                    ball.position += n * (overlap * 0.65f);
+                    e.position -= n * (overlap * 0.35f);
+
+                    const hb::math::Vec3 rel_vel = ball.velocity - e.velocity;
+                    const float vn = rel_vel.dot(n);
+                    if (vn < 0.0f) {
+                        const float impulse = -1.85f * vn;
+                        ball.velocity += n * (impulse * 0.70f);
+                        e.velocity -= n * (impulse * 0.30f);
+                    }
+                    // Ensure crisp arcade bump even on slow or same-direction contact
+                    const float post_vn = ball.velocity.dot(n);
+                    if (post_vn < 1.8f) {
+                        ball.velocity += n * (1.8f - post_vn);
+                    }
+                    clamp_vec_finite(ball.velocity, hb::physics::BallState::kDefaultMaxSpeed * 2.4f);
+                    clamp_vec_finite(e.velocity, 5.0f);
+
+                    if (e.cooldown_ticks == 0) {
+                        e.cooldown_ticks = 20;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "8-BALL BUMP!", 0, e.position);
+                    }
+                }
+            }
+            continue;
+        }
+
+        // Standard kinematic motion
+        step_kinematic_only(e);
+
+        if (!ball_interactable) {
+            continue;
+        }
+
+        const hb::math::Vec3 delta = ball.position - e.position;
+        const float dist = delta.length();
+
+        switch (e.kind) {
+            case DynamicEntityKind::Fan: {
+                const hb::math::Vec3 wind_dir = e.flag_up
+                    ? hb::math::Vec3{0.0f, 1.0f, 0.0f}
+                    : hb::math::Mat4::rotate_y(e.base_rot_rad.y)
+                          .transform_point({-1.0f, 0.0f, 0.0f})
+                          .normalized({-1.0f, 0.0f, 0.0f});
+                const float axial = delta.dot(wind_dir);
+                const hb::math::Vec3 radial_vec = delta - wind_dir * axial;
+                if (axial >= -20.0f && axial <= 360.0f && radial_vec.length() <= 110.0f) {
+                    const float strength = e.flag_slow ? 0.045f : (e.flag_super ? 0.15f : 0.08f);
+                    const float falloff = 1.0f - std::clamp(axial / 380.0f, 0.0f, 0.65f);
+                    ball.velocity += wind_dir * (strength * falloff);
+                    if (e.flag_up) {
+                        ball.on_ground = false;
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::SpeedCylinder: {
+                if (dist <= 85.0f) {
+                    const hb::math::Vec3 boost_dir =
+                        hb::math::Mat4::rotate_y(e.base_rot_rad.y)
+                            .transform_point({0.0f, 0.0f, 1.0f})
+                            .normalized({0.0f, 0.0f, 1.0f});
+                    ball.velocity += boost_dir * 0.35f;
+                    const float cap = ball.max_speed * 1.8f;
+                    const float spd = ball.velocity.length();
+                    if (spd > cap && spd > 1e-4f) {
+                        ball.velocity *= (cap / spd);
+                    }
+                    if (e.cooldown_ticks == 0) {
+                        e.cooldown_ticks = 45;
+                        push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position);
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::TimeButton:
+                if (!e.consumed && dist <= 58.0f) {
+                    e.consumed = true;
+                    out_bonus_ticks += 1000;  // +10.0s @ 100 Hz
+                    ball.score += 500;
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "+10s TIME BONUS!", 500, e.position);
+                }
+                break;
+            case DynamicEntityKind::Secret:
+            case DynamicEntityKind::SecretUnlock:
+                if (!e.consumed && dist <= 55.0f) {
+                    e.consumed = true;
+                    ball.score += 1000;
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "SECRET BONUS! +1000", 1000, e.position);
+                }
+                break;
+            case DynamicEntityKind::GlassBonus:
+                if (!e.consumed && dist <= 62.0f) {
+                    e.consumed = true;
+                    ball.score += 500;
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "GLASS BONUS! +500", 500, e.position);
+                }
+                break;
+            case DynamicEntityKind::MouseTrap:
+            case DynamicEntityKind::Catapult:
+                if (e.cooldown_ticks == 0 && dist <= 58.0f) {
+                    e.action_ticks = 30;
+                    e.cooldown_ticks = 80;
+                    ball.velocity.y = std::max(ball.velocity.y, 11.0f);
+                    const hb::math::Vec3 fwd =
+                        hb::math::Mat4::rotate_y(e.base_rot_rad.y)
+                            .transform_point({0.0f, 0.0f, -1.0f})
+                            .normalized({0.0f, 0.0f, -1.0f});
+                    ball.velocity += fwd * 2.5f;
+                    ball.on_ground = false;
+                    push_event(out_events, GameEvent::Kind::JumpPad,
+                               e.kind == DynamicEntityKind::MouseTrap ? "SNAP!" : "LAUNCH!", 0, e.position);
+                }
+                break;
+            case DynamicEntityKind::Bell:
+                if (e.cooldown_ticks == 0 && dist <= 55.0f) {
+                    e.action_ticks = 60;
+                    e.cooldown_ticks = 60;
+                    ball.score += 250;
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "DING! +250", 250, e.position);
+                }
+                break;
+            case DynamicEntityKind::Lifter: {
+                const float horiz = std::hypot(delta.x, delta.z);
+                if (horiz <= 72.0f && delta.y >= -10.0f && delta.y <= ball.radius + 32.0f) {
+                    if (e.velocity.y > 0.0f) {
+                        ball.position.y += e.velocity.y;
+                    }
+                    ball.on_ground = true;
+                }
+                break;
+            }
+            case DynamicEntityKind::WaterWheel:
+            case DynamicEntityKind::Swirl:
+            case DynamicEntityKind::Spinny:
+                if (dist <= e.radius) {
+                    hb::math::Vec3 tangent{-delta.z, 0.0f, delta.x};
+                    if (tangent.length_sq() > 1e-4f) {
+                        tangent = tangent.normalized() * e.direction_sign;
+                        ball.velocity += tangent * 0.06f;
+                    }
+                }
+                break;
+            case DynamicEntityKind::Gluebie:
+                if (dist <= 55.0f) {
+                    ball.velocity.x *= 0.92f;
+                    ball.velocity.z *= 0.92f;
+                }
+                break;
+            case DynamicEntityKind::Chomper:
+            case DynamicEntityKind::Mace:
+            case DynamicEntityKind::Windmill:
+            case DynamicEntityKind::Sawblade:
+            case DynamicEntityKind::Bonk:
+            case DynamicEntityKind::PopCylinder:
+            case DynamicEntityKind::Trode:
+            case DynamicEntityKind::Gear:
+            case DynamicEntityKind::BigGear:
+            case DynamicEntityKind::Rotator:
+            case DynamicEntityKind::Pendulum:
+            case DynamicEntityKind::BlockDawg:
+                if (e.cooldown_ticks == 0 && dist <= (ball.radius + e.radius * 0.65f)) {
+                    e.cooldown_ticks = 30;
+                    const bool is_sharp = (e.kind == DynamicEntityKind::Sawblade ||
+                                           e.kind == DynamicEntityKind::Chomper ||
+                                           e.kind == DynamicEntityKind::Mace);
+                    apply_radial_knockback(ball, e.position, 4.2f, 2.2f, is_sharp);
+                    push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, e.position);
+                }
+                break;
+            case DynamicEntityKind::Judge:
+                e.base_rot_rad.y = std::atan2(ball.position.x - e.position.x,
+                                              ball.position.z - e.position.z);
+                break;
+            default:
+                break;
+        }
+
+        if (!is_finite_vec(ball.velocity)) {
+            ball.velocity = {};
+        }
+    }
+}
+
+void DynamicWorld::collect_render_items(float interp_alpha,
+                                        std::vector<DynamicRenderItem>& out_items) const {
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    for (const auto& e : entities_) {
+        if (!e.active) {
+            continue;
+        }
+        if (e.consumed &&
+            (e.kind == DynamicEntityKind::Secret ||
+             e.kind == DynamicEntityKind::SecretUnlock ||
+             e.kind == DynamicEntityKind::TimeButton)) {
+            continue;
+        }
+
+        const hb::math::Vec3 pos = hb::math::Vec3::lerp(e.prev_position, e.position, t);
+        const float angle = lerp_angle(e.prev_anim_angle, e.anim_angle, t);
+        const hb::math::Mat4 base_m = hb::math::Mat4::translate(pos) * base_rotation_matrix(e.base_rot_rad);
+
+        if (e.kind == DynamicEntityKind::BadBall) {
+            out_items.push_back(DynamicRenderItem{
+                e.primary_asset,
+                hb::math::Mat4::translate(pos) *
+                    hb::math::Mat4::from_quat(e.roll_quat) *
+                    hb::math::Mat4::scale(e.scale),
+                1.0f,
+                false,
+            });
+            continue;
+        }
+
+        if (e.kind == DynamicEntityKind::Fan) {
+            // Static fan housing
+            out_items.push_back(DynamicRenderItem{
+                e.primary_asset,
+                base_m * hb::math::Mat4::scale(e.scale),
+                1.0f,
+                false,
+            });
+            // Spinning fan blades (Fanblades.MESH lies in YZ plane, spins around X)
+            const hb::math::Mat4 blade_rot = e.flag_up
+                ? hb::math::Mat4::rotate_y(angle)
+                : hb::math::Mat4::rotate_x(angle);
+            out_items.push_back(DynamicRenderItem{
+                e.secondary_asset,
+                base_m * blade_rot * hb::math::Mat4::scale(e.scale),
+                1.0f,
+                false,
+            });
+            continue;
+        }
+
+        if (e.kind == DynamicEntityKind::GlassBonus) {
+            const std::string& asset = e.consumed ? e.secondary_asset : e.primary_asset;
+            out_items.push_back(DynamicRenderItem{
+                asset,
+                base_m * hb::math::Mat4::rotate_y(angle) * hb::math::Mat4::scale(e.scale),
+                e.consumed ? 0.85f : 0.78f,
+                !e.consumed,
+            });
+            continue;
+        }
+
+        hb::math::Mat4 anim_rot = hb::math::Mat4::identity();
+        switch (e.kind) {
+            case DynamicEntityKind::SpeedCylinder:
+            case DynamicEntityKind::Sawblade:
+            case DynamicEntityKind::Gear:
+            case DynamicEntityKind::BigGear:
+            case DynamicEntityKind::WaterWheel:
+            case DynamicEntityKind::Windmill:
+                anim_rot = hb::math::Mat4::rotate_x(angle);
+                break;
+            case DynamicEntityKind::Mace:
+            case DynamicEntityKind::Pendulum:
+            case DynamicEntityKind::Bell:
+            case DynamicEntityKind::Bonk:
+                anim_rot = hb::math::Mat4::rotate_z(angle);
+                break;
+            case DynamicEntityKind::Chomper:
+            case DynamicEntityKind::MouseTrap:
+            case DynamicEntityKind::Catapult:
+            case DynamicEntityKind::Tipper:
+            case DynamicEntityKind::Trapdoor:
+            case DynamicEntityKind::Wobbly:
+                anim_rot = hb::math::Mat4::rotate_x(angle);
+                break;
+            case DynamicEntityKind::Swirl:
+            case DynamicEntityKind::Spinny:
+            case DynamicEntityKind::Rotator:
+            case DynamicEntityKind::Bridge:
+            case DynamicEntityKind::Secret:
+            case DynamicEntityKind::SecretUnlock:
+            case DynamicEntityKind::Gluebie:
+            case DynamicEntityKind::Trode:
+                anim_rot = hb::math::Mat4::rotate_y(angle);
+                break;
+            default:
+                break;
+        }
+
+        out_items.push_back(DynamicRenderItem{
+            e.primary_asset,
+            base_m * anim_rot * hb::math::Mat4::scale(e.scale),
+            1.0f,
+            false,
+        });
+    }
+}
+
+}  // namespace hb::game

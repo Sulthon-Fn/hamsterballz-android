@@ -1,0 +1,365 @@
+#include "core/MeshWorldLoader.hpp"
+#include "game/DynamicWorld.hpp"
+#include "game/RaceController.hpp"
+#include "game/RaceData.hpp"
+#include "physics/BallPhysics.hpp"
+#include "physics/CollisionWorld.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void expect_true(bool cond, const char* expr, const char* file, int line) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << file << ":" << line << ": " << expr << "\n";
+        ++g_failures;
+    }
+}
+
+#define EXPECT_TRUE(cond) expect_true((cond), #cond, __FILE__, __LINE__)
+
+bool is_finite_mat4(const hb::math::Mat4& m) {
+    for (float v : m.m) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_finite_vec3(const hb::math::Vec3& v) {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+hb::core::RefPoint make_ref(const std::string& name, float x, float y, float z,
+                            float rx = 0.0f, float ry = 0.0f, float rz = 0.0f) {
+    hb::core::RefPoint rp;
+    rp.name = name;
+    rp.position = {x, y, z};
+    rp.rotation = {rx, ry, rz};
+    return rp;
+}
+
+bool has_event(const std::vector<hb::game::GameEvent>& events, hb::game::GameEvent::Kind kind) {
+    for (const auto& ev : events) {
+        if (ev.kind == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void test_dynamic_spawning_and_entity_tags() {
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("START1-1", 0.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("SAFESPOT", 10.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("FLAG02", 20.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("BADBALL <CHASE>200</CHASE><HOME>300</HOME>", 100.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("FAN(SUPER)(UP)", 200.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("SPEEDCYLINDER", 300.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("TIMEBUTTON", 400.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("SECRET", 500.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("GLASSBONUS", 600.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("MOUSETRAP", 700.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("cEnt_001 <ENTITY>Chomper</ENTITY>", 800.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("WINDMILL", 900.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("LIFTER", 1000.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("TARBUBBLE", 1100.0f, 0.0f, 0.0f));
+
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "Level4");
+
+    EXPECT_TRUE(dw.size() == 11);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::BadBall) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Fan) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::SpeedCylinder) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::TimeButton) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Secret) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::GlassBonus) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::MouseTrap) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Chomper) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Windmill) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Lifter) == 1);
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::TarBubble) == 1);
+
+    // Check parsed BADBALL tags & FAN flags
+    for (const auto& e : dw.entities()) {
+        if (e.kind == hb::game::DynamicEntityKind::BadBall) {
+            EXPECT_TRUE(std::abs(e.param_chase - 200.0f) < 0.01f);
+            EXPECT_TRUE(std::abs(e.param_home - 300.0f) < 0.01f);
+        } else if (e.kind == hb::game::DynamicEntityKind::Fan) {
+            EXPECT_TRUE(e.flag_super);
+            EXPECT_TRUE(e.flag_up);
+        }
+    }
+
+    // Fan emits 2 render items (FanBody.MESH + Fanblades.MESH) -> 11 + 1 = 12 items total
+    std::vector<hb::game::DynamicRenderItem> items;
+    dw.collect_render_items(1.0f, items);
+    EXPECT_TRUE(items.size() == 12);
+    bool saw_blades = false;
+    for (const auto& item : items) {
+        EXPECT_TRUE(is_finite_mat4(item.model_matrix));
+        if (item.asset_path == "Meshes/Fanblades.MESH") {
+            saw_blades = true;
+        }
+    }
+    EXPECT_TRUE(saw_blades);
+}
+
+void test_badball_collision_and_patrol() {
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("BADBALL <CHASE>250</CHASE><HOME>350</HOME>", 120.0f, 0.0f, 0.0f));
+    hb::physics::CollisionWorld cw;
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "Level2");
+
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 0.0f, 0.0f});
+
+    // Chase check: BadBall should move toward player at X=0
+    const float initial_x = dw.entities().front().position.x;
+    int32_t bonus_ticks = 0;
+    std::vector<hb::game::GameEvent> events;
+    for (int i = 0; i < 20; ++i) {
+        dw.step_fixed(ball, cw, bonus_ticks, &events);
+    }
+    EXPECT_TRUE(dw.entities().front().position.x < initial_x);
+
+    // Direct contact bounce check
+    ball.position = dw.entities().front().position + hb::math::Vec3{40.0f, 0.0f, 0.0f};
+    ball.velocity = {-2.0f, 0.0f, 0.0f};
+    events.clear();
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(has_event(events, hb::game::GameEvent::Kind::BumperHit));
+    EXPECT_TRUE(is_finite_vec3(ball.velocity));
+    EXPECT_TRUE(ball.velocity.x > 0.0f);
+}
+
+void test_fan_wind_and_speed_cylinder() {
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("FAN(SUPER)(UP)", 0.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("SPEEDCYLINDER", 1000.0f, 0.0f, 0.0f));
+    hb::physics::CollisionWorld cw;
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "LevelUp");
+
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 60.0f, 0.0f});
+    int32_t bonus_ticks = 0;
+    std::vector<hb::game::GameEvent> events;
+    for (int i = 0; i < 10; ++i) {
+        dw.step_fixed(ball, cw, bonus_ticks, &events);
+    }
+    EXPECT_TRUE(ball.velocity.y > 0.5f);
+
+    // Move near SpeedCylinder
+    hb::physics::BallPhysics::reset(ball, {1000.0f, 0.0f, 0.0f});
+    events.clear();
+    for (int i = 0; i < 5; ++i) {
+        dw.step_fixed(ball, cw, bonus_ticks, &events);
+    }
+    EXPECT_TRUE(ball.velocity.z > 0.5f);
+    EXPECT_TRUE(has_event(events, hb::game::GameEvent::Kind::SpeedPad));
+}
+
+void test_timebutton_secret_glassbonus_and_reset() {
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("TIMEBUTTON", 0.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("SECRET", 500.0f, 0.0f, 0.0f));
+    world.ref_points.push_back(make_ref("GLASSBONUS", 1000.0f, 0.0f, 0.0f));
+    hb::physics::CollisionWorld cw;
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "LevelUp");
+
+    hb::physics::BallState ball;
+    int32_t bonus_ticks = 0;
+    std::vector<hb::game::GameEvent> events;
+
+    // Collect TimeButton once
+    hb::physics::BallPhysics::reset(ball, {0.0f, 0.0f, 0.0f});
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(bonus_ticks == 1000);
+    EXPECT_TRUE(ball.score == 500);
+    // Second tick should NOT double-award
+    bonus_ticks = 0;
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(bonus_ticks == 0);
+    EXPECT_TRUE(ball.score == 500);
+
+    // Collect Secret once
+    ball.position = {500.0f, 0.0f, 0.0f};
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(ball.score == 1500);
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(ball.score == 1500);
+
+    // Smash GlassBonus & verify render item swaps to smashed mesh
+    ball.position = {1000.0f, 0.0f, 0.0f};
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(ball.score == 2000);
+    std::vector<hb::game::DynamicRenderItem> items;
+    dw.collect_render_items(1.0f, items);
+    EXPECT_TRUE(items.size() == 1);  // TimeButton & Secret hidden after collection
+    EXPECT_TRUE(items.front().asset_path == "Meshes/GlassBonus-Smashed.MESH");
+
+    // Reset restores all 3 collectibles
+    dw.reset();
+    items.clear();
+    dw.collect_render_items(1.0f, items);
+    EXPECT_TRUE(items.size() == 3);
+    bool restored_intact_glass = false;
+    for (const auto& item : items) {
+        if (item.asset_path == "Meshes/GlassBonus.MESH") {
+            restored_intact_glass = true;
+        }
+    }
+    EXPECT_TRUE(restored_intact_glass);
+}
+
+void test_mousetrap_launch() {
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("MOUSETRAP", 0.0f, 0.0f, 0.0f));
+    hb::physics::CollisionWorld cw;
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "Level2");
+
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 0.0f, 0.0f});
+    int32_t bonus_ticks = 0;
+    std::vector<hb::game::GameEvent> events;
+    dw.step_fixed(ball, cw, bonus_ticks, &events);
+    EXPECT_TRUE(ball.velocity.y >= 11.0f);
+    EXPECT_TRUE(has_event(events, hb::game::GameEvent::Kind::JumpPad));
+}
+
+void test_hamster_mesh_animations_and_ball_fx() {
+    hb::physics::CollisionWorld cw;
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 50.0f, 0.0f});
+    EXPECT_TRUE(ball.hamster_frame == hb::physics::HamsterAnimFrame::Waiting);
+
+    // Rolling fast cycles through Trot1 -> Trot2 -> Trot3 -> StrideNeutral (Hamster.MESH)
+    bool saw_trot1 = false;
+    bool saw_trot2 = false;
+    bool saw_trot3 = false;
+    bool saw_neutral = false;
+    for (int i = 0; i < 60; ++i) {
+        ball.velocity = {0.0f, 0.0f, 4.0f};
+        hb::physics::BallPhysics::step_fixed(ball, cw);
+        switch (ball.hamster_frame) {
+            case hb::physics::HamsterAnimFrame::Trot1: saw_trot1 = true; break;
+            case hb::physics::HamsterAnimFrame::Trot2: saw_trot2 = true; break;
+            case hb::physics::HamsterAnimFrame::Trot3: saw_trot3 = true; break;
+            case hb::physics::HamsterAnimFrame::StrideNeutral: saw_neutral = true; break;
+            default: break;
+        }
+    }
+    EXPECT_TRUE(saw_trot1 && saw_trot2 && saw_trot3 && saw_neutral);
+
+    // Dizzy state advances halo angle and emits finite halo matrix
+    ball.impact_count = 60;
+    const float prev_halo = ball.dizzy_halo_angle;
+    hb::physics::BallPhysics::step_fixed(ball, cw);
+    EXPECT_TRUE(ball.hamster_frame == hb::physics::HamsterAnimFrame::Dizzy);
+    EXPECT_TRUE(ball.dizzy_halo_angle != prev_halo);
+    EXPECT_TRUE(is_finite_mat4(ball.dizzy_halo_model_matrix(1.0f)));
+
+    // Victory state on goal_reached advances victory_anim_time
+    ball.impact_count = 0;
+    ball.goal_reached = true;
+    hb::physics::BallPhysics::step_fixed(ball, cw);
+    EXPECT_TRUE(ball.hamster_frame == hb::physics::HamsterAnimFrame::Victory);
+    EXPECT_TRUE(ball.victory_anim_time > 0.0f);
+    EXPECT_TRUE(is_finite_mat4(ball.hamster_model_matrix(1.0f)));
+
+    // Shatter FX halves
+    ball.shatter_fx_ticks = 45;
+    ball.shatter_origin = {10.0f, 20.0f, 30.0f};
+    EXPECT_TRUE(ball.shatter_fx_alpha() > 0.99f);
+    EXPECT_TRUE(is_finite_mat4(ball.shatter_half_model_matrix(0)));
+    EXPECT_TRUE(is_finite_mat4(ball.shatter_half_model_matrix(1)));
+}
+
+void test_all_15_races_smoke_with_dynamic_entities() {
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path assets_dir(HAMSTERBALL_ASSETS_DIR);
+    const fs::path racedata_path = assets_dir / "RaceData.xml";
+    const fs::path levels_dir = assets_dir / "Levels";
+    if (!fs::exists(racedata_path) || !fs::exists(levels_dir)) {
+        std::cout << "[Skip] Local assets/ not present; skipping 15-race dynamic entity smoke test.\n";
+        return;
+    }
+
+    hb::game::RaceCatalog catalog;
+    std::string err;
+    EXPECT_TRUE(hb::game::RaceCatalog::load_from_file(racedata_path.string(), catalog, err));
+    EXPECT_TRUE(catalog.size() == 15);
+
+    size_t total_entities = 0;
+    std::vector<hb::game::DynamicRenderItem> items;
+    for (size_t i = 0; i < catalog.size(); ++i) {
+        const auto* race = catalog.at(i);
+        EXPECT_TRUE(race != nullptr);
+        const fs::path level_path = levels_dir / race->level_file;
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level_path.string());
+        EXPECT_TRUE(wres.ok);
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, level_path.stem().string());
+        total_entities += dw.size();
+
+        hb::physics::BallState ball;
+        const auto spawn = cw.find_spawn_position(hb::physics::BallState::kNormalRadius)
+                               .value_or(hb::math::Vec3{0.0f, 50.0f, 0.0f});
+        hb::game::RaceController rc;
+        rc.start_race(*race, spawn, ball, true);
+
+        for (int t = 0; t < 100; ++t) {
+            rc.step_fixed(ball, cw, {0.0f, 0.0f, 1.0f}, 0.25f, nullptr, &dw);
+            EXPECT_TRUE(is_finite_vec3(ball.position));
+            EXPECT_TRUE(is_finite_vec3(ball.velocity));
+        }
+
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        for (const auto& item : items) {
+            EXPECT_TRUE(is_finite_mat4(item.model_matrix));
+        }
+    }
+
+    std::cout << "[Smoke] 15/15 races stepped 100 ticks with " << total_entities
+              << " total dynamic entities (0 NaN, 0 crash).\n";
+    EXPECT_TRUE(total_entities >= 80);
+#endif
+}
+
+}  // namespace
+
+int main() {
+    test_dynamic_spawning_and_entity_tags();
+    test_badball_collision_and_patrol();
+    test_fan_wind_and_speed_cylinder();
+    test_timebutton_secret_glassbonus_and_reset();
+    test_mousetrap_launch();
+    test_hamster_mesh_animations_and_ball_fx();
+    test_all_15_races_smoke_with_dynamic_entities();
+
+    if (g_failures > 0) {
+        std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
+        return 1;
+    }
+    std::cout << "test_entities_m3b PASSED.\n";
+    return 0;
+}

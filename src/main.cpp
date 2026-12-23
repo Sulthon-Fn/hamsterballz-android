@@ -3,6 +3,7 @@
 #include "camera/FreeCamera.hpp"
 #include "core/MeshLoader.hpp"
 #include "core/MeshWorldLoader.hpp"
+#include "game/DynamicWorld.hpp"
 #include "game/LevelSelectMenu.hpp"
 #include "game/RaceController.hpp"
 #include "game/RaceData.hpp"
@@ -22,6 +23,7 @@
 #include <filesystem>
 #include <iostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -400,10 +402,16 @@ int main(int argc, char** argv) {
         log_warn("HudRenderer::init warning: " + err);
     }
 
-    // 5. Load dynamic ball/hamster .MESH models
+    // 5. Load dynamic ball/hamster .MESH models & FX overlays
     hb::render::GpuMeshModel gpu_sphere;
+    hb::render::GpuMeshModel gpu_sphere_tar;
+    hb::render::GpuMeshModel gpu_sphere_break1;
+    hb::render::GpuMeshModel gpu_sphere_break2;
+    hb::render::GpuMeshModel gpu_rb_glare;
     hb::render::GpuMeshModel gpu_hamster_waiting;
+    hb::render::GpuMeshModel gpu_hamster_neutral;
     hb::render::GpuMeshModel gpu_hamster_trot[3];
+    hb::render::GpuMeshModel gpu_dizzy_halo;
 
     auto load_gpu_mesh = [&](const std::string& name, hb::render::GpuMeshModel& dst) {
         if (opts.meshes_dir.empty()) {
@@ -422,13 +430,90 @@ int main(int argc, char** argv) {
     };
 
     load_gpu_mesh("Sphere.MESH", gpu_sphere);
+    load_gpu_mesh("Sphere+Tar.MESH", gpu_sphere_tar);
+    load_gpu_mesh("SphereBreak1.MESH", gpu_sphere_break1);
+    load_gpu_mesh("SphereBreak2.MESH", gpu_sphere_break2);
+    load_gpu_mesh("RBGlare.MESH", gpu_rb_glare);
     load_gpu_mesh("Hamster-Waiting.MESH", gpu_hamster_waiting);
+    load_gpu_mesh("Hamster.MESH", gpu_hamster_neutral);
     load_gpu_mesh("Hamster-Trot1.MESH", gpu_hamster_trot[0]);
     load_gpu_mesh("Hamster-Trot2.MESH", gpu_hamster_trot[1]);
     load_gpu_mesh("Hamster-Trot3.MESH", gpu_hamster_trot[2]);
+    load_gpu_mesh("Dizzy.MESH", gpu_dizzy_halo);
+
+    // On-demand GPU cache for dynamic entity .MESH and prefab .MESHWORLD assets
+    std::unordered_map<std::string, hb::render::GpuMeshModel> dynamic_model_cache;
+    auto get_or_load_dynamic_model = [&](const std::string& rel_path) -> const hb::render::GpuMeshModel* {
+        if (rel_path.empty()) {
+            return nullptr;
+        }
+        auto it = dynamic_model_cache.find(rel_path);
+        if (it != dynamic_model_cache.end()) {
+            return it->second.valid() ? &it->second : nullptr;
+        }
+
+        hb::render::GpuMeshModel model;
+        const std::filesystem::path rp(rel_path);
+        const std::string dir_key = to_lower_str(rp.parent_path().string());
+        const std::string file_name = rp.filename().string();
+        std::string full_path;
+        if (dir_key == "meshes" && !opts.meshes_dir.empty()) {
+            full_path = resolve_file_ci(opts.meshes_dir, file_name);
+        } else if (dir_key == "levels" && !opts.levels_dir.empty()) {
+            full_path = resolve_file_ci(opts.levels_dir, file_name);
+        } else if (!opts.assets_root.empty()) {
+            const std::string sub_dir = resolve_dir_ci(opts.assets_root, rp.parent_path().string());
+            full_path = resolve_file_ci(sub_dir, file_name);
+        }
+
+        const std::string ext = to_lower_str(rp.extension().string());
+        std::string uerr;
+        if (!full_path.empty() && ext == ".mesh") {
+            const auto mres = hb::core::MeshLoader::load_from_file(full_path);
+            if (mres.ok) {
+                if (!renderer.upload_mesh_model(mres.model, model, uerr)) {
+                    log_warn("Could not upload dynamic .MESH '" + rel_path + "': " + uerr);
+                }
+            } else {
+                log_warn("Dynamic .MESH missing '" + rel_path + "': " + mres.error);
+            }
+        } else if (!full_path.empty() && ext == ".meshworld") {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(full_path);
+            if (wres.ok) {
+                if (!renderer.upload_meshworld_as_model(wres.world, model, uerr)) {
+                    log_warn("Could not upload prefab .MESHWORLD '" + rel_path + "': " + uerr);
+                }
+            } else {
+                log_warn("Dynamic prefab .MESHWORLD missing '" + rel_path + "': " + wres.error);
+            }
+        }
+
+        auto [ins_it, ok] = dynamic_model_cache.emplace(rel_path, std::move(model));
+        (void)ok;
+        return ins_it->second.valid() ? &ins_it->second : nullptr;
+    };
+
+    auto destroy_all_models = [&]() {
+        for (auto& kv : dynamic_model_cache) {
+            renderer.destroy_mesh_model(kv.second);
+        }
+        dynamic_model_cache.clear();
+        renderer.destroy_mesh_model(gpu_sphere);
+        renderer.destroy_mesh_model(gpu_sphere_tar);
+        renderer.destroy_mesh_model(gpu_sphere_break1);
+        renderer.destroy_mesh_model(gpu_sphere_break2);
+        renderer.destroy_mesh_model(gpu_rb_glare);
+        renderer.destroy_mesh_model(gpu_hamster_waiting);
+        renderer.destroy_mesh_model(gpu_hamster_neutral);
+        for (auto& t : gpu_hamster_trot) {
+            renderer.destroy_mesh_model(t);
+        }
+        renderer.destroy_mesh_model(gpu_dizzy_halo);
+    };
 
     // 6. Core gameplay state + level loading helper
     hb::physics::CollisionWorld collision_world;
+    hb::game::DynamicWorld dynamic_world;
     hb::physics::BallState ball;
     hb::camera::FollowCamera follow_cam;
     hb::camera::FreeCamera free_cam;
@@ -467,6 +552,16 @@ int main(int argc, char** argv) {
         }
 
         collision_world.build_from_meshworld(world_res.world);
+        const std::string level_stem = std::filesystem::path(target_path).stem().string();
+        dynamic_world.build_from_meshworld(world_res.world, level_stem);
+        for (const auto& asset_rel : dynamic_world.unique_asset_paths()) {
+            (void)get_or_load_dynamic_model(asset_rel);
+        }
+        SDL_Log("[DynamicWorld] level='%s' entities=%llu unique_assets=%llu",
+                level_stem.c_str(),
+                static_cast<unsigned long long>(dynamic_world.size()),
+                static_cast<unsigned long long>(dynamic_world.unique_asset_paths().size()));
+
         const auto spawn_opt = collision_world.find_spawn_position(hb::physics::BallState::kNormalRadius);
         const hb::math::Vec3 spawn_pos = spawn_opt.value_or(hb::math::Vec3{0.0f, 50.0f, 0.0f});
 
@@ -533,15 +628,49 @@ int main(int argc, char** argv) {
         }
     }
 
+    std::vector<hb::game::DynamicRenderItem> scratch_dynamic_items;
     auto build_ball_instances = [&](float interp_alpha) {
         std::vector<hb::render::MeshInstance> instances;
+
+        // Dynamic world entities (AI 8-balls, fans, traps, bonuses, gears, etc.)
+        scratch_dynamic_items.clear();
+        dynamic_world.collect_render_items(interp_alpha, scratch_dynamic_items);
+        instances.reserve(scratch_dynamic_items.size() + 6);
+        for (const auto& item : scratch_dynamic_items) {
+            if (const auto* gpu = get_or_load_dynamic_model(item.asset_path)) {
+                instances.push_back(hb::render::MeshInstance{
+                    gpu,
+                    item.model_matrix,
+                    item.alpha,
+                    item.translucent,
+                });
+            }
+        }
+
+        // Player hamster animation mesh
         const hb::render::GpuMeshModel* hamster_gpu = &gpu_hamster_waiting;
-        if (ball.hamster_frame == hb::physics::HamsterAnimFrame::Trot1 && gpu_hamster_trot[0].valid()) {
-            hamster_gpu = &gpu_hamster_trot[0];
-        } else if (ball.hamster_frame == hb::physics::HamsterAnimFrame::Trot2 && gpu_hamster_trot[1].valid()) {
-            hamster_gpu = &gpu_hamster_trot[1];
-        } else if (ball.hamster_frame == hb::physics::HamsterAnimFrame::Trot3 && gpu_hamster_trot[2].valid()) {
-            hamster_gpu = &gpu_hamster_trot[2];
+        switch (ball.hamster_frame) {
+            case hb::physics::HamsterAnimFrame::Trot1:
+                if (gpu_hamster_trot[0].valid()) hamster_gpu = &gpu_hamster_trot[0];
+                break;
+            case hb::physics::HamsterAnimFrame::Trot2:
+                if (gpu_hamster_trot[1].valid()) hamster_gpu = &gpu_hamster_trot[1];
+                break;
+            case hb::physics::HamsterAnimFrame::Trot3:
+                if (gpu_hamster_trot[2].valid()) hamster_gpu = &gpu_hamster_trot[2];
+                break;
+            case hb::physics::HamsterAnimFrame::StrideNeutral:
+            case hb::physics::HamsterAnimFrame::Victory:
+                if (gpu_hamster_neutral.valid()) {
+                    hamster_gpu = &gpu_hamster_neutral;
+                } else if (gpu_hamster_trot[1].valid()) {
+                    hamster_gpu = &gpu_hamster_trot[1];
+                }
+                break;
+            case hb::physics::HamsterAnimFrame::Dizzy:
+            case hb::physics::HamsterAnimFrame::Waiting:
+            default:
+                break;
         }
 
         if (hamster_gpu->valid()) {
@@ -552,11 +681,54 @@ int main(int argc, char** argv) {
                 false,
             });
         }
+        if ((ball.impact_count > 0 || ball.show_stars) && gpu_dizzy_halo.valid()) {
+            instances.push_back(hb::render::MeshInstance{
+                &gpu_dizzy_halo,
+                ball.dizzy_halo_model_matrix(interp_alpha),
+                0.92f * std::max(ball.alpha, 0.35f),
+                true,
+            });
+        }
+        if (ball.shatter_fx_ticks > 0) {
+            const float sh_alpha = 0.72f * ball.shatter_fx_alpha();
+            if (gpu_sphere_break1.valid()) {
+                instances.push_back(hb::render::MeshInstance{
+                    &gpu_sphere_break1,
+                    ball.shatter_half_model_matrix(0),
+                    sh_alpha,
+                    true,
+                });
+            }
+            if (gpu_sphere_break2.valid()) {
+                instances.push_back(hb::render::MeshInstance{
+                    &gpu_sphere_break2,
+                    ball.shatter_half_model_matrix(1),
+                    sh_alpha,
+                    true,
+                });
+            }
+        }
         if (gpu_sphere.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_sphere,
                 ball.sphere_model_matrix(interp_alpha),
                 0.42f * ball.alpha,
+                true,
+            });
+        }
+        if (ball.in_tarpit && gpu_sphere_tar.valid()) {
+            instances.push_back(hb::render::MeshInstance{
+                &gpu_sphere_tar,
+                ball.sphere_model_matrix(interp_alpha),
+                0.85f * ball.alpha,
+                true,
+            });
+        }
+        if (gpu_rb_glare.valid()) {
+            instances.push_back(hb::render::MeshInstance{
+                &gpu_rb_glare,
+                ball.sphere_model_matrix(interp_alpha),
+                0.22f * ball.alpha,
                 true,
             });
         }
@@ -579,7 +751,7 @@ int main(int argc, char** argv) {
                 wf = hb::input::InputMapper::project_to_world_force(
                     s, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
             }
-            race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude);
+            race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, nullptr, &dynamic_world);
             follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
         }
 
@@ -648,11 +820,7 @@ int main(int argc, char** argv) {
         }
 
         hud_renderer.shutdown();
-        renderer.destroy_mesh_model(gpu_sphere);
-        renderer.destroy_mesh_model(gpu_hamster_waiting);
-        for (auto& t : gpu_hamster_trot) {
-            renderer.destroy_mesh_model(t);
-        }
+        destroy_all_models();
         renderer.shutdown();
         SDL_GL_DestroyContext(gl_ctx);
         SDL_DestroyWindow(window);
@@ -733,6 +901,7 @@ int main(int argc, char** argv) {
                 }
                 break;
             case hb::game::MenuAction::RetryRace:
+                dynamic_world.reset();
                 race_controller.retry_race(ball);
                 follow_cam.snap_to(ball.display_pos);
                 physics_accum = 0.0f;
@@ -1112,7 +1281,7 @@ int main(int argc, char** argv) {
                 while (physics_accum >= hb::physics::BallState::kFixedDt &&
                        steps < hb::physics::BallState::kMaxSubstepsPerFrame) {
                     step_events.clear();
-                    race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, &step_events);
+                    race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, &step_events, &dynamic_world);
                     audio_engine.process_game_events(step_events);
                     follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
                     physics_accum -= hb::physics::BallState::kFixedDt;
@@ -1127,6 +1296,7 @@ int main(int argc, char** argv) {
             }
         } else {
             // Subtle slow orbit preview behind Level Select menu
+            dynamic_world.step_idle();
             follow_cam.set_orbit(follow_cam.orbit_angle() + frame_dt * 0.12f, follow_cam.orbit_distance());
             follow_cam.update(ball.display_pos, frame_dt);
         }
@@ -1168,11 +1338,7 @@ int main(int argc, char** argv) {
         SDL_CloseGamepad(active_gamepad);
     }
     hud_renderer.shutdown();
-    renderer.destroy_mesh_model(gpu_sphere);
-    renderer.destroy_mesh_model(gpu_hamster_waiting);
-    for (auto& t : gpu_hamster_trot) {
-        renderer.destroy_mesh_model(t);
-    }
+    destroy_all_models();
     renderer.shutdown();
     SDL_GL_DestroyContext(gl_ctx);
     SDL_DestroyWindow(window);

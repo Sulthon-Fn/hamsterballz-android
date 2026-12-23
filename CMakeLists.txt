@@ -107,6 +107,8 @@ add_library(hamsterball_core STATIC
     src/game/EventDispatcher.cpp
     src/game/RaceController.hpp
     src/game/RaceController.cpp
+    src/game/DynamicWorld.hpp
+    src/game/DynamicWorld.cpp
     src/game/LevelSelectMenu.hpp
     src/game/LevelSelectMenu.cpp
     src/audio/JukeboxParser.hpp
@@ -271,4 +273,15 @@ if(HAMSTERBALL_BUILD_TESTS AND NOT ANDROID)
             HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
     )
     add_test(NAME audio_m3b_unit_tests COMMAND test_audio_m3b)
+
+    add_executable(test_entities_m3b
+        tests/test_entities_m3b.cpp
+    )
+    target_link_libraries(test_entities_m3b PRIVATE hamsterball_core)
+    hamsterball_apply_warnings(test_entities_m3b)
+    target_compile_definitions(test_entities_m3b
+        PRIVATE
+            HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    )
+    add_test(NAME entities_m3b_unit_tests COMMAND test_entities_m3b)
 endif()

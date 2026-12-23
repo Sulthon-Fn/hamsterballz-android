@@ -13,6 +13,8 @@
 
 namespace hb::game {
 
+class DynamicWorld;
+
 enum class RacePhase : uint8_t {
     LevelSelect = 0,
     Countdown,
@@ -78,7 +80,8 @@ public:
                     const hb::physics::CollisionWorld& world,
                     const hb::math::Vec3& input_dir,
                     float input_mag,
-                    std::vector<GameEvent>* out_events = nullptr);
+                    std::vector<GameEvent>* out_events = nullptr,
+                    DynamicWorld* dynamic_world = nullptr);
 
     [[nodiscard]] RaceHudSnapshot hud_snapshot(const hb::physics::BallState& ball) const;
 

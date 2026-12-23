@@ -16,12 +16,15 @@ enum class GravityPlane : int32_t {
     PlaneZ = 2,     // (0, 0, +1) — Odd Race (E:GRAVITY(Z))
 };
 
-/** Selected hamster inner mesh frame (SPEC_M2.md §5.3). */
+/** Selected hamster inner mesh frame (SPEC_M2.md §5.3 + M3B-2 full animation states). */
 enum class HamsterAnimFrame : uint8_t {
-    Waiting = 0,  // Hamster-Waiting.MESH
-    Trot1 = 1,    // Hamster-Trot1.MESH
-    Trot2 = 2,    // Hamster-Trot2.MESH
-    Trot3 = 3,    // Hamster-Trot3.MESH
+    Waiting = 0,        // Hamster-Waiting.MESH
+    Trot1 = 1,          // Hamster-Trot1.MESH
+    Trot2 = 2,          // Hamster-Trot2.MESH
+    Trot3 = 3,          // Hamster-Trot3.MESH
+    StrideNeutral = 4,  // Hamster.MESH (4th frame in running stride)
+    Dizzy = 5,          // Hamster wobbling while Dizzy.MESH spins overhead
+    Victory = 6,        // Hamster.MESH hopping/spinning on GoalReached
 };
 
 /** Recorded gameplay event emitted during a physics tick (for tests, HUD, audio). */
@@ -161,6 +164,12 @@ struct BallState {
     float hamster_pitch = 0.0f;         // centrifuge tumble pitch inside ball (radians)
     float hamster_spin_speed = 0.0f;
 
+    // M3B-2 visual FX states (dizzy halo, shatter break halves, victory hop)
+    int32_t shatter_fx_ticks = 0;       // 45 ticks = 0.45s on shatter
+    hb::math::Vec3 shatter_origin{0.0f, 0.0f, 0.0f};
+    float dizzy_halo_angle = 0.0f;
+    float victory_anim_time = 0.0f;
+
     uint64_t tick_count = 0;
 
     [[nodiscard]] hb::math::Vec3 gravity_dir() const;
@@ -170,8 +179,17 @@ struct BallState {
     /** Computes world transform matrix for Sphere.MESH (and Sphere+Tar.MESH). */
     [[nodiscard]] hb::math::Mat4 sphere_model_matrix(float interp_alpha = 1.0f) const;
 
-    /** Computes world transform matrix for Hamster-Waiting / Hamster-Trot1..3 (counter-rotated). */
+    /** Computes world transform matrix for Hamster-Waiting / Hamster-Trot1..3 / Hamster (counter-rotated). */
     [[nodiscard]] hb::math::Mat4 hamster_model_matrix(float interp_alpha = 1.0f) const;
+
+    /** Computes world transform matrix for spinning Dizzy.MESH halo above the ball. */
+    [[nodiscard]] hb::math::Mat4 dizzy_halo_model_matrix(float interp_alpha = 1.0f) const;
+
+    /** Computes world transform matrix for SphereBreak1.MESH (half=0) or SphereBreak2.MESH (half=1). */
+    [[nodiscard]] hb::math::Mat4 shatter_half_model_matrix(int half_index) const;
+
+    /** Normalized fade-out alpha [0..1] for shatter halves FX. */
+    [[nodiscard]] float shatter_fx_alpha() const noexcept;
 
     /** Computes world-space horizontal forward heading of the hamster mesh (excludes tumble pitch). */
     [[nodiscard]] hb::math::Vec3 hamster_forward_world(float interp_alpha = 1.0f) const;
