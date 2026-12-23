@@ -91,7 +91,9 @@ public:
                                             const std::string& out_path,
                                             std::string& error_out) const;
 
+    [[nodiscard]] const GlApi& gl_api() const { return gl_; }
     [[nodiscard]] const TextureCache& textures() const { return textures_; }
+    [[nodiscard]] TextureCache& textures_mut() { return textures_; }
     [[nodiscard]] size_t world_batch_count() const { return batches_.size(); }
 
 private:

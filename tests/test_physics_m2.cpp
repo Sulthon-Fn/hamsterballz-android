@@ -255,7 +255,8 @@ void test_level_cascade_simulation(const std::string& level_path) {
             continue;  // Prefer substantial wall faces, not tiny bevels
         }
         const hb::math::Vec3 tri_center = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
-        for (float sign : {1.0f, -1.0f}) {
+        {
+            const float sign = 1.0f;
             const hb::math::Vec3 n_out = tri.normal * sign;
             const hb::math::Vec3 candidate_pos = tri_center + n_out * 90.0f;
             // Verify clear ray from candidate_pos straight to tri_center
@@ -266,7 +267,6 @@ void test_level_cascade_simulation(const std::string& level_path) {
                     wall_dir = -n_out;
                     expected_wall_n = hit->normal;
                     found_wall = true;
-                    break;
                 }
             }
         }

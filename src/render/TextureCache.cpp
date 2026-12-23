@@ -88,7 +88,11 @@ void TextureCache::build_directory_index() {
     }
 }
 
-GLuint TextureCache::create_rgba_texture(int width, int height, const unsigned char* rgba) {
+GLuint TextureCache::create_rgba_texture(int width,
+                                         int height,
+                                         const unsigned char* rgba,
+                                         bool clamp_to_edge,
+                                         bool generate_mips) {
     if (gl_ == nullptr || width <= 0 || height <= 0 || rgba == nullptr) {
         return 0;
     }
@@ -104,11 +108,12 @@ GLuint TextureCache::create_rgba_texture(int width, int height, const unsigned c
     gl_->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
-    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
-    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+    const GLint wrap_mode = clamp_to_edge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode);
+    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode);
     gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
-    if (width > 1 || height > 1) {
+    if (generate_mips && (width > 1 || height > 1)) {
         gl_->GenerateMipmap(GL_TEXTURE_2D);
         gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
     } else {
@@ -120,15 +125,19 @@ GLuint TextureCache::create_rgba_texture(int width, int height, const unsigned c
 }
 
 GLuint TextureCache::get_or_load(const std::string& bare_filename) {
+    return get_entry(bare_filename).id;
+}
+
+TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
     if (gl_ == nullptr || bare_filename.empty()) {
-        return white_tex_;
+        return TextureEntry{white_tex_, 1, 1, false};
     }
 
     const std::string base = extract_basename(bare_filename);
     const std::string key = to_lower(base);
 
     if (const auto it = cache_.find(key); it != cache_.end()) {
-        return it->second.id;
+        return it->second;
     }
 
     std::string resolved_path;
@@ -150,8 +159,9 @@ GLuint TextureCache::get_or_load(const std::string& bare_filename) {
             SDL_free(raw);
         }
         ++missing_count_;
-        cache_[key] = TextureEntry{white_tex_, 1, 1, false};
-        return white_tex_;
+        const TextureEntry fallback{white_tex_, 1, 1, false};
+        cache_[key] = fallback;
+        return fallback;
     }
 
     // stb_image natively supports JPEG (.jpg), PNG (.png), and BMP (.bmp).
@@ -167,21 +177,82 @@ GLuint TextureCache::get_or_load(const std::string& bare_filename) {
                     "[TextureCache] stb_image decode failed for '%s': %s",
                     resolved_path.c_str(), stbi_failure_reason());
         ++missing_count_;
-        cache_[key] = TextureEntry{white_tex_, 1, 1, false};
-        return white_tex_;
+        const TextureEntry fallback{white_tex_, 1, 1, false};
+        cache_[key] = fallback;
+        return fallback;
     }
 
-    const GLuint tex_id = create_rgba_texture(w, h, pixels);
+    const GLuint tex_id = create_rgba_texture(w, h, pixels, false, true);
     stbi_image_free(pixels);
 
     if (tex_id == 0) {
         ++missing_count_;
-        cache_[key] = TextureEntry{white_tex_, 1, 1, false};
-        return white_tex_;
+        const TextureEntry fallback{white_tex_, 1, 1, false};
+        cache_[key] = fallback;
+        return fallback;
     }
 
-    cache_[key] = TextureEntry{tex_id, w, h, channels == 4};
-    return tex_id;
+    const TextureEntry entry{tex_id, w, h, channels == 4};
+    cache_[key] = entry;
+    return entry;
+}
+
+TextureEntry TextureCache::load_absolute_path(const std::string& full_path, bool clamp_to_edge) {
+    if (gl_ == nullptr || full_path.empty()) {
+        return TextureEntry{white_tex_, 1, 1, false};
+    }
+
+    const std::string key = std::string("abs:") + to_lower(full_path);
+    if (const auto it = cache_.find(key); it != cache_.end()) {
+        return it->second;
+    }
+
+    size_t file_size = 0;
+    void* raw = SDL_LoadFile(full_path.c_str(), &file_size);
+    if (raw == nullptr || file_size == 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "[TextureCache] Failed to load absolute texture '%s': %s",
+                    full_path.c_str(), SDL_GetError());
+        if (raw != nullptr) {
+            SDL_free(raw);
+        }
+        ++missing_count_;
+        const TextureEntry fallback{white_tex_, 1, 1, false};
+        cache_[key] = fallback;
+        return fallback;
+    }
+
+    int w = 0;
+    int h = 0;
+    int channels = 0;
+    unsigned char* pixels = stbi_load_from_memory(
+        static_cast<const stbi_uc*>(raw), static_cast<int>(file_size), &w, &h, &channels, 4);
+    SDL_free(raw);
+
+    if (pixels == nullptr) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "[TextureCache] stb_image decode failed for '%s': %s",
+                    full_path.c_str(), stbi_failure_reason());
+        ++missing_count_;
+        const TextureEntry fallback{white_tex_, 1, 1, false};
+        cache_[key] = fallback;
+        return fallback;
+    }
+
+    // No mipmaps on 2D bitmap fonts/UI sprites to keep glyphs razor-sharp with zero bleed.
+    const GLuint tex_id = create_rgba_texture(w, h, pixels, clamp_to_edge, false);
+    stbi_image_free(pixels);
+
+    if (tex_id == 0) {
+        ++missing_count_;
+        const TextureEntry fallback{white_tex_, 1, 1, false};
+        cache_[key] = fallback;
+        return fallback;
+    }
+
+    const TextureEntry entry{tex_id, w, h, channels == 4};
+    cache_[key] = entry;
+    return entry;
 }
 
 }  // namespace hb::render

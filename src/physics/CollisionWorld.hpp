@@ -32,6 +32,12 @@ enum class TriggerKind : uint8_t {
     Break,         // E:BREAK
     SafeSwitch,    // E:SAFESWITCH
     Action,        // E:ACTION
+    Gravity,       // E:GRAVITY<TYPE>NORMAL|X|Z</TYPE>
+    HelpInertia,   // E:HELPINERTIA
+    UnhelpInertia, // E:UNHELPINERTIA
+    JumpFirst,     // N:JUMPFIRST (Odd Race JUMPPIPE1)
+    JumpSecond,    // N:JUMPSECOND (Odd Race JUMPPIPE2)
+    PipeRandom,    // E:PIPERANDOM (Odd Race PIPERANDOM1/2)
     GenericEvent,  // Any other E:* trigger
 };
 
@@ -51,6 +57,12 @@ struct CollisionTriangle {
     int32_t param_time = 0;
     /** Parsed <X><Y><Z> vector (e.g. E:TRAJECTORY). */
     hb::math::Vec3 param_vec{};
+    /** Parsed 2-char filter tag (e.g. "(B" for E:SAFESWITCH(B)). */
+    std::string param_tag;
+    /** Parsed <SCORE> value (e.g. E:ACTION<SCORE>500</SCORE>). */
+    int32_t param_score = 0;
+    /** Parsed <ONCE>TRUE</ONCE> flag (e.g. E:ACTION). */
+    bool param_once = false;
 };
 
 struct SweepHit {
@@ -68,6 +80,9 @@ struct SweepHit {
     TriggerKind trigger = TriggerKind::None;
     int32_t param_time = 0;
     hb::math::Vec3 param_vec{};
+    std::string param_tag;
+    int32_t param_score = 0;
+    bool param_once = false;
 };
 
 struct RaycastHit {
@@ -87,6 +102,9 @@ struct TriggerOverlap {
     hb::math::Vec3 normal{0.0f, 1.0f, 0.0f};
     int32_t param_time = 0;
     hb::math::Vec3 param_vec{};
+    std::string param_tag;
+    int32_t param_score = 0;
+    bool param_once = false;
 };
 
 struct Safespot {
@@ -112,7 +130,8 @@ public:
 
     /** Builds a simple collision world directly from custom triangles (for synthetic tests). */
     void build_from_triangles(std::vector<CollisionTriangle> triangles,
-                              std::vector<Safespot> safespots = {});
+                              std::vector<Safespot> safespots = {},
+                              std::vector<std::string> geom_names = {});
 
     void clear();
 
@@ -151,15 +170,24 @@ public:
      * Mirrors Ball_FindClosestRespawnPoint (0x00405190): finds the nearest SAFESPOT to the
      * ball's Last Grounded Position (LGP) satisfying height gate:
      *   lgp.y - (ball_radius + 2.0f) < safespot.y
+     * Supports E:SAFESWITCH(X) 2-char filter (e.g. "(B") and [X]/[Z] gravity-plane tags.
      */
     [[nodiscard]] std::optional<hb::math::Vec3> find_closest_safespot(
         const hb::math::Vec3& lgp,
-        float ball_radius) const;
+        float ball_radius,
+        const std::string& safespot_filter = "",
+        int32_t gravity_plane = 0) const;
+
+    /** Locates any named Section 1 refpoint (case-insensitive trimmed exact match). */
+    [[nodiscard]] std::optional<hb::math::Vec3> find_ref_point(const std::string& name) const;
 
     /** Classifies a geom name ("N:GOAL", "E:NODIZZY<TIME>100</TIME>", etc.) into TriggerKind. */
     [[nodiscard]] static TriggerKind classify_trigger_name(const std::string& name,
                                                            int32_t* out_time = nullptr,
-                                                           hb::math::Vec3* out_vec = nullptr);
+                                                           hb::math::Vec3* out_vec = nullptr,
+                                                           std::string* out_tag = nullptr,
+                                                           int32_t* out_score = nullptr,
+                                                           bool* out_once = nullptr);
 
     [[nodiscard]] const std::vector<CollisionTriangle>& solid_triangles() const {
         return solid_triangles_;
@@ -199,6 +227,7 @@ private:
     std::vector<std::string> geom_names_;
     std::vector<Safespot> start_points_;
     std::vector<Safespot> safespots_;
+    std::vector<Safespot> named_ref_points_;
     hb::math::AABB world_bounds_{};
     mutable std::vector<uint32_t> scratch_candidates_;
     mutable std::vector<uint32_t> visited_stamp_;

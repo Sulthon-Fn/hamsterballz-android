@@ -2,9 +2,13 @@
 #include "camera/FreeCamera.hpp"
 #include "core/MeshLoader.hpp"
 #include "core/MeshWorldLoader.hpp"
+#include "game/LevelSelectMenu.hpp"
+#include "game/RaceController.hpp"
+#include "game/RaceData.hpp"
 #include "input/InputMapper.hpp"
 #include "physics/BallPhysics.hpp"
 #include "physics/CollisionWorld.hpp"
+#include "render/HudRenderer.hpp"
 #include "render/SceneRenderer.hpp"
 
 #include <SDL3/SDL.h>
@@ -22,9 +26,14 @@
 namespace {
 
 struct AppOptions {
+    std::string assets_root;
+    std::string levels_dir;
     std::string level_path;
     std::string textures_dir;
     std::string meshes_dir;
+    std::string fonts_dir;
+    std::string racedata_path;
+    std::string race_arg;
     std::string screenshot_path;
     int width = 1280;
     int height = 720;
@@ -38,6 +47,14 @@ struct AppOptions {
     float sim_input_y = 0.0f;
     bool show_triggers = false;
     bool wireframe = false;
+    bool skip_countdown = false;
+    bool start_in_menu = false;
+    hb::game::RaceMode race_mode = hb::game::RaceMode::OpenTimeTrial;
+#if defined(HAMSTERBALL_PLATFORM_ANDROID)
+    bool touch_ui = true;
+#else
+    bool touch_ui = false;
+#endif
 };
 
 std::string to_lower_str(std::string s) {
@@ -101,7 +118,9 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
 
 #if !defined(HAMSTERBALL_PLATFORM_ANDROID)
     candidate_roots.emplace_back("assets");
+    candidate_roots.emplace_back("../assets");
     candidate_roots.emplace_back("../hamsterball-re/originals/installed/extracted");
+    candidate_roots.emplace_back("../../hamsterball-re/originals/installed/extracted");
     candidate_roots.emplace_back("originals/installed/extracted");
 #endif
 
@@ -119,12 +138,22 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
             continue;
         }
 
-        opts.level_path = level_file;
+        opts.assets_root = root.string();
+        opts.levels_dir = levels_dir;
+        if (opts.level_path.empty()) {
+            opts.level_path = level_file;
+        }
         if (opts.textures_dir.empty()) {
             opts.textures_dir = resolve_dir_ci(root.string(), "Textures");
         }
         if (opts.meshes_dir.empty()) {
             opts.meshes_dir = resolve_dir_ci(root.string(), "Meshes");
+        }
+        if (opts.fonts_dir.empty()) {
+            opts.fonts_dir = resolve_dir_ci(root.string(), "Fonts");
+        }
+        if (opts.racedata_path.empty()) {
+            opts.racedata_path = resolve_file_ci(root.string(), "RaceData.xml");
         }
         return true;
     }
@@ -145,8 +174,14 @@ void log_warn(const std::string& msg) {
 void print_usage(const char* argv0) {
     std::cout << "Usage: " << argv0 << " [options]\n"
               << "  --level <path.MESHWORLD>   Level file to load (auto-discovered if omitted)\n"
+              << "  --race <1..15|tag>         Start a specific race from RaceData.xml\n"
+              << "  --menu                     Start in the 15-race Level Select menu\n"
+              << "  --mode <open|classic>      Race timer mode (default: open, no elimination)\n"
+              << "  --touch-ui                 Enable Virtual Analog Stick & RESET button overlay\n"
+              << "  --skip-countdown           Skip 3-2-1 countdown when launching a race\n"
               << "  --textures <dir>           Textures directory (.jpg/.png/.bmp)\n"
               << "  --meshes <dir>             Meshes directory (Sphere.MESH, Hamster-*.MESH)\n"
+              << "  --fonts <dir>              Fonts directory (ShowcardGothic*, ArialNarrow*)\n"
               << "  --camera <follow|free>     Initial camera mode (default: follow)\n"
               << "  --orbit-angle <rad>        Override FollowCamera orbit angle\n"
               << "  --orbit-dist <units>       Override FollowCamera orbit distance\n"
@@ -175,10 +210,14 @@ bool parse_args(int argc, char** argv, AppOptions& opts) {
         std::string val;
         if (arg == "--level") {
             if (!next_val(opts.level_path)) return false;
+        } else if (arg == "--race") {
+            if (!next_val(opts.race_arg)) return false;
         } else if (arg == "--textures") {
             if (!next_val(opts.textures_dir)) return false;
         } else if (arg == "--meshes") {
             if (!next_val(opts.meshes_dir)) return false;
+        } else if (arg == "--fonts") {
+            if (!next_val(opts.fonts_dir)) return false;
         } else if (arg == "--screenshot") {
             if (!next_val(opts.screenshot_path)) return false;
         } else if (arg == "--camera") {
@@ -211,6 +250,20 @@ bool parse_args(int argc, char** argv, AppOptions& opts) {
             opts.show_triggers = true;
         } else if (arg == "--wireframe") {
             opts.wireframe = true;
+        } else if (arg == "--skip-countdown") {
+            opts.skip_countdown = true;
+        } else if (arg == "--menu") {
+            opts.start_in_menu = true;
+        } else if (arg == "--mode") {
+            if (!next_val(val)) return false;
+            const std::string m = to_lower_str(val);
+            if (m == "classic" || m == "countdown") {
+                opts.race_mode = hb::game::RaceMode::ClassicCountdown;
+            } else {
+                opts.race_mode = hb::game::RaceMode::OpenTimeTrial;
+            }
+        } else if (arg == "--touch-ui") {
+            opts.touch_ui = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage(argv[0]);
             std::exit(0);
@@ -240,62 +293,49 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    if (opts.level_path.empty()) {
+    const bool explicit_level_given = !opts.level_path.empty();
+    const bool explicit_race_given = !opts.race_arg.empty();
+    const bool offscreen_mode = !opts.screenshot_path.empty();
+
+    if (opts.level_path.empty() || opts.textures_dir.empty() || opts.fonts_dir.empty()) {
         std::string expected_path;
-        if (!auto_discover_assets(opts, expected_path)) {
+        if (!auto_discover_assets(opts, expected_path) && opts.level_path.empty()) {
             log_error("Could not auto-discover assets. Expected level at '" + expected_path + "'.");
             SDL_Quit();
             return 1;
         }
-        SDL_Log("[Assets] Auto-discovered level='%s' textures='%s' meshes='%s'",
-                opts.level_path.c_str(), opts.textures_dir.c_str(), opts.meshes_dir.c_str());
+        SDL_Log("[Assets] root='%s' levels='%s' textures='%s' meshes='%s' fonts='%s' racedata='%s'",
+                opts.assets_root.c_str(), opts.levels_dir.c_str(), opts.textures_dir.c_str(),
+                opts.meshes_dir.c_str(), opts.fonts_dir.c_str(), opts.racedata_path.c_str());
     }
 
-    // 2. Load .MESHWORLD level
-    const auto world_res = hb::core::MeshWorldLoader::load_from_file(opts.level_path);
-    if (!world_res.ok) {
-        log_error("Failed to load level '" + opts.level_path + "': " + world_res.error);
-        SDL_Quit();
-        return 1;
+    // 2. Load RaceData.xml catalog (with graceful fallback to built-in 15-race defaults)
+    hb::game::RaceCatalog race_catalog = hb::game::RaceCatalog::built_in_defaults();
+    if (!opts.racedata_path.empty() && std::filesystem::exists(opts.racedata_path)) {
+        std::string rerr;
+        if (!hb::game::RaceCatalog::load_from_file(opts.racedata_path, race_catalog, rerr)) {
+            log_warn("Could not parse RaceData.xml (" + rerr + "); using built-in defaults.");
+        } else {
+            SDL_Log("[RaceData] Loaded %llu races from '%s'",
+                    static_cast<unsigned long long>(race_catalog.size()),
+                    opts.racedata_path.c_str());
+        }
     }
 
-    // 3. Build physics CollisionWorld & spawn ball at START1-1
-    hb::physics::CollisionWorld collision_world;
-    collision_world.build_from_meshworld(world_res.world);
-
-    hb::physics::BallState ball;
-    const auto spawn_opt = collision_world.find_spawn_position(ball.radius);
-    const hb::math::Vec3 spawn_pos = spawn_opt.value_or(hb::math::Vec3{0.0f, 50.0f, 0.0f});
-    hb::physics::BallPhysics::reset(ball, spawn_pos);
-
-    // 4. Configure FollowCamera & FreeCamera
-    hb::camera::FollowCamera follow_cam;
-    follow_cam.configure_for_world(world_res.world, opts.level_path);
-    if (opts.override_orbit_angle || opts.override_orbit_dist) {
-        const float ang = opts.override_orbit_angle ? opts.orbit_angle : follow_cam.orbit_angle();
-        const float dist = opts.override_orbit_dist ? opts.orbit_dist : follow_cam.orbit_distance();
-        follow_cam.set_orbit(ang, dist);
-    }
-    follow_cam.snap_to(ball.display_pos);
-
-    hb::camera::FreeCamera free_cam;
-    free_cam.look_at(follow_cam.eye(), follow_cam.target());
-
-    // 5. Create OpenGL ES 3.0 window & context
+    // 3. Create OpenGL ES 3.0 window & context
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
-    const bool offscreen_mode = !opts.screenshot_path.empty();
 #if defined(HAMSTERBALL_PLATFORM_ANDROID)
     const SDL_WindowFlags win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN;
     SDL_Window* window = SDL_CreateWindow("Hamsterball Port", 0, 0, win_flags);
 #else
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_OPENGL | (offscreen_mode ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
-    SDL_Window* window = SDL_CreateWindow("Hamsterball Native Port (M2)",
+    SDL_Window* window = SDL_CreateWindow("Hamsterball Native Port (M3A)",
                                           opts.width, opts.height, win_flags);
 #endif
     if (window == nullptr) {
@@ -318,7 +358,7 @@ int main(int argc, char** argv) {
     SDL_GL_MakeCurrent(window, gl_ctx);
     SDL_GL_SetSwapInterval(offscreen_mode ? 0 : 1);
 
-    // 6. Initialize SceneRenderer & upload level + Sphere.MESH + Hamster-*.MESH
+    // 4. Initialize SceneRenderer & HudRenderer
     hb::render::SceneRenderer renderer;
     std::string err;
     if (!renderer.init(opts.textures_dir, err)) {
@@ -328,15 +368,13 @@ int main(int argc, char** argv) {
         SDL_Quit();
         return 1;
     }
-    if (!renderer.upload_world(world_res.world, err)) {
-        log_error("SceneRenderer::upload_world failed: " + err);
-        renderer.shutdown();
-        SDL_GL_DestroyContext(gl_ctx);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
+
+    hb::render::HudRenderer hud_renderer;
+    if (!hud_renderer.init(renderer.gl_api(), renderer.textures_mut(), opts.fonts_dir, err)) {
+        log_warn("HudRenderer::init warning: " + err);
     }
 
+    // 5. Load dynamic ball/hamster .MESH models
     hb::render::GpuMeshModel gpu_sphere;
     hb::render::GpuMeshModel gpu_hamster_waiting;
     hb::render::GpuMeshModel gpu_hamster_trot[3];
@@ -363,10 +401,111 @@ int main(int argc, char** argv) {
     load_gpu_mesh("Hamster-Trot2.MESH", gpu_hamster_trot[1]);
     load_gpu_mesh("Hamster-Trot3.MESH", gpu_hamster_trot[2]);
 
+    // 6. Core gameplay state + level loading helper
+    hb::physics::CollisionWorld collision_world;
+    hb::physics::BallState ball;
+    hb::camera::FollowCamera follow_cam;
+    hb::camera::FreeCamera free_cam;
+    hb::game::RaceController race_controller;
+    race_controller.set_mode(opts.race_mode);
+    hb::game::LevelSelectMenu level_menu;
+    level_menu.set_races(race_catalog.races());
+
     hb::render::RenderSettings render_settings;
     render_settings.mode = opts.wireframe ? hb::render::RenderMode::TexturedWireframe
                                           : hb::render::RenderMode::TexturedLit;
     render_settings.show_triggers = opts.show_triggers;
+
+    auto resolve_level_path = [&](const hb::game::RaceDefinition& r) -> std::string {
+        if (!opts.levels_dir.empty()) {
+            return resolve_file_ci(opts.levels_dir, r.level_file);
+        }
+        const auto parent = std::filesystem::path(opts.level_path).parent_path();
+        return resolve_file_ci(parent.string(), r.level_file);
+    };
+
+    auto load_level_and_start = [&](const hb::game::RaceDefinition& race,
+                                    const std::string& explicit_path,
+                                    bool enter_menu,
+                                    bool skip_cd) -> bool {
+        const std::string target_path = explicit_path.empty() ? resolve_level_path(race) : explicit_path;
+        const auto world_res = hb::core::MeshWorldLoader::load_from_file(target_path);
+        if (!world_res.ok) {
+            log_error("Failed to load level '" + target_path + "': " + world_res.error);
+            return false;
+        }
+        std::string uerr;
+        if (!renderer.upload_world(world_res.world, uerr)) {
+            log_error("SceneRenderer::upload_world failed: " + uerr);
+            return false;
+        }
+
+        collision_world.build_from_meshworld(world_res.world);
+        const auto spawn_opt = collision_world.find_spawn_position(hb::physics::BallState::kNormalRadius);
+        const hb::math::Vec3 spawn_pos = spawn_opt.value_or(hb::math::Vec3{0.0f, 50.0f, 0.0f});
+
+        race_controller.start_race(race, spawn_pos, ball, skip_cd);
+        if (enter_menu) {
+            race_controller.open_level_select();
+        }
+        level_menu.set_selected_index(race.index);
+
+        follow_cam.configure_for_world(world_res.world, target_path);
+        if (opts.override_orbit_angle || opts.override_orbit_dist) {
+            const float ang = opts.override_orbit_angle ? opts.orbit_angle : follow_cam.orbit_angle();
+            const float dist = opts.override_orbit_dist ? opts.orbit_dist : follow_cam.orbit_distance();
+            follow_cam.set_orbit(ang, dist);
+        } else {
+            follow_cam.set_orbit(race.cam_angle_rad, follow_cam.orbit_distance());
+        }
+        follow_cam.snap_to(ball.display_pos);
+        free_cam.look_at(follow_cam.eye(), follow_cam.target());
+        return true;
+    };
+
+    // Determine initial race & phase
+    const hb::game::RaceDefinition* initial_race = race_catalog.at(0);
+    std::string initial_path;
+    bool open_menu_on_start = false;
+    bool skip_cd_on_start = opts.skip_countdown;
+
+    if (explicit_race_given) {
+        if (const auto* found = race_catalog.find_by_index_or_tag(opts.race_arg)) {
+            initial_race = found;
+        } else {
+            log_warn("Unknown --race '" + opts.race_arg + "'; defaulting to race #1.");
+        }
+    } else if (explicit_level_given) {
+        initial_path = opts.level_path;
+        if (const auto* found = race_catalog.find_by_level_file(opts.level_path)) {
+            initial_race = found;
+        }
+    } else if (!offscreen_mode) {
+        // Default interactive launch: show playable 15-race Level Select menu over Race #1 preview.
+        open_menu_on_start = true;
+    }
+
+    if (opts.start_in_menu) {
+        open_menu_on_start = true;
+    }
+    if (offscreen_mode) {
+        skip_cd_on_start = true;
+    }
+
+    if (initial_race == nullptr ||
+        !load_level_and_start(*initial_race, initial_path, open_menu_on_start, skip_cd_on_start)) {
+        // Fallback if Race #1 file missing on a minimal setup: try LevelCascade directly.
+        const auto* cascade = race_catalog.find_by_tag("CASCADERACE");
+        if (cascade == nullptr ||
+            !load_level_and_start(*cascade, opts.level_path, open_menu_on_start, skip_cd_on_start)) {
+            hud_renderer.shutdown();
+            renderer.shutdown();
+            SDL_GL_DestroyContext(gl_ctx);
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return 1;
+        }
+    }
 
     auto build_ball_instances = [&](float interp_alpha) {
         std::vector<hb::render::MeshInstance> instances;
@@ -392,7 +531,7 @@ int main(int argc, char** argv) {
                 &gpu_sphere,
                 ball.sphere_model_matrix(interp_alpha),
                 0.42f * ball.alpha,
-                true,  // Translucent glass shell so Hamster inside is clearly visible
+                true,
             });
         }
         return instances;
@@ -402,6 +541,7 @@ int main(int argc, char** argv) {
     if (offscreen_mode) {
         hb::input::InputMapper mapper;
         for (int t = 0; t < opts.sim_ticks; ++t) {
+            hb::input::WorldForceInput wf;
             if (std::abs(opts.sim_input_x) > 1e-4f || std::abs(opts.sim_input_y) > 1e-4f) {
                 hb::input::InputState2D s;
                 const float len = std::hypot(opts.sim_input_x, opts.sim_input_y);
@@ -410,15 +550,11 @@ int main(int argc, char** argv) {
                 s.analog_strength = std::clamp(len, 0.0f, 1.0f);
                 s.force_scale = mapper.config().keyboard_force_scale;
                 s.source = hb::input::InputSourceKind::Keyboard;
-                const auto wf = hb::input::InputMapper::project_to_world_force(
+                wf = hb::input::InputMapper::project_to_world_force(
                     s, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
-                hb::physics::BallPhysics::apply_force_v2(ball, wf.direction, wf.magnitude);
             }
-            hb::physics::BallPhysics::step_fixed(ball, collision_world);
-            if (ball.needs_respawn) {
-                hb::physics::BallPhysics::respawn_at_safespot(ball, collision_world);
-            }
-            follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt);
+            race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude);
+            follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
         }
 
         const float aspect = static_cast<float>(opts.width) / static_cast<float>(opts.height);
@@ -431,8 +567,43 @@ int main(int argc, char** argv) {
             cam_view.camera_pos = follow_cam.eye();
         }
 
-        const auto instances = build_ball_instances(1.0f);
-        renderer.render(cam_view, opts.width, opts.height, instances, render_settings);
+        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f), render_settings);
+        if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
+            hud_renderer.render_level_select(level_menu, race_controller, opts.width, opts.height);
+        } else {
+            hb::input::VirtualAnalogVisualState touch_vis;
+            const hb::input::VirtualAnalogVisualState* touch_ptr = nullptr;
+            if (opts.touch_ui &&
+                (race_controller.phase() == hb::game::RacePhase::Countdown ||
+                 race_controller.phase() == hb::game::RacePhase::Racing)) {
+                const auto layout = hb::input::InputMapper::compute_touch_ui_layout(
+                    opts.width, opts.height, mapper.config().virtual_analog_radius_norm_h);
+                touch_vis.visible = true;
+                touch_vis.origin_x_px = layout.base_cx_px;
+                touch_vis.origin_y_px = layout.base_cy_px;
+                touch_vis.knob_x_px = layout.base_cx_px;
+                touch_vis.knob_y_px = layout.base_cy_px;
+                touch_vis.ring_radius_px = layout.ring_radius_px;
+                touch_vis.knob_radius_px = layout.knob_radius_px;
+                touch_vis.reset_x_px = layout.reset_x_px;
+                touch_vis.reset_y_px = layout.reset_y_px;
+                touch_vis.reset_w_px = layout.reset_w_px;
+                touch_vis.reset_h_px = layout.reset_h_px;
+                const float sim_len = std::hypot(opts.sim_input_x, opts.sim_input_y);
+                if (sim_len > 1e-4f) {
+                    const float clamped = std::min(sim_len, 1.0f);
+                    const float nx = opts.sim_input_x / sim_len;
+                    const float ny = opts.sim_input_y / sim_len;
+                    touch_vis.active = true;
+                    touch_vis.axis_x = nx * clamped;
+                    touch_vis.axis_y = ny * clamped;
+                    touch_vis.knob_x_px = layout.base_cx_px + touch_vis.axis_x * layout.ring_radius_px;
+                    touch_vis.knob_y_px = layout.base_cy_px + touch_vis.axis_y * layout.ring_radius_px;
+                }
+                touch_ptr = &touch_vis;
+            }
+            hud_renderer.render_race_hud(race_controller.hud_snapshot(ball), opts.width, opts.height, touch_ptr);
+        }
 
         const std::string ext = to_lower_str(std::filesystem::path(opts.screenshot_path).extension().string());
         const bool ok = (ext == ".bmp")
@@ -443,12 +614,14 @@ int main(int argc, char** argv) {
         } else {
             std::cout << "[Screenshot] Saved '" << opts.screenshot_path << "' ("
                       << opts.width << "x" << opts.height << ")\n"
+                      << "  Race       : " << race_controller.current_race().display_name << "\n"
                       << "  Ball pos   : (" << ball.position.x << ", " << ball.position.y << ", " << ball.position.z << ")\n"
-                      << "  Camera eye : (" << cam_view.camera_pos.x << ", " << cam_view.camera_pos.y << ", " << cam_view.camera_pos.z << ")\n"
+                      << "  Fonts      : " << (hud_renderer.has_fonts() ? "loaded" : "fallback/missing") << "\n"
                       << "  Textures   : loaded=" << renderer.textures().loaded_count()
                       << " missing=" << renderer.textures().missing_count() << "\n";
         }
 
+        hud_renderer.shutdown();
         renderer.destroy_mesh_model(gpu_sphere);
         renderer.destroy_mesh_model(gpu_hamster_waiting);
         for (auto& t : gpu_hamster_trot) {
@@ -461,8 +634,9 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
-    // 8. Interactive gameplay / debug loop
+    // 8. Interactive gameplay / menu loop
     hb::input::InputMapper input_mapper;
+    input_mapper.set_virtual_analog_enabled(opts.touch_ui);
     SDL_Gamepad* active_gamepad = nullptr;
     int gp_count = 0;
     if (SDL_JoystickID* ids = SDL_GetGamepads(&gp_count)) {
@@ -480,11 +654,83 @@ int main(int argc, char** argv) {
     uint64_t last_ticks = SDL_GetPerformanceCounter();
     const double perf_freq = static_cast<double>(SDL_GetPerformanceFrequency());
 
+    bool menu_touch_active = false;
+    int64_t menu_touch_finger = -1;
+    float menu_touch_start_vy = 0.0f;
+    float menu_touch_last_vy = 0.0f;
+    bool menu_touch_dragged = false;
+    bool mouse_touch_dragging = false;
+    constexpr int64_t kMouseTouchFingerId = -9001;
+    hb::game::RacePhase prev_phase = race_controller.phase();
+    bool prev_ball_stunned = ball.is_stunned;
+
+    auto handle_menu_action = [&](hb::game::MenuAction act) {
+        switch (act) {
+            case hb::game::MenuAction::SelectionChanged:
+                break;
+            case hb::game::MenuAction::StartSelectedRace:
+                if (const auto* sel = level_menu.selected_race()) {
+                    load_level_and_start(*sel, "", false, opts.skip_countdown);
+                    use_free_cam = false;
+                    physics_accum = 0.0f;
+                    input_mapper.reset_all();
+                    mouse_touch_dragging = false;
+                }
+                break;
+            case hb::game::MenuAction::RetryRace:
+                race_controller.retry_race(ball);
+                follow_cam.snap_to(ball.display_pos);
+                physics_accum = 0.0f;
+                input_mapper.reset_all();
+                mouse_touch_dragging = false;
+                break;
+            case hb::game::MenuAction::NextRace: {
+                const size_t next_idx =
+                    (static_cast<size_t>(race_controller.current_race().index) + 1) % race_catalog.size();
+                if (const auto* nxt = race_catalog.at(next_idx)) {
+                    load_level_and_start(*nxt, "", false, opts.skip_countdown);
+                    use_free_cam = false;
+                    physics_accum = 0.0f;
+                    input_mapper.reset_all();
+                    mouse_touch_dragging = false;
+                }
+                break;
+            }
+            case hb::game::MenuAction::OpenLevelSelect:
+                race_controller.open_level_select();
+                input_mapper.reset_all();
+                mouse_touch_dragging = false;
+                break;
+            case hb::game::MenuAction::None:
+                break;
+        }
+    };
+
     while (running) {
         const uint64_t now = SDL_GetPerformanceCounter();
         const float frame_dt = std::clamp(
             static_cast<float>(static_cast<double>(now - last_ticks) / perf_freq), 0.0f, 0.1f);
         last_ticks = now;
+
+        int win_w = opts.width;
+        int win_h = opts.height;
+        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+        int logic_w = opts.width;
+        int logic_h = opts.height;
+        SDL_GetWindowSize(window, &logic_w, &logic_h);
+        input_mapper.set_viewport_size(win_w, win_h);
+
+        auto to_pixel_mouse = [&](float mx, float my, float& sx, float& sy) {
+            sx = mx * (static_cast<float>(win_w) / static_cast<float>(std::max(logic_w, 1)));
+            sy = my * (static_cast<float>(win_h) / static_cast<float>(std::max(logic_h, 1)));
+        };
+
+        auto to_virtual_mouse = [&](float mx, float my, float& vx, float& vy) {
+            float sx = 0.0f;
+            float sy = 0.0f;
+            to_pixel_mouse(mx, my, sx, sy);
+            hb::render::HudRenderer::screen_to_virtual(sx, sy, win_w, win_h, vx, vy);
+        };
 
         input_mapper.begin_tick();
 
@@ -498,6 +744,7 @@ int main(int argc, char** argv) {
                 ev.type == SDL_EVENT_DID_ENTER_BACKGROUND) {
                 app_paused = true;
                 input_mapper.reset_all();
+                mouse_touch_dragging = false;
                 continue;
             }
             if (ev.type == SDL_EVENT_WILL_ENTER_FOREGROUND ||
@@ -522,7 +769,54 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            const hb::game::RacePhase cur_phase = race_controller.phase();
+            const bool in_menu = (cur_phase == hb::game::RacePhase::LevelSelect);
+            const bool in_result = (cur_phase == hb::game::RacePhase::GoalReached ||
+                                    cur_phase == hb::game::RacePhase::TimeUp);
+
+            // --- Keyboard navigation for LevelSelect / Result / Pause ---
             if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat) {
+                if (in_menu) {
+                    if (ev.key.scancode == SDL_SCANCODE_UP || ev.key.scancode == SDL_SCANCODE_W) {
+                        level_menu.move_selection(-1);
+                        continue;
+                    }
+                    if (ev.key.scancode == SDL_SCANCODE_DOWN || ev.key.scancode == SDL_SCANCODE_S) {
+                        level_menu.move_selection(1);
+                        continue;
+                    }
+                    if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_SPACE) {
+                        handle_menu_action(hb::game::MenuAction::StartSelectedRace);
+                        continue;
+                    }
+                    if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+                        running = false;
+                        break;
+                    }
+                    continue;
+                }
+                if (in_result) {
+                    if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_SPACE) {
+                        handle_menu_action(cur_phase == hb::game::RacePhase::GoalReached
+                                               ? hb::game::MenuAction::NextRace
+                                               : hb::game::MenuAction::RetryRace);
+                        continue;
+                    }
+                    if (ev.key.scancode == SDL_SCANCODE_R) {
+                        handle_menu_action(hb::game::MenuAction::RetryRace);
+                        continue;
+                    }
+                    if (ev.key.scancode == SDL_SCANCODE_ESCAPE || ev.key.scancode == SDL_SCANCODE_AC_BACK) {
+                        handle_menu_action(hb::game::MenuAction::OpenLevelSelect);
+                        continue;
+                    }
+                    continue;
+                }
+
+                if (ev.key.scancode == SDL_SCANCODE_ESCAPE || ev.key.scancode == SDL_SCANCODE_AC_BACK) {
+                    handle_menu_action(hb::game::MenuAction::OpenLevelSelect);
+                    continue;
+                }
                 if (ev.key.scancode == SDL_SCANCODE_F1 || ev.key.scancode == SDL_SCANCODE_C) {
                     input_mapper.trigger_camera_toggle();
                     continue;
@@ -533,8 +827,89 @@ int main(int argc, char** argv) {
                 }
             }
 
+            // --- Gamepad buttons for menus ---
+            if (ev.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+                if (in_menu) {
+                    if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP) {
+                        level_menu.move_selection(-1);
+                        continue;
+                    }
+                    if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
+                        level_menu.move_selection(1);
+                        continue;
+                    }
+                    if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) {
+                        handle_menu_action(hb::game::MenuAction::StartSelectedRace);
+                        continue;
+                    }
+                } else if (in_result) {
+                    if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) {
+                        handle_menu_action(cur_phase == hb::game::RacePhase::GoalReached
+                                               ? hb::game::MenuAction::NextRace
+                                               : hb::game::MenuAction::RetryRace);
+                        continue;
+                    }
+                    if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_EAST) {
+                        handle_menu_action(hb::game::MenuAction::OpenLevelSelect);
+                        continue;
+                    }
+                } else if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_START) {
+                    handle_menu_action(hb::game::MenuAction::OpenLevelSelect);
+                    continue;
+                }
+            }
+
+            // --- Mouse wheel & click for menus / HUD ---
+            if (ev.type == SDL_EVENT_MOUSE_WHEEL && in_menu) {
+                if (ev.wheel.y > 0.0f) {
+                    level_menu.scroll_by(-1);
+                } else if (ev.wheel.y < 0.0f) {
+                    level_menu.scroll_by(1);
+                }
+                continue;
+            }
+
             if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN || ev.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                 if (ev.button.which == SDL_TOUCH_MOUSEID) {
+                    continue;
+                }
+                if (ev.type == SDL_EVENT_MOUSE_BUTTON_DOWN && ev.button.button == SDL_BUTTON_LEFT) {
+                    float vx = 0.0f;
+                    float vy = 0.0f;
+                    to_virtual_mouse(ev.button.x, ev.button.y, vx, vy);
+                    if (in_menu) {
+                        handle_menu_action(level_menu.handle_pointer_tap(vx, vy));
+                        continue;
+                    }
+                    if (in_result) {
+                        handle_menu_action(level_menu.hit_test_result_overlay(
+                            vx, vy, cur_phase == hb::game::RacePhase::GoalReached));
+                        continue;
+                    }
+                    if (level_menu.hit_test_in_race_menu_button(vx, vy)) {
+                        handle_menu_action(hb::game::MenuAction::OpenLevelSelect);
+                        continue;
+                    }
+                    if (opts.touch_ui && !use_free_cam) {
+                        float sx = 0.0f;
+                        float sy = 0.0f;
+                        to_pixel_mouse(ev.button.x, ev.button.y, sx, sy);
+                        const auto layout = hb::input::InputMapper::compute_touch_ui_layout(
+                            win_w, win_h, input_mapper.config().virtual_analog_radius_norm_h);
+                        if (layout.analog_zone_contains(sx, sy) || layout.reset_button_contains(sx, sy)) {
+                            mouse_touch_dragging = true;
+                            input_mapper.feed_touch_down(
+                                kMouseTouchFingerId,
+                                sx / static_cast<float>(std::max(win_w, 1)),
+                                sy / static_cast<float>(std::max(win_h, 1)));
+                            continue;
+                        }
+                    }
+                }
+                if (ev.type == SDL_EVENT_MOUSE_BUTTON_UP && ev.button.button == SDL_BUTTON_LEFT &&
+                    mouse_touch_dragging) {
+                    mouse_touch_dragging = false;
+                    input_mapper.feed_touch_up(kMouseTouchFingerId);
                     continue;
                 }
                 if (ev.button.button == SDL_BUTTON_RIGHT) {
@@ -544,17 +919,85 @@ int main(int argc, char** argv) {
                 if (ev.motion.which == SDL_TOUCH_MOUSEID) {
                     continue;
                 }
+                if (mouse_touch_dragging) {
+                    float sx = 0.0f;
+                    float sy = 0.0f;
+                    to_pixel_mouse(ev.motion.x, ev.motion.y, sx, sy);
+                    input_mapper.feed_touch_motion(
+                        kMouseTouchFingerId,
+                        sx / static_cast<float>(std::max(win_w, 1)),
+                        sy / static_cast<float>(std::max(win_h, 1)),
+                        0.0f, 0.0f);
+                    continue;
+                }
+                if (in_menu) {
+                    float vx = 0.0f;
+                    float vy = 0.0f;
+                    to_virtual_mouse(ev.motion.x, ev.motion.y, vx, vy);
+                    level_menu.handle_pointer_hover(vx, vy);
+                    continue;
+                }
                 if (use_free_cam && right_drag) {
                     free_cam.rotate(ev.motion.xrel, ev.motion.yrel);
                     continue;
                 }
             }
 
+            // --- Touch events (Android & touchscreens) ---
             const bool is_touch_event = (ev.type == SDL_EVENT_FINGER_DOWN ||
                                          ev.type == SDL_EVENT_FINGER_MOTION ||
                                          ev.type == SDL_EVENT_FINGER_UP ||
                                          ev.type == SDL_EVENT_FINGER_CANCELED);
             if (is_touch_event) {
+                float vx = 0.0f;
+                float vy = 0.0f;
+                hb::render::HudRenderer::screen_to_virtual(
+                    ev.tfinger.x * static_cast<float>(win_w),
+                    ev.tfinger.y * static_cast<float>(win_h),
+                    win_w, win_h, vx, vy);
+
+                if (in_menu) {
+                    const int64_t fid = static_cast<int64_t>(ev.tfinger.fingerID);
+                    if (ev.type == SDL_EVENT_FINGER_DOWN && !menu_touch_active) {
+                        menu_touch_active = true;
+                        menu_touch_finger = fid;
+                        menu_touch_start_vy = vy;
+                        menu_touch_last_vy = vy;
+                        menu_touch_dragged = false;
+                    } else if (ev.type == SDL_EVENT_FINGER_MOTION && menu_touch_active && fid == menu_touch_finger) {
+                        const float dy = vy - menu_touch_last_vy;
+                        menu_touch_last_vy = vy;
+                        if (std::abs(vy - menu_touch_start_vy) > 14.0f) {
+                            menu_touch_dragged = true;
+                        }
+                        if (menu_touch_dragged) {
+                            level_menu.handle_touch_drag(dy);
+                        }
+                    } else if ((ev.type == SDL_EVENT_FINGER_UP || ev.type == SDL_EVENT_FINGER_CANCELED) &&
+                               menu_touch_active && fid == menu_touch_finger) {
+                        if (!menu_touch_dragged && ev.type == SDL_EVENT_FINGER_UP) {
+                            handle_menu_action(level_menu.handle_pointer_tap(vx, vy));
+                        }
+                        menu_touch_active = false;
+                        menu_touch_finger = -1;
+                    }
+                    continue;
+                }
+
+                if (in_result) {
+                    if (ev.type == SDL_EVENT_FINGER_UP) {
+                        handle_menu_action(level_menu.hit_test_result_overlay(
+                            vx, vy, cur_phase == hb::game::RacePhase::GoalReached));
+                    }
+                    continue;
+                }
+
+                if (ev.type == SDL_EVENT_FINGER_DOWN &&
+                    level_menu.hit_test_in_race_menu_button(vx, vy)) {
+                    handle_menu_action(hb::game::MenuAction::OpenLevelSelect);
+                    continue;
+                }
+
                 const bool is_ctrl =
                     input_mapper.is_touch_control_finger(static_cast<int64_t>(ev.tfinger.fingerID));
                 input_mapper.process_sdl_event(ev, right_drag);
@@ -564,7 +1007,7 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            if (!use_free_cam) {
+            if (!use_free_cam && !in_menu && !in_result) {
                 input_mapper.process_sdl_event(ev, right_drag);
             }
         }
@@ -577,43 +1020,55 @@ int main(int argc, char** argv) {
             continue;
         }
 
-        input_mapper.poll_sdl_gamepad(active_gamepad);
-        const auto in_2d = input_mapper.sample();
-        if (in_2d.camera_toggle_pressed) {
-            use_free_cam = !use_free_cam;
-            if (use_free_cam) {
-                free_cam.look_at(follow_cam.eye(), follow_cam.target());
-            }
-        }
-        if (in_2d.respawn_pressed) {
-            hb::physics::BallPhysics::reset(ball, spawn_pos);
-            follow_cam.snap_to(ball.display_pos);
-            physics_accum = 0.0f;
-        }
-
-        if (use_free_cam) {
-            const bool* keys = SDL_GetKeyboardState(nullptr);
-            const float fwd = (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
-            const float right = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
-            const float up = (keys[SDL_SCANCODE_E] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_Q] ? 1.0f : 0.0f);
-            free_cam.move(fwd, right, up, frame_dt, keys[SDL_SCANCODE_LSHIFT]);
-        } else {
-            const auto wf = hb::input::InputMapper::project_to_world_force(
-                in_2d, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
-
-            const int steps = hb::physics::BallPhysics::advance_frame(
-                ball, collision_world, frame_dt, physics_accum, wf.direction, wf.magnitude);
-            for (int s = 0; s < steps; ++s) {
-                if (ball.needs_respawn) {
-                    hb::physics::BallPhysics::respawn_at_safespot(ball, collision_world);
+        const hb::game::RacePhase phase = race_controller.phase();
+        if (phase != hb::game::RacePhase::LevelSelect) {
+            input_mapper.poll_sdl_gamepad(active_gamepad);
+            const auto in_2d = input_mapper.sample();
+            if (in_2d.camera_toggle_pressed) {
+                use_free_cam = !use_free_cam;
+                if (use_free_cam) {
+                    free_cam.look_at(follow_cam.eye(), follow_cam.target());
                 }
-                follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt);
             }
-        }
+            if (in_2d.respawn_pressed) {
+                handle_menu_action(hb::game::MenuAction::RetryRace);
+            }
 
-        int win_w = opts.width;
-        int win_h = opts.height;
-        SDL_GetWindowSizeInPixels(window, &win_w, &win_h);
+            if (use_free_cam) {
+                const bool* keys = SDL_GetKeyboardState(nullptr);
+                const float fwd = (keys[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_S] ? 1.0f : 0.0f);
+                const float right = (keys[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_A] ? 1.0f : 0.0f);
+                const float up = (keys[SDL_SCANCODE_E] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_Q] ? 1.0f : 0.0f);
+                free_cam.move(fwd, right, up, frame_dt, keys[SDL_SCANCODE_LSHIFT]);
+            } else {
+                const auto wf = hb::input::InputMapper::project_to_world_force(
+                    in_2d, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
+
+                const float clamped_dt = std::clamp(frame_dt, 0.0f, 0.25f);
+                physics_accum += clamped_dt;
+                int steps = 0;
+                while (physics_accum >= hb::physics::BallState::kFixedDt &&
+                       steps < hb::physics::BallState::kMaxSubstepsPerFrame) {
+                    race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude);
+                    follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
+                    physics_accum -= hb::physics::BallState::kFixedDt;
+                    ++steps;
+                }
+
+                if (race_controller.phase() != prev_phase ||
+                    (ball.is_stunned && !prev_ball_stunned)) {
+                    input_mapper.reset_virtual_analog();
+                    mouse_touch_dragging = false;
+                }
+            }
+        } else {
+            // Subtle slow orbit preview behind Level Select menu
+            follow_cam.set_orbit(follow_cam.orbit_angle() + frame_dt * 0.12f, follow_cam.orbit_distance());
+            follow_cam.update(ball.display_pos, frame_dt);
+        }
+        prev_phase = race_controller.phase();
+        prev_ball_stunned = ball.is_stunned;
+
         const float aspect = static_cast<float>(std::max(win_w, 1)) /
                              static_cast<float>(std::max(win_h, 1));
         const float interp = std::clamp(physics_accum / hb::physics::BallState::kFixedDt, 0.0f, 1.0f);
@@ -628,12 +1083,20 @@ int main(int argc, char** argv) {
         }
 
         renderer.render(cam_view, win_w, win_h, build_ball_instances(interp), render_settings);
+        if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
+            hud_renderer.render_level_select(level_menu, race_controller, win_w, win_h);
+        } else {
+            const auto touch_vis = input_mapper.virtual_analog_visual_state();
+            hud_renderer.render_race_hud(race_controller.hud_snapshot(ball), win_w, win_h,
+                                         opts.touch_ui ? &touch_vis : nullptr);
+        }
         SDL_GL_SwapWindow(window);
     }
 
     if (active_gamepad != nullptr) {
         SDL_CloseGamepad(active_gamepad);
     }
+    hud_renderer.shutdown();
     renderer.destroy_mesh_model(gpu_sphere);
     renderer.destroy_mesh_model(gpu_hamster_waiting);
     for (auto& t : gpu_hamster_trot) {

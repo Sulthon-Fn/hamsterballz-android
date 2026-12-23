@@ -73,6 +73,9 @@ void FollowCamera::configure_for_world(const hb::core::MeshWorld& world,
     locus_param_ = 0.0f;
     locus_initialized_ = false;
     locus_offset_ = {};
+    look_ahead_offset_ = {};
+    base_target_ = {};
+    target_initialized_ = false;
     shake_amplitude_ = 0.0f;
     mode_ = FollowMode::RaceFollow;
 
@@ -115,6 +118,9 @@ void FollowCamera::snap_to(const hb::math::Vec3& focus_pos) {
         recompute_eye();
         return;
     }
+    base_target_ = focus_pos;
+    look_ahead_offset_ = {};
+    target_initialized_ = true;
     target_ = focus_pos;
     locus_offset_ = {};
     if (has_camera_locus()) {
@@ -207,36 +213,72 @@ void FollowCamera::advance_locus_param(const hb::math::Vec3& target_pos, bool gl
     }
 }
 
-void FollowCamera::update(const hb::math::Vec3& ball_display_pos, float dt_seconds) {
+void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
+                          float dt_seconds,
+                          const hb::math::Vec3& ball_velocity) {
     if (mode_ == FollowMode::ArenaFixed) {
         recompute_eye();
         return;
     }
 
-    // Mode 1/2: Follow ball display_pos with optional CameraLocus spline rail pull
+    const float dt = std::clamp(dt_seconds, 0.001f, 0.1f);
+    if (!target_initialized_) {
+        base_target_ = ball_display_pos;
+        target_initialized_ = true;
+    }
+
+    // 1. Framerate-independent exponential chase with hard max lag leash
+    const float alpha_xz = 1.0f - std::exp(-kChaseStiffnessXZ * dt);
+    const float alpha_y = 1.0f - std::exp(-kChaseStiffnessY * dt);
+    base_target_.x += (ball_display_pos.x - base_target_.x) * alpha_xz;
+    base_target_.y += (ball_display_pos.y - base_target_.y) * alpha_y;
+    base_target_.z += (ball_display_pos.z - base_target_.z) * alpha_xz;
+
+    const hb::math::Vec3 lag = base_target_ - ball_display_pos;
+    const float lag_dist = lag.length();
+    if (lag_dist > kMaxLagDistance) {
+        base_target_ = ball_display_pos + lag * (kMaxLagDistance / lag_dist);
+    }
+
+    // 2. Light velocity look-ahead on XZ plane
+    const hb::math::Vec3 vel_xz{ball_velocity.x, 0.0f, ball_velocity.z};
+    hb::math::Vec3 desired_la = vel_xz * kLookAheadScale;
+    const float la_dist = desired_la.length();
+    if (la_dist > kMaxLookAhead) {
+        desired_la = desired_la * (kMaxLookAhead / la_dist);
+    }
+    const float alpha_la = 1.0f - std::exp(-kLookAheadStiffness * dt);
+    look_ahead_offset_ += (desired_la - look_ahead_offset_) * alpha_la;
+
+    // 3. Gentle, capped CameraLocus spline bias (relaxed when turning/moving fast)
     hb::math::Vec3 desired_offset{};
     if (has_camera_locus()) {
         advance_locus_param(ball_display_pos, !locus_initialized_);
         locus_initialized_ = true;
 
         const hb::math::Vec3 rail_pt = evaluate_locus_spline(locus_param_);
-        // Pull camera slightly toward the CameraLocus spline on XZ while keeping ball framed
         hb::math::Vec3 to_rail{rail_pt.x - ball_display_pos.x, 0.0f, rail_pt.z - ball_display_pos.z};
         const float dist = to_rail.length();
         if (dist > kPathMaxOffset) {
             to_rail = to_rail * (kPathMaxOffset / dist);
         }
-        // Subtle 20% rail bias so the ball stays centered while previewing upcoming turns
-        desired_offset = to_rail * 0.20f;
+        desired_offset = to_rail * kRailBiasWeight;
+        const float bias_dist = desired_offset.length();
+        if (bias_dist > kMaxRailBias) {
+            desired_offset = desired_offset * (kMaxRailBias / bias_dist);
+        }
+        const float speed_xz = vel_xz.length();
+        const float turn_relax = 1.0f / (1.0f + speed_xz * 0.25f);
+        desired_offset *= turn_relax;
     }
 
-    // Spring damping (0.95 per tick, SPEC_M2.md §4.2)
-    locus_offset_ = locus_offset_ * kPathDamping + desired_offset * (1.0f - kPathDamping);
-    target_ = ball_display_pos + locus_offset_;
+    const float alpha_rail = 1.0f - std::exp(-4.0f * dt);
+    locus_offset_ += (desired_offset - locus_offset_) * alpha_rail;
+    target_ = base_target_ + look_ahead_offset_ + locus_offset_;
 
     // Camera shake decay
     if (shake_amplitude_ > 0.05f) {
-        shake_phase_ += std::max(dt_seconds, 0.01f) * 65.0f;
+        shake_phase_ += dt * 65.0f;
         const hb::math::Vec3 shake_vec{
             std::sin(shake_phase_ * 1.7f) * shake_amplitude_,
             std::cos(shake_phase_ * 2.3f) * shake_amplitude_ * 0.5f,

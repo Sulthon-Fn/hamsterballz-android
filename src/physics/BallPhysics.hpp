@@ -55,14 +55,23 @@ struct BallState {
     static constexpr float kNormalRadius = 26.0f;        // Ball+0x284 (player default)
     static constexpr float kShrunkRadius = 13.0f;        // Ball_Shrink (Odd Race)
     static constexpr float kEightBallRadius = 35.0f;     // Ball_InitPhysicsDefaults (8-ball)
-    static constexpr float kDefaultMaxSpeed = 6.0f;      // units/tick (600 units/s at 100 Hz)
+    static constexpr float kDefaultMaxSpeed = 5.0f;      // Ball+0x188 player default (500 units/s at 100 Hz)
     static constexpr float kShrunkMaxSpeed = 2.5f;       // Ball_Shrink
     static constexpr float kHardSpeedLimit = 1000.0f;    // CollisionMesh+0xC70
     static constexpr float kFrictionDamping = 0.555f;    // CollisionMesh+0xC68
-    static constexpr float kGravityPerTick = 0.14f;      // units/tick^2 (~1400 units/s^2)
-    static constexpr float kWallRestitution = 0.42f;     // wall bounce elasticity
-    static constexpr float kFloorRestitution = 0.25f;    // floor bounce elasticity
+    static constexpr float kAirDamping = 0.99445f;       // (1 - dt) + (1 - 0.555) * dt (verified RE)
+    static constexpr float kGroundRollingDamping = 0.989f;  // calibrated tangential ground drag (unconfirmed in RE)
+    static constexpr float kInputDriveGain = 0.40f;      // calibrated drive gain on 0.12/0.18 input (unconfirmed in RE)
+    static constexpr float kGravityPerTick = 0.120f;     // calibrated grounded baseline gravity (state = 1.25)
+    static constexpr float kAirGravityPerTick = 0.170f;  // calibrated freefall gravity (state = 5.0)
+    static constexpr float kGravityStateGroundMin = 1.25f;      // Ball_Update _DAT_004CF434 (verified RE)
+    static constexpr float kGravityStateSweatMin = 0.25f;       // Ball_Update _DAT_004CF380 (verified RE)
+    static constexpr float kGravityStateAirMax = 5.0f;          // Ball+0x2A4 default (verified RE)
+    static constexpr float kGravityStateHelpInertiaMax = 2.5f;  // E:HELPINERTIA (verified RE)
+    static constexpr float kWallRestitution = 0.38f;     // calibrated wall bounce elasticity (unconfirmed in RE)
+    static constexpr float kFloorRestitution = 0.20f;    // calibrated floor bounce elasticity (unconfirmed in RE)
     static constexpr float kMeshBaseRadius = 27.0f;      // Sphere.MESH scale denominator (0x4CF39C)
+    static constexpr hb::math::Vec3 kHamsterLocalForward{0.0f, 0.0f, -1.0f};  // Hamster-*.MESH nose faces -Z
     static constexpr int kMaxSlideIterations = 3;        // CollisionMesh+0xC60
 
     // Core kinematics (world units; velocity is in world units per 100 Hz tick)
@@ -77,15 +86,21 @@ struct BallState {
     float max_speed = kDefaultMaxSpeed;
     float speed_scale = 1.0f;
     float gravity_scale = 1.0f;
+    float gravity_state = kGravityStateGroundMin;
+    float gravity_magnitude = kGravityStateAirMax;
     float friction_damping = kFrictionDamping;
     GravityPlane gravity_plane = GravityPlane::StandardY;
 
     // Ground, LGP, and surface flags
     bool on_ground = false;
     hb::math::Vec3 ground_normal{0.0f, 1.0f, 0.0f};
-    /** Last Grounded Position (Ball+0x2DC..0x2E4), updated on every Type-2 surface hit. */
+    /** Last Grounded Position (Ball+0x2DC..0x2E4), updated only during stable grounded contact. */
     hb::math::Vec3 last_grounded_pos{0.0f, 0.0f, 0.0f};
     bool has_lgp = false;
+    /** Locked anti-skip respawn point captured during stable grounded rolling in current zone. */
+    hb::math::Vec3 last_valid_safespot{0.0f, 0.0f, 0.0f};
+    bool has_last_valid_safespot = false;
+    std::string last_valid_safespot_filter;
 
     bool sweat_flag = false;            // Ball+0x260 (grip-climbing on steep slopes)
     bool sweat_flash_active = false;    // ToggleTimer.active (+0x268)
@@ -107,8 +122,21 @@ struct BallState {
     int32_t dizzy_immunity_timer = 0;   // Ball+0x2F4 (E:NODIZZY<TIME>)
     int32_t no_control_timer = 0;       // Ball+0x808 (N:NOCONTROL, E:JUMP)
     int32_t jump_cooldown = 0;          // E:JUMP 10-tick cooldown
+    int32_t low_gravity_ticks = 0;      // E:JUMP low-gravity window (0.002x until landing)
+    int32_t dropin_cooldown = 0;        // E:DROPIN 50-tick cooldown
+    int32_t popout_cooldown = 0;        // E:POPOUT 50-tick cooldown
+    int32_t pipebonk_cooldown = 0;      // E:PIPEBONK 10-tick cooldown
+    int32_t tarpit_timer = 0;           // ticks trapped in N:TARPIT before shatter
+    int32_t death_pending_ticks = 0;    // safety counter for E:LIMIT / E:SAFESWITCH fall
     int32_t airborne_ticks = 0;
     float fall_distance = 0.0f;
+
+    /** E:SAFESWITCH(X) 2-char filter (e.g. "(B"), persisted across respawns (Ball+0xC2C). */
+    std::string safespot_filter;
+    /** Accumulated race score (E:JUMP, E:DROPIN, E:PIPEBONK, E:POPOUT, E:ACTION). */
+    int32_t score = 0;
+    /** Geom indices of E:ACTION<ONCE>TRUE</ONCE> triggers already consumed this race. */
+    std::vector<uint32_t> once_triggered_geoms;
 
     bool is_stunned = false;            // Ball+0x2F9 (respawn stun)
     bool show_stars = false;            // Ball+0x2F8 (8 converging stars)
@@ -144,6 +172,9 @@ struct BallState {
 
     /** Computes world transform matrix for Hamster-Waiting / Hamster-Trot1..3 (counter-rotated). */
     [[nodiscard]] hb::math::Mat4 hamster_model_matrix(float interp_alpha = 1.0f) const;
+
+    /** Computes world-space horizontal forward heading of the hamster mesh (excludes tumble pitch). */
+    [[nodiscard]] hb::math::Vec3 hamster_forward_world(float interp_alpha = 1.0f) const;
 
     /** Computes interpolated center position between prev_position and position. */
     [[nodiscard]] hb::math::Vec3 interpolated_position(float interp_alpha) const {

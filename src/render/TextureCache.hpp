@@ -25,13 +25,20 @@ public:
     void shutdown();
 
     [[nodiscard]] GLuint get_or_load(const std::string& bare_filename);
+    [[nodiscard]] TextureEntry get_entry(const std::string& bare_filename);
+    [[nodiscard]] TextureEntry load_absolute_path(const std::string& full_path,
+                                                  bool clamp_to_edge = true);
     [[nodiscard]] GLuint white_texture() const { return white_tex_; }
     [[nodiscard]] size_t loaded_count() const { return cache_.size(); }
     [[nodiscard]] size_t missing_count() const { return missing_count_; }
 
 private:
     void build_directory_index();
-    [[nodiscard]] GLuint create_rgba_texture(int width, int height, const unsigned char* rgba);
+    [[nodiscard]] GLuint create_rgba_texture(int width,
+                                             int height,
+                                             const unsigned char* rgba,
+                                             bool clamp_to_edge = false,
+                                             bool generate_mips = true);
 
     const GlApi* gl_ = nullptr;
     std::string textures_dir_;

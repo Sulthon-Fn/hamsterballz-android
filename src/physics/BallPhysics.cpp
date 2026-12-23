@@ -17,16 +17,8 @@ float wrap_angle_pi(float a) {
     return a;
 }
 
-float compute_facing_yaw(GravityPlane plane, const hb::math::Vec3& v) {
-    switch (plane) {
-        case GravityPlane::StandardY:
-            return std::atan2(v.x, v.z);
-        case GravityPlane::TiltedX:
-            return std::atan2(-v.y, v.z);
-        case GravityPlane::PlaneZ:
-            return std::atan2(v.x, v.y);
-    }
-    return std::atan2(v.x, v.z);
+hb::math::Quat quat_conjugate(const hb::math::Quat& q) {
+    return {q.w, -q.x, -q.y, -q.z};
 }
 
 hb::math::Quat quat_align_y_to_up(const hb::math::Vec3& up) {
@@ -40,6 +32,27 @@ hb::math::Quat quat_align_y_to_up(const hb::math::Vec3& up) {
     }
     const hb::math::Vec3 axis = default_up.cross(up).normalized();
     return hb::math::Quat::from_axis_angle(axis, std::acos(d));
+}
+
+hb::math::Vec3 up_for_gravity_plane(GravityPlane plane) {
+    switch (plane) {
+        case GravityPlane::StandardY:
+            return {0.0f, 1.0f, 0.0f};
+        case GravityPlane::TiltedX:
+            return {1.0f, 0.0f, 0.0f};
+        case GravityPlane::PlaneZ:
+            return {0.0f, 0.0f, -1.0f};
+    }
+    return {0.0f, 1.0f, 0.0f};
+}
+
+float compute_facing_yaw(GravityPlane plane, const hb::math::Vec3& v) {
+    // Hamster-*.MESH local nose faces (0, 0, -1).
+    // Mat4::rotate_y(yaw) maps (0, 0, -1) -> (-sin(yaw), 0, -cos(yaw)).
+    // Transform v into plane-local space so all 3 gravity planes face +v consistently.
+    const hb::math::Vec3 up = up_for_gravity_plane(plane);
+    const hb::math::Vec3 v_local = quat_conjugate(quat_align_y_to_up(up)).rotate(v);
+    return std::atan2(-v_local.x, -v_local.z);
 }
 
 }  // namespace
@@ -73,6 +86,13 @@ hb::math::Mat4 BallState::hamster_model_matrix(float interp_alpha) const {
            hb::math::Mat4::scale(mesh_scale());
 }
 
+hb::math::Vec3 BallState::hamster_forward_world(float /*interp_alpha*/) const {
+    const hb::math::Mat4 rot =
+        hb::math::Mat4::from_quat(quat_align_y_to_up(up_dir())) *
+        hb::math::Mat4::rotate_y(hamster_yaw);
+    return rot.transform_point(kHamsterLocalForward).normalized();
+}
+
 void BallPhysics::reset(BallState& ball, const hb::math::Vec3& spawn_pos) {
     const int32_t saved_dizzy = ball.dizzy_total_count;
     const int32_t saved_broken = ball.broken_total_count;
@@ -83,6 +103,9 @@ void BallPhysics::reset(BallState& ball, const hb::math::Vec3& spawn_pos) {
     ball.prev_position = spawn_pos;
     ball.last_grounded_pos = spawn_pos;
     ball.has_lgp = true;
+    ball.last_valid_safespot = spawn_pos;
+    ball.has_last_valid_safespot = true;
+    ball.last_valid_safespot_filter.clear();
     ball.display_pos = spawn_pos;
     ball.cam_follow_factor = 1.0f;
     ball.cam_snap_flag = true;
@@ -184,7 +207,15 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
                                       const CollisionWorld& world,
                                       std::vector<PhysicsEvent>* out_events) {
     const hb::math::Vec3 query_pos = ball.has_lgp ? ball.last_grounded_pos : ball.position;
-    auto spot = world.find_closest_safespot(query_pos, ball.radius);
+    auto spot = world.find_closest_safespot(
+        query_pos, ball.radius, ball.safespot_filter, static_cast<int32_t>(ball.gravity_plane));
+    if (ball.has_last_valid_safespot && ball.safespot_filter == ball.last_valid_safespot_filter) {
+        const hb::math::Vec3 up = ball.up_dir();
+        if (!spot.has_value() ||
+            spot->dot(up) < ball.last_valid_safespot.dot(up) - 120.0f) {
+            spot = ball.last_valid_safespot;
+        }
+    }
     if (!spot.has_value()) {
         spot = world.find_spawn_position(ball.radius, ball.gravity_dir());
     }
@@ -197,6 +228,9 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.prev_position = *spot;
     ball.last_grounded_pos = *spot;
     ball.has_lgp = true;
+    ball.last_valid_safespot = *spot;
+    ball.has_last_valid_safespot = true;
+    ball.last_valid_safespot_filter = ball.safespot_filter;
     ball.velocity = {};
     ball.force_accum = {};
     ball.on_ground = true;
@@ -209,6 +243,15 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.bounce_count = 0;
     ball.impact_count = 0;
     ball.no_control_timer = 0;
+    ball.low_gravity_ticks = 0;
+    ball.gravity_state = BallState::kGravityStateGroundMin;
+    ball.gravity_magnitude = BallState::kGravityStateAirMax;
+    ball.sweat_flag = false;
+    ball.hamster_spin_speed = 0.0f;
+    ball.hamster_pitch = 0.0f;
+    ball.ground_normal = ball.up_dir();
+    ball.tarpit_timer = 0;
+    ball.death_pending_ticks = 0;
     ball.airborne_ticks = 0;
     ball.fall_distance = 0.0f;
 
@@ -241,6 +284,48 @@ void BallPhysics::process_triggers(BallState& ball,
                                    std::vector<PhysicsEvent>* out_events) {
     const auto overlaps = world.query_triggers(ball.position, ball.radius);
     for (const auto& ov : overlaps) {
+        // Skip already-consumed E:ACTION<ONCE>TRUE</ONCE> triggers without spamming events.
+        if (ov.kind == TriggerKind::Action && ov.param_once &&
+            std::find(ball.once_triggered_geoms.begin(), ball.once_triggered_geoms.end(),
+                      ov.geom_index) != ball.once_triggered_geoms.end()) {
+            continue;
+        }
+
+        // Skip cooldown-gated triggers while on cooldown so HUD/SFX events don't spam every tick.
+        if (((ov.kind == TriggerKind::Jump || ov.kind == TriggerKind::JumpFirst ||
+              ov.kind == TriggerKind::JumpSecond) && ball.jump_cooldown > 0) ||
+            ((ov.kind == TriggerKind::DropIn || ov.kind == TriggerKind::PipeRandom) &&
+             ball.dropin_cooldown > 0) ||
+            (ov.kind == TriggerKind::PopOut && ball.popout_cooldown > 0) ||
+            (ov.kind == TriggerKind::PipeBonk && ball.pipebonk_cooldown > 0)) {
+            continue;
+        }
+
+        // Skip E:LIMIT volumes that do not match the active gravity plane (or shrunk pipe mode).
+        if (ov.kind == TriggerKind::Limit) {
+            if (ov.param_time == -1) {
+                if (!ball.is_shrunk) {
+                    continue;
+                }
+            } else if (static_cast<int32_t>(ball.gravity_plane) != ov.param_time) {
+                continue;
+            }
+        }
+
+        // Skip redundant or unsafe mid-fall E:SAFESWITCH / E:GRAVITY events.
+        if (ov.kind == TriggerKind::SafeSwitch) {
+            const bool mid_fatal_fall =
+                ball.death_pending || ball.needs_respawn || ball.in_tarpit ||
+                (!ball.on_ground && ball.fall_distance > ball.radius * 4.0f);
+            if (mid_fatal_fall || ball.safespot_filter == ov.param_tag) {
+                continue;
+            }
+        }
+        if (ov.kind == TriggerKind::Gravity &&
+            static_cast<int32_t>(ball.gravity_plane) == std::clamp(ov.param_time, 0, 2)) {
+            continue;
+        }
+
         if (out_events != nullptr) {
             out_events->push_back(PhysicsEvent{
                 PhysicsEvent::Type::TriggerEntered,
@@ -304,16 +389,71 @@ void BallPhysics::process_triggers(BallState& ball,
                 break;
 
             case TriggerKind::Jump:
-                if (ball.jump_cooldown <= 0) {
-                    ball.velocity += ball.up_dir() * 6.0f;
-                    ball.jump_cooldown = 10;
-                    ball.no_control_timer = std::max(ball.no_control_timer, 10);
+                if (ball.velocity.dot(ball.up_dir()) < 1.0f) {
+                    ball.velocity += ball.up_dir() * 2.0f;
+                }
+                ball.jump_cooldown = 10;
+                ball.no_control_timer = std::max(ball.no_control_timer, 10);
+                ball.low_gravity_ticks = 20;
+                grant_dizzy_immunity(ball, 200);
+                break;
+
+            case TriggerKind::DropIn:
+                ball.dropin_cooldown = 50;
+                grant_dizzy_immunity(ball, 200);
+                break;
+
+            case TriggerKind::PopOut:
+                ball.popout_cooldown = 50;
+                grant_dizzy_immunity(ball, 100);
+                break;
+
+            case TriggerKind::PipeBonk:
+                ball.pipebonk_cooldown = 10;
+                grant_dizzy_immunity(ball, 100);
+                break;
+
+            case TriggerKind::SafeSwitch:
+                // DispatchCollisionEvents (0x40C6FC L79-93): ONLY updates safespot_filter.
+                ball.safespot_filter = ov.param_tag;
+                if (auto sp = world.find_closest_safespot(
+                        ball.position, ball.radius, ball.safespot_filter,
+                        static_cast<int32_t>(ball.gravity_plane))) {
+                    ball.last_valid_safespot = *sp;
+                    ball.has_last_valid_safespot = true;
+                    ball.last_valid_safespot_filter = ball.safespot_filter;
+                }
+                break;
+
+            case TriggerKind::Gravity:
+                ball.gravity_plane = static_cast<GravityPlane>(std::clamp(ov.param_time, 0, 2));
+                ball.ground_normal = ball.up_dir();
+                break;
+
+            case TriggerKind::HelpInertia:
+                ball.gravity_magnitude = BallState::kGravityStateHelpInertiaMax;
+                break;
+
+            case TriggerKind::UnhelpInertia:
+                ball.gravity_magnitude = BallState::kGravityStateAirMax;
+                break;
+
+            case TriggerKind::Action:
+                ball.score += ov.param_score;
+                if (ov.param_once) {
+                    ball.once_triggered_geoms.push_back(ov.geom_index);
                 }
                 break;
 
             case TriggerKind::Shrink:
                 if (!ball.is_shrunk) {
                     shrink(ball);
+                    if (const auto sc = world.find_ref_point("SHRINKCENTER")) {
+                        ball.position = *sc;
+                        ball.prev_position = *sc;
+                        ball.velocity = {0.0f, -1.0f, 0.0f};
+                        ball.cam_snap_flag = true;
+                    }
                 }
                 break;
 
@@ -322,6 +462,35 @@ void BallPhysics::process_triggers(BallState& ball,
                     grow(ball);
                 }
                 break;
+
+            case TriggerKind::JumpFirst:
+            case TriggerKind::JumpSecond: {
+                const char* target =
+                    (ov.kind == TriggerKind::JumpFirst) ? "JUMPPIPE1" : "JUMPPIPE2";
+                if (const auto pt = world.find_ref_point(target)) {
+                    ball.position = *pt;
+                    ball.prev_position = *pt;
+                    ball.velocity = {0.0f, 16.0f, 0.0f};
+                    ball.jump_cooldown = 30;
+                    grant_dizzy_immunity(ball, 200);
+                    ball.cam_snap_flag = true;
+                }
+                break;
+            }
+
+            case TriggerKind::PipeRandom: {
+                const char* target =
+                    ((ball.tick_count & 1U) == 0U) ? "PIPERANDOM1" : "PIPERANDOM2";
+                if (const auto pt = world.find_ref_point(target)) {
+                    ball.position = *pt;
+                    ball.prev_position = *pt;
+                    ball.velocity = {0.0f, -1.0f, 0.0f};
+                    ball.dropin_cooldown = 50;
+                    grant_dizzy_immunity(ball, 200);
+                    ball.cam_snap_flag = true;
+                }
+                break;
+            }
 
             case TriggerKind::Swallow:
                 trigger_shatter(ball, "E:SWALLOW", out_events);
@@ -375,11 +544,11 @@ void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3
     }
 
     // 3. Hamster smooth facing yaw (Ball_Update L936-968)
-    if (tan_dist > 0.05f && !ball.hamster_yaw_forced) {
+    if (tan_dist > 0.02f && !ball.hamster_yaw_forced) {
         ball.hamster_target_yaw = compute_facing_yaw(ball.gravity_plane, dp_tan);
     }
     const float diff = wrap_angle_pi(ball.hamster_target_yaw - ball.hamster_yaw);
-    const float max_turn = ball.hamster_yaw_forced ? 0.26f : 0.08f;
+    const float max_turn = ball.hamster_yaw_forced ? 0.30f : 0.14f;
     ball.hamster_yaw = wrap_angle_pi(ball.hamster_yaw + std::clamp(diff, -max_turn, max_turn));
     ball.hamster_yaw_forced = false;
 
@@ -399,13 +568,15 @@ void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3
     }
 
     // 5. Camera smooth target display_pos (Ball_Update L1042-1074)
-    ball.display_pos += (ball.position - ball.display_pos) * ball.cam_follow_factor;
-    if (!ball.on_ground) {
+    // Note: original ball+0x768 is active flag (cleared only on fall-off/limit/tarpit),
+    // NOT on_ground — damping while merely bouncing or going down a steep slope caused huge lag.
+    const bool ball_active = !ball.death_pending && !ball.needs_respawn && !ball.in_tarpit;
+    if (!ball_active) {
         ball.cam_follow_factor *= 0.85f;  // _DAT_004CF4C0
     } else {
-        ball.cam_follow_factor = std::max(ball.cam_follow_factor, 0.01f);
-        ball.cam_follow_factor = std::min(1.0f, ball.cam_follow_factor * 1.05f);
+        ball.cam_follow_factor = std::min(1.0f, std::max(ball.cam_follow_factor, 0.25f) * 1.25f);
     }
+    ball.display_pos += (ball.position - ball.display_pos) * ball.cam_follow_factor;
     if (ball.cam_snap_flag) {
         ball.display_pos = ball.position;
         ball.cam_snap_flag = false;
@@ -432,6 +603,18 @@ void BallPhysics::step_fixed(BallState& ball,
     }
     if (ball.jump_cooldown > 0) {
         --ball.jump_cooldown;
+    }
+    if (ball.low_gravity_ticks > 0) {
+        --ball.low_gravity_ticks;
+    }
+    if (ball.dropin_cooldown > 0) {
+        --ball.dropin_cooldown;
+    }
+    if (ball.popout_cooldown > 0) {
+        --ball.popout_cooldown;
+    }
+    if (ball.pipebonk_cooldown > 0) {
+        --ball.pipebonk_cooldown;
     }
     if (ball.water_timer > 0) {
         --ball.water_timer;
@@ -469,6 +652,11 @@ void BallPhysics::step_fixed(BallState& ball,
     // Frozen states (tarpit / respawn stun) lock position cleanly.
     if (ball.in_tarpit || ball.is_stunned) {
         ball.velocity = {};
+        if (ball.in_tarpit && !ball.needs_respawn) {
+            if (++ball.tarpit_timer >= 150) {
+                trigger_shatter(ball, "N:TARPIT timeout", out_events);
+            }
+        }
         update_visual_transforms(ball, {});
         return;
     }
@@ -476,19 +664,20 @@ void BallPhysics::step_fixed(BallState& ball,
     // --- Phase 3: Add input velocity & clamp (Ball_AdvancePositionOrCollision Phase 2) ---
     if (input_vel.length_sq() > 0.0f) {
         const float old_speed = ball.velocity.length();
-        // Horizontal driving speed soft-cap respects ball.max_speed (and 0.25x if shrunk)
-        const float effective_max = ball.is_shrunk ? (ball.max_speed * 0.25f) : ball.max_speed;
+        const hb::math::Vec3 effective_input = input_vel * BallState::kInputDriveGain;
+        // Horizontal driving speed soft-cap respects ball.max_speed (5.0 normal, 2.5 shrunk).
+        const float effective_max = ball.max_speed;
         const hb::math::Vec3 horiz_before = ball.velocity - up * ball.velocity.dot(up);
-        const hb::math::Vec3 horiz_input = input_vel - up * input_vel.dot(up);
+        const hb::math::Vec3 horiz_input = effective_input - up * effective_input.dot(up);
         const hb::math::Vec3 horiz_after = horiz_before + horiz_input;
         const float horiz_speed = horiz_after.length();
 
         if (horiz_speed > effective_max && horiz_speed > horiz_before.length()) {
             const float cap = std::max(horiz_before.length(), effective_max);
             const hb::math::Vec3 clamped_horiz = horiz_after * (cap / horiz_speed);
-            ball.velocity = clamped_horiz + up * (ball.velocity.dot(up) + input_vel.dot(up));
+            ball.velocity = clamped_horiz + up * (ball.velocity.dot(up) + effective_input.dot(up));
         } else {
-            ball.velocity += input_vel;
+            ball.velocity += effective_input;
         }
 
         // Hard limit cap (CollisionMesh+0xC70 = 1000.0)
@@ -499,19 +688,38 @@ void BallPhysics::step_fixed(BallState& ball,
         }
     }
 
-    // --- Phase 4: Damping (Ball_AdvancePositionOrCollision Phase 3) ---
-    // damping = (1 - dt) + (1 - friction_damping) * dt = 0.99445f at dt=0.01, friction=0.555
-    const float damping = (1.0f - dt) + (1.0f - ball.friction_damping) * dt;
-    ball.velocity *= damping;
+    // --- Phase 4: Damping (air vs grounded rolling resistance) ---
+    // air_damping = (1 - dt) + (1 - friction_damping) * dt = 0.99445f at dt=0.01, friction=0.555
+    const float air_damping = (1.0f - dt) + (1.0f - ball.friction_damping) * dt;
+    if (ball.on_ground && !ball.on_ice) {
+        const hb::math::Vec3 v_norm = up * ball.velocity.dot(up);
+        const hb::math::Vec3 v_tan = ball.velocity - v_norm;
+        ball.velocity = v_tan * BallState::kGroundRollingDamping + v_norm * air_damping;
+    } else {
+        ball.velocity *= air_damping;
+    }
 
-    // --- Phase 5: Apply gravity before swept move ---
-    ball.velocity += g_dir * (BallState::kGravityPerTick * ball.gravity_scale);
+    // --- Phase 5: Apply dynamic gravity before swept move (Ball_Update L771-888) ---
+    float g_tick = 0.0f;
+    if (ball.gravity_state <= BallState::kGravityStateGroundMin) {
+        g_tick = BallState::kGravityPerTick *
+                 (ball.gravity_state / BallState::kGravityStateGroundMin);
+    } else {
+        const float span = BallState::kGravityStateAirMax - BallState::kGravityStateGroundMin;
+        const float alpha = std::clamp(
+            (ball.gravity_state - BallState::kGravityStateGroundMin) / span, 0.0f, 1.0f);
+        g_tick = BallState::kGravityPerTick +
+                 (BallState::kAirGravityPerTick - BallState::kGravityPerTick) * alpha;
+    }
+    const float jump_grav_mult = (ball.low_gravity_ticks > 0) ? 0.002f : 1.0f;
+    ball.velocity += g_dir * (g_tick * ball.gravity_scale * jump_grav_mult);
 
     // --- Phase 6: Multi-iteration swept-sphere slide-and-collide (up to 3 iterations) ---
     hb::math::Vec3 pos = ball.position;
     hb::math::Vec3 remaining = ball.velocity;
     bool hit_any = false;
     bool hit_ground = false;
+    bool hit_steep = false;
     hb::math::Vec3 best_ground_normal = up;
     float max_impact_normal_speed = 0.0f;
 
@@ -549,11 +757,8 @@ void BallPhysics::step_fixed(BallState& ball,
             hit_ground = true;
             best_ground_normal = n;
         }
-
-        // Pass 1: Type-2 hit updates Last Grounded Position (LGP, Ball+0x2DC..0x2E4)
-        if (is_floor_like && !ball.in_tarpit) {
-            ball.last_grounded_pos = pos;
-            ball.has_lgp = true;
+        if (is_steep_slope) {
+            hit_steep = true;
         }
 
         // Emit collision event
@@ -610,12 +815,27 @@ void BallPhysics::step_fixed(BallState& ball,
         ball.ground_normal = best_ground_normal;
         ball.airborne_ticks = 0;
         ball.fall_distance = 0.0f;
+        ball.low_gravity_ticks = 0;
+        ball.gravity_state *= 0.5f;
+        if (hit_steep && ball.velocity.length() < 1.25f) {
+            const float sweat_min = ball.is_shrunk
+                ? (BallState::kGravityStateSweatMin * 0.25f)
+                : BallState::kGravityStateSweatMin;
+            ball.gravity_state = std::max(ball.gravity_state, sweat_min);
+        } else {
+            ball.gravity_state = std::max(ball.gravity_state, BallState::kGravityStateGroundMin);
+        }
     } else {
         ++ball.airborne_ticks;
         const float fall_step = displacement.dot(g_dir);
         if (fall_step > 0.0f) {
             ball.fall_distance += fall_step;
         }
+        ball.gravity_state *= 1.5f;
+        const float air_cap = ball.is_shrunk
+            ? (ball.gravity_magnitude * 0.25f)
+            : ball.gravity_magnitude;
+        ball.gravity_state = std::min(ball.gravity_state, air_cap);
     }
 
     // --- Phase 8: Dizzy & Fall-Off / Shatter state machine (SPEC_M2.md §1.7) ---
@@ -640,19 +860,68 @@ void BallPhysics::step_fixed(BallState& ball,
         }
     }
 
-    // Fall-off detection: falling far below world bounds or stopped after death_pending
+    // Fall-off detection: gravity-plane aware out-of-bounds or stopped after death_pending
     if (!world.solid_triangles().empty()) {
-        const float void_y = world.world_bounds().min.y - 250.0f;
-        if (ball.position.y < void_y) {
+        const auto& bounds = world.world_bounds();
+        bool fell_out = false;
+        switch (ball.gravity_plane) {
+            case GravityPlane::StandardY:
+                fell_out = (ball.position.y < bounds.min.y - 250.0f);
+                break;
+            case GravityPlane::TiltedX:
+                fell_out = (ball.position.x < bounds.min.x - 250.0f);
+                break;
+            case GravityPlane::PlaneZ:
+                fell_out = (ball.position.z > bounds.max.z + 250.0f);
+                break;
+        }
+        if (fell_out) {
             ball.death_pending = true;
             trigger_shatter(ball, "Fell below world bounds", out_events);
         }
     }
 
     if (ball.death_pending && !ball.needs_respawn) {
+        ++ball.death_pending_ticks;
         const float primary_delta = std::abs(displacement.dot(g_dir));
-        if (hit_ground && primary_delta < 0.05f) {
+        if ((hit_ground && primary_delta < 0.05f) || ball.death_pending_ticks >= 120) {
             trigger_shatter(ball, "Stopped after death_pending fall", out_events);
+        }
+    }
+
+    // Clear stale non-lethal bounce_count once ball has settled smoothly on solid ground.
+    if (hit_ground && !ball.death_pending && !ball.needs_respawn &&
+        impact_fall_distance <= 0.01f && max_impact_normal_speed < 0.5f) {
+        ball.bounce_count = 0;
+    }
+
+    // Anti-skip LGP & valid SAFESPOT lock: only update during stable, non-fatal grounded rolling.
+    const bool stable_ground_contact =
+        hit_ground &&
+        !ball.in_tarpit &&
+        !ball.death_pending &&
+        !ball.needs_respawn &&
+        !ball.is_stunned &&
+        ball.bounce_count == 0 &&
+        ball.impact_count == 0 &&
+        impact_fall_distance <= ball.radius * 3.0f &&
+        max_impact_normal_speed < 6.0f;
+    if (stable_ground_contact) {
+        ball.last_grounded_pos = ball.position;
+        ball.has_lgp = true;
+        if (auto sp = world.find_closest_safespot(
+                ball.position, ball.radius, ball.safespot_filter,
+                static_cast<int32_t>(ball.gravity_plane))) {
+            const bool same_zone = (ball.safespot_filter == ball.last_valid_safespot_filter);
+            const bool huge_drop_without_switch =
+                ball.has_last_valid_safespot && same_zone &&
+                (sp->dot(up) < ball.last_valid_safespot.dot(up) - 180.0f) &&
+                (ball.position.dot(up) > sp->dot(up) + 120.0f);
+            if (!huge_drop_without_switch) {
+                ball.last_valid_safespot = *sp;
+                ball.has_last_valid_safespot = true;
+                ball.last_valid_safespot_filter = ball.safespot_filter;
+            }
         }
     }
 

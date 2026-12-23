@@ -9,7 +9,141 @@
 
 namespace hb::input {
 
-InputMapper::InputMapper(const InputConfig& cfg) : config_(cfg) {}
+InputMapper::InputMapper(const InputConfig& cfg) : config_(cfg) {
+    reset_virtual_analog();
+}
+
+TouchUiLayout InputMapper::compute_touch_ui_layout(int viewport_w,
+                                                   int viewport_h,
+                                                   float radius_norm_h) noexcept {
+    TouchUiLayout out;
+    const float W = static_cast<float>(std::max(viewport_w, 1));
+    const float H = static_cast<float>(std::max(viewport_h, 1));
+    const float S = std::min(W, H);
+
+    out.viewport_w = W;
+    out.viewport_h = H;
+    out.ring_radius_px = std::clamp(radius_norm_h, 0.08f, 0.24f) * S;
+    out.knob_radius_px = out.ring_radius_px * 0.42f;
+
+    const float margin = 0.065f * S;
+    out.base_cx_px = margin + out.ring_radius_px;
+    out.base_cy_px = H - (margin + out.ring_radius_px);
+
+    const float pad = 0.03f * S;
+    out.origin_min_x_px = out.ring_radius_px + pad;
+    out.origin_max_x_px = std::max(out.origin_min_x_px, W * 0.44f);
+    out.origin_min_y_px = std::min(out.base_cy_px, H * 0.30f + out.ring_radius_px);
+    out.origin_max_y_px = std::max(out.origin_min_y_px, H - out.ring_radius_px - pad);
+    out.zone_max_x_px = W * 0.48f;
+    out.zone_min_y_px = H * 0.25f;
+
+    out.reset_w_px = 0.22f * S;
+    out.reset_h_px = 0.095f * S;
+    out.reset_x_px = W - 0.055f * S - out.reset_w_px;
+    out.reset_y_px = H - 0.075f * S - out.reset_h_px;
+    return out;
+}
+
+void InputMapper::set_viewport_size(int width, int height) {
+    const int w = std::max(width, 1);
+    const int h = std::max(height, 1);
+    const bool changed = (w != viewport_w_ || h != viewport_h_);
+    viewport_w_ = w;
+    viewport_h_ = h;
+    if (changed && !analog_active_) {
+        const auto layout = compute_touch_ui_layout(
+            viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+        analog_origin_x_ = layout.base_cx_px;
+        analog_origin_y_ = layout.base_cy_px;
+        analog_knob_x_ = layout.base_cx_px;
+        analog_knob_y_ = layout.base_cy_px;
+    }
+}
+
+void InputMapper::set_virtual_analog_enabled(bool enabled) {
+    if (config_.virtual_analog_enabled != enabled) {
+        config_.virtual_analog_enabled = enabled;
+        reset_virtual_analog();
+        touch_active_ = false;
+        active_finger_ = -1;
+        touch_dx_ = 0.0f;
+        touch_dy_ = 0.0f;
+        for (auto& f : fingers_) {
+            f = TrackedFinger{};
+        }
+        gesture_max_fingers_ = 0;
+        gesture_any_drag_ = false;
+    }
+}
+
+void InputMapper::reset_virtual_analog() {
+    const auto layout = compute_touch_ui_layout(
+        viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+    analog_active_ = false;
+    analog_finger_id_ = -1;
+    analog_origin_x_ = layout.base_cx_px;
+    analog_origin_y_ = layout.base_cy_px;
+    analog_knob_x_ = layout.base_cx_px;
+    analog_knob_y_ = layout.base_cy_px;
+    analog_axis_x_ = 0.0f;
+    analog_axis_y_ = 0.0f;
+    reset_btn_active_ = false;
+    reset_btn_finger_id_ = -1;
+    reset_btn_inside_ = false;
+}
+
+VirtualAnalogVisualState InputMapper::virtual_analog_visual_state() const noexcept {
+    const auto layout = compute_touch_ui_layout(
+        viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+    VirtualAnalogVisualState s;
+    s.visible = config_.virtual_analog_enabled;
+    s.active = analog_active_;
+    s.reset_pressed = reset_btn_active_ && reset_btn_inside_;
+    s.origin_x_px = analog_active_ ? analog_origin_x_ : layout.base_cx_px;
+    s.origin_y_px = analog_active_ ? analog_origin_y_ : layout.base_cy_px;
+    s.knob_x_px = analog_active_ ? analog_knob_x_ : layout.base_cx_px;
+    s.knob_y_px = analog_active_ ? analog_knob_y_ : layout.base_cy_px;
+    s.ring_radius_px = layout.ring_radius_px;
+    s.knob_radius_px = layout.knob_radius_px;
+    s.axis_x = analog_axis_x_;
+    s.axis_y = analog_axis_y_;
+    s.reset_x_px = layout.reset_x_px;
+    s.reset_y_px = layout.reset_y_px;
+    s.reset_w_px = layout.reset_w_px;
+    s.reset_h_px = layout.reset_h_px;
+    return s;
+}
+
+void InputMapper::update_virtual_analog_from_px(float px, float py) {
+    const auto layout = compute_touch_ui_layout(
+        viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+    const float r = std::max(layout.ring_radius_px, 1e-4f);
+    const float dx = px - analog_origin_x_;
+    const float dy = py - analog_origin_y_;
+    const float dist = std::hypot(dx, dy);
+
+    if (dist <= r) {
+        analog_knob_x_ = px;
+        analog_knob_y_ = py;
+    } else {
+        const float inv = r / dist;
+        analog_knob_x_ = analog_origin_x_ + dx * inv;
+        analog_knob_y_ = analog_origin_y_ + dy * inv;
+    }
+
+    const float clamped = std::min(dist / r, 1.0f);
+    const float dz = std::clamp(config_.virtual_analog_deadzone, 0.0f, 0.9f);
+    if (clamped <= dz || dist <= 1e-5f) {
+        analog_axis_x_ = 0.0f;
+        analog_axis_y_ = 0.0f;
+        return;
+    }
+
+    const float strength = std::clamp((clamped - dz) / (1.0f - dz), 0.0f, 1.0f);
+    analog_axis_x_ = (dx / dist) * strength;
+    analog_axis_y_ = (dy / dist) * strength;
+}
 
 void InputMapper::begin_tick() {
     mouse_dx_ = 0.0f;
@@ -36,6 +170,7 @@ void InputMapper::reset_all() {
     }
     gesture_max_fingers_ = 0;
     gesture_any_drag_ = false;
+    reset_virtual_analog();
 }
 
 void InputMapper::set_keyboard_directions(bool up, bool down, bool left, bool right) {
@@ -56,6 +191,10 @@ void InputMapper::feed_gamepad_axes(float raw_x_norm, float raw_y_norm) {
 }
 
 bool InputMapper::is_touch_control_finger(int64_t finger_id) const {
+    if (config_.virtual_analog_enabled) {
+        return (analog_active_ && finger_id == analog_finger_id_) ||
+               (reset_btn_active_ && finger_id == reset_btn_finger_id_);
+    }
     for (const auto& f : fingers_) {
         if (f.active && f.id == finger_id) {
             return f.zone != TouchZone::Trackpad;
@@ -65,6 +204,28 @@ bool InputMapper::is_touch_control_finger(int64_t finger_id) const {
 }
 
 void InputMapper::feed_touch_down(int64_t finger_id, float norm_x, float norm_y) {
+    if (config_.virtual_analog_enabled) {
+        const auto layout = compute_touch_ui_layout(
+            viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+        const float px = norm_x * layout.viewport_w;
+        const float py = norm_y * layout.viewport_h;
+
+        if (!reset_btn_active_ && layout.reset_button_contains(px, py)) {
+            reset_btn_active_ = true;
+            reset_btn_finger_id_ = finger_id;
+            reset_btn_inside_ = true;
+            return;
+        }
+        if (!analog_active_ && layout.analog_zone_contains(px, py)) {
+            analog_active_ = true;
+            analog_finger_id_ = finger_id;
+            analog_origin_x_ = std::clamp(px, layout.origin_min_x_px, layout.origin_max_x_px);
+            analog_origin_y_ = std::clamp(py, layout.origin_min_y_px, layout.origin_max_y_px);
+            update_virtual_analog_from_px(px, py);
+            return;
+        }
+        return;
+    }
     TouchZone zone = TouchZone::Trackpad;
     if (norm_x <= 0.16f && norm_y <= 0.16f) {
         zone = TouchZone::ResetCorner;
@@ -119,6 +280,22 @@ void InputMapper::feed_touch_motion(int64_t finger_id,
                                     float norm_y,
                                     float dx_norm,
                                     float dy_norm) {
+    if (config_.virtual_analog_enabled) {
+        const auto layout = compute_touch_ui_layout(
+            viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+        const float px = norm_x * layout.viewport_w;
+        const float py = norm_y * layout.viewport_h;
+        if (analog_active_ && finger_id == analog_finger_id_) {
+            update_virtual_analog_from_px(px, py);
+        } else if (reset_btn_active_ && finger_id == reset_btn_finger_id_) {
+            constexpr float kHysteresis = 18.0f;
+            reset_btn_inside_ = (px >= layout.reset_x_px - kHysteresis &&
+                                 px <= layout.reset_x_px + layout.reset_w_px + kHysteresis &&
+                                 py >= layout.reset_y_px - kHysteresis &&
+                                 py <= layout.reset_y_px + layout.reset_h_px + kHysteresis);
+        }
+        return;
+    }
     TrackedFinger* slot = nullptr;
     for (auto& f : fingers_) {
         if (f.active && f.id == finger_id) {
@@ -166,6 +343,29 @@ void InputMapper::feed_touch_motion(int64_t finger_id,
 }
 
 void InputMapper::feed_touch_up(int64_t finger_id) {
+    if (config_.virtual_analog_enabled) {
+        if (reset_btn_active_ && finger_id == reset_btn_finger_id_) {
+            if (reset_btn_inside_) {
+                respawn_edge_ = true;
+            }
+            reset_btn_active_ = false;
+            reset_btn_finger_id_ = -1;
+            reset_btn_inside_ = false;
+        }
+        if (analog_active_ && finger_id == analog_finger_id_) {
+            const auto layout = compute_touch_ui_layout(
+                viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+            analog_active_ = false;
+            analog_finger_id_ = -1;
+            analog_origin_x_ = layout.base_cx_px;
+            analog_origin_y_ = layout.base_cy_px;
+            analog_knob_x_ = layout.base_cx_px;
+            analog_knob_y_ = layout.base_cy_px;
+            analog_axis_x_ = 0.0f;
+            analog_axis_y_ = 0.0f;
+        }
+        return;
+    }
     for (auto& f : fingers_) {
         if (f.active && f.id == finger_id) {
             if (f.zone == TouchZone::ResetCorner && f.max_travel < 0.05f) {
@@ -201,6 +401,26 @@ void InputMapper::feed_touch_up(int64_t finger_id) {
 }
 
 void InputMapper::feed_touch_cancel(int64_t finger_id) {
+    if (config_.virtual_analog_enabled) {
+        if (reset_btn_active_ && finger_id == reset_btn_finger_id_) {
+            reset_btn_active_ = false;
+            reset_btn_finger_id_ = -1;
+            reset_btn_inside_ = false;
+        }
+        if (analog_active_ && finger_id == analog_finger_id_) {
+            const auto layout = compute_touch_ui_layout(
+                viewport_w_, viewport_h_, config_.virtual_analog_radius_norm_h);
+            analog_active_ = false;
+            analog_finger_id_ = -1;
+            analog_origin_x_ = layout.base_cx_px;
+            analog_origin_y_ = layout.base_cy_px;
+            analog_knob_x_ = layout.base_cx_px;
+            analog_knob_y_ = layout.base_cy_px;
+            analog_axis_x_ = 0.0f;
+            analog_axis_y_ = 0.0f;
+        }
+        return;
+    }
     for (auto& f : fingers_) {
         if (f.active && f.id == finger_id) {
             f = TrackedFinger{};
@@ -410,8 +630,17 @@ InputState2D InputMapper::sample() const {
         }
     }
 
-    // 4. Android Virtual Touch Trackpad / Virtual Stick
-    if (touch_active_) {
+    // 4. Android Virtual Analog Stick (when enabled, replaces legacy relative trackpad)
+    if (config_.virtual_analog_enabled) {
+        if (analog_active_) {
+            const float mag = std::hypot(analog_axis_x_, analog_axis_y_);
+            if (mag > 1e-5f) {
+                const float strength = std::clamp(mag, 0.0f, 1.0f);
+                consider(analog_axis_x_ / mag, analog_axis_y_ / mag, strength,
+                         config_.keyboard_force_scale, InputSourceKind::VirtualAnalog);
+            }
+        }
+    } else if (touch_active_) {
         const float full = std::max(config_.touch_full_scale_norm, 1e-3f);
         if (config_.touch_relative_trackpad) {
             const float mag = std::hypot(touch_dx_, touch_dy_);

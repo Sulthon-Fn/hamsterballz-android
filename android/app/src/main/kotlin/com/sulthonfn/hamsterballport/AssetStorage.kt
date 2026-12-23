@@ -22,6 +22,11 @@ object AssetStorage {
         "sounds" to "Sounds"
     )
 
+    private val CANONICAL_ROOT_FILES = mapOf(
+        "racedata.xml" to "RaceData.xml",
+        "jukebox.xml" to "Jukebox.xml"
+    )
+
     data class ValidationResult(
         val isComplete: Boolean,
         val missingItems: List<String>
@@ -56,6 +61,24 @@ object AssetStorage {
         val hasTextureFile = texturesDir?.listFiles()?.any { it.isFile && it.length() > 0L } == true
         if (!hasTextureFile) {
             missing.add("Textures/ (minimal 1 file tekstur)")
+        }
+
+        val raceDataFile = findChildFileCaseInsensitive(root, "RaceData.xml")
+        if (raceDataFile == null || raceDataFile.length() <= 0L) {
+            missing.add("RaceData.xml")
+        }
+
+        val fontsDir = findChildDirCaseInsensitive(root, "Fonts")
+        val hasFontDesc = fontsDir?.let { dir ->
+            val preferred = findChildDirCaseInsensitive(dir, "ShowcardGothic72")
+                ?.let { findChildFileCaseInsensitive(it, "font.description") }
+            val anyFont = dir.listFiles()?.any { sub ->
+                sub.isDirectory && findChildFileCaseInsensitive(sub, "font.description")?.length()?.let { it > 0L } == true
+            } == true
+            (preferred != null && preferred.length() > 0L) || anyFont
+        } == true
+        if (!hasFontDesc) {
+            missing.add("Fonts/ (minimal font.description)")
         }
 
         return ValidationResult(
@@ -161,18 +184,24 @@ object AssetStorage {
         if (rawSegments.any { it == ".." }) return null
         if (rawSegments[0].equals("__MACOSX", ignoreCase = true)) return null
 
-        val knownIdx = rawSegments.indexOfFirst { seg ->
+        val knownDirIdx = rawSegments.indexOfFirst { seg ->
             CANONICAL_TOP_DIRS.containsKey(seg.lowercase(Locale.ROOT))
         }
-        val mappedSegments = if (knownIdx >= 0) {
-            val canonicalTop = CANONICAL_TOP_DIRS[rawSegments[knownIdx].lowercase(Locale.ROOT)]!!
-            val tail = rawSegments.subList(knownIdx + 1, rawSegments.size)
-            listOf(canonicalTop) + tail
-        } else {
-            rawSegments
+        if (knownDirIdx >= 0) {
+            val canonicalTop = CANONICAL_TOP_DIRS[rawSegments[knownDirIdx].lowercase(Locale.ROOT)]!!
+            val tail = rawSegments.subList(knownDirIdx + 1, rawSegments.size)
+            return (listOf(canonicalTop) + tail).joinToString("/")
         }
 
-        return mappedSegments.joinToString("/")
+        // Map root XML configs (RaceData.xml, Jukebox.xml) directly to assetsDir even when
+        // the ZIP wraps everything inside a single parent folder (SPEC_M3.md §3.3).
+        val lastSegLower = rawSegments.last().lowercase(Locale.ROOT)
+        val canonicalRootFile = CANONICAL_ROOT_FILES[lastSegLower]
+        if (canonicalRootFile != null) {
+            return canonicalRootFile
+        }
+
+        return rawSegments.joinToString("/")
     }
 
     private fun flattenSingleWrapperIfNeeded(targetRoot: File) {

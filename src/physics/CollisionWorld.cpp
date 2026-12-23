@@ -210,9 +210,9 @@ bool ray_intersects_triangle(const hb::math::Vec3& origin,
 }
 
 /**
- * Swept unit-sphere vs triangle test (SpatialTree_TestFace 0x463E20 semantics).
+ * Swept unit-sphere vs triangle test (single-sided front-face collision matching
+ * official .MESHWORLD outward normals and SpatialTree_TestFace velocity gate).
  * All coordinates are already normalized by 1/radius so the sphere has radius 1.0.
- * Performs NO backface culling and applies velocity gate dot(vel, n_eff) <= 0.
  */
 void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
                                      const hb::math::Vec3& vel,
@@ -224,6 +224,14 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
     const hb::math::Vec3 a = tri.v0 * inv_r;
     const hb::math::Vec3 b = tri.v1 * inv_r;
     const hb::math::Vec3 c = tri.v2 * inv_r;
+    const hb::math::Vec3 plane_n = tri.normal;
+
+    const float signed_dist = (p0 - a).dot(plane_n);
+    const float n_dot_v = plane_n.dot(vel);
+    // Single-sided backface cull: ignore triangles behind the sphere or moving away from front face.
+    if (n_dot_v > 1e-6f || signed_dist < -0.15f) {
+        return;
+    }
 
     // 1. Check initial overlap at t = 0 using exact closest point on triangle.
     const hb::math::Vec3 cp0 = closest_point_on_triangle(p0, a, b, c);
@@ -231,9 +239,9 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
     const float dist0_sq = diff0.length_sq();
     if (dist0_sq < 1.0f - 1e-5f) {
         const float dist0 = std::sqrt(dist0_sq);
-        hb::math::Vec3 n_eff = (dist0 > 1e-5f) ? (diff0 * (1.0f / dist0)) : tri.normal;
-        if (n_eff.dot(tri.normal) < 0.0f && dist0 <= 1e-5f) {
-            n_eff = -tri.normal;
+        const hb::math::Vec3 n_eff = (dist0 > 1e-5f) ? (diff0 * (1.0f / dist0)) : plane_n;
+        if (n_eff.dot(plane_n) < 0.0f) {
+            return;  // Overlapping from backside
         }
         const float pen = (1.0f - dist0) * radius;
         // Resolve deeper penetration first when multiple faces overlap at t = 0.
@@ -257,15 +265,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
         return;
     }
 
-    // 2. Plane sweep (double-sided: orient plane normal toward p0).
-    float signed_dist = (p0 - a).dot(tri.normal);
-    hb::math::Vec3 plane_n = tri.normal;
-    if (signed_dist < 0.0f) {
-        signed_dist = -signed_dist;
-        plane_n = -plane_n;
-    }
-
-    const float n_dot_v = plane_n.dot(vel);
+    // 2. Plane sweep (single-sided: keep outward front-face normal unflipped).
     // Velocity gate: if sphere is outside plane (> 1) and moving away/parallel, cannot hit.
     if (signed_dist > 1.0f && n_dot_v >= -1e-7f) {
         return;
@@ -321,7 +321,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
             if (lowest_quadratic_root(qa, qb, qc, best_t, root)) {
                 const hb::math::Vec3 center_at_t = p0 + vel * root;
                 const hb::math::Vec3 n = (center_at_t - verts[i]).normalized(plane_n);
-                if (vel.dot(n) <= 0.0f) {
+                if (vel.dot(n) <= 0.0f && n.dot(plane_n) >= -0.25f) {
                     found = true;
                     best_t = root;
                     hit_pt_norm = verts[i];
@@ -355,7 +355,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
                     const hb::math::Vec3 pt = edge_start[i] + edge * f;
                     const hb::math::Vec3 center_at_t = p0 + vel * root;
                     const hb::math::Vec3 n = (center_at_t - pt).normalized(plane_n);
-                    if (vel.dot(n) <= 0.0f) {
+                    if (vel.dot(n) <= 0.0f && n.dot(plane_n) >= -0.25f) {
                         found = true;
                         best_t = root;
                         hit_pt_norm = pt;
@@ -384,17 +384,43 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
 
 TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
                                                   int32_t* out_time,
-                                                  hb::math::Vec3* out_vec) {
+                                                  hb::math::Vec3* out_vec,
+                                                  std::string* out_tag,
+                                                  int32_t* out_score,
+                                                  bool* out_once) {
     if (out_time != nullptr) {
         *out_time = 0;
     }
     if (out_vec != nullptr) {
         *out_vec = {};
     }
+    if (out_tag != nullptr) {
+        out_tag->clear();
+    }
+    if (out_score != nullptr) {
+        *out_score = 0;
+    }
+    if (out_once != nullptr) {
+        *out_once = false;
+    }
 
     const std::string upper = to_upper_trimmed(name);
     if (upper.size() < 2 || upper[1] != ':') {
         return TriggerKind::None;
+    }
+
+    const std::string suffix = upper.substr(2);
+    // DispatchCollisionEvents (0x40C5D0 L228-260) matches DROPIN/PIPEBONK/POPOUT after skipping 2-char prefix (E: or N:).
+    if (starts_with(upper, "N:") || starts_with(upper, "E:")) {
+        if (starts_with(suffix, "DROPIN")) {
+            return TriggerKind::DropIn;
+        }
+        if (starts_with(suffix, "POPOUT") || starts_with(suffix, "VACPOPOUT")) {
+            return TriggerKind::PopOut;
+        }
+        if (starts_with(suffix, "PIPEBONK")) {
+            return TriggerKind::PipeBonk;
+        }
     }
 
     if (starts_with(upper, "N:")) {
@@ -416,6 +442,12 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "N:ICE")) {
             return TriggerKind::Ice;
         }
+        if (starts_with(upper, "N:JUMPFIRST")) {
+            return TriggerKind::JumpFirst;
+        }
+        if (starts_with(upper, "N:JUMPSECOND")) {
+            return TriggerKind::JumpSecond;
+        }
         return TriggerKind::None;
     }
 
@@ -429,7 +461,40 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
             return TriggerKind::NoDizzy;
         }
         if (starts_with(upper, "E:LIMIT")) {
+            if (out_time != nullptr) {
+                if (starts_with(upper, "E:LIMITX")) {
+                    *out_time = 1;  // TiltedX
+                } else if (starts_with(upper, "E:LIMITZ")) {
+                    *out_time = 2;  // PlaneZ
+                } else if (starts_with(upper, "E:LIMITPIPE")) {
+                    *out_time = -1;  // Odd Race pipe-only limit (active when shrunk)
+                } else {
+                    *out_time = 0;  // StandardY
+                }
+            }
             return TriggerKind::Limit;
+        }
+        if (starts_with(upper, "E:GRAVITY")) {
+            if (out_time != nullptr) {
+                *out_time = 0;
+                if (const auto type = extract_xml_tag(upper, "TYPE")) {
+                    if (*type == "X") {
+                        *out_time = 1;
+                    } else if (*type == "Z") {
+                        *out_time = 2;
+                    }
+                }
+            }
+            return TriggerKind::Gravity;
+        }
+        if (starts_with(upper, "E:HELPINERTIA")) {
+            return TriggerKind::HelpInertia;
+        }
+        if (starts_with(upper, "E:UNHELPINERTIA")) {
+            return TriggerKind::UnhelpInertia;
+        }
+        if (starts_with(upper, "E:PIPERANDOM")) {
+            return TriggerKind::PipeRandom;
         }
         if (starts_with(upper, "E:JUMP")) {
             return TriggerKind::Jump;
@@ -470,9 +535,26 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
             return TriggerKind::Break;
         }
         if (starts_with(upper, "E:SAFESWITCH")) {
+            if (out_tag != nullptr) {
+                const size_t paren = upper.find('(');
+                if (paren != std::string::npos && paren + 1 < upper.size()) {
+                    // Ball_FindClosestRespawnPoint compares first 2 chars "(X" case-insensitively.
+                    *out_tag = upper.substr(paren, 2);
+                }
+            }
             return TriggerKind::SafeSwitch;
         }
         if (starts_with(upper, "E:ACTION")) {
+            if (out_score != nullptr) {
+                if (const auto s = extract_xml_tag(upper, "SCORE")) {
+                    *out_score = static_cast<int32_t>(std::atoi(s->c_str()));
+                }
+            }
+            if (out_once != nullptr) {
+                if (const auto o = extract_xml_tag(upper, "ONCE")) {
+                    *out_once = (*o == "TRUE" || *o == "1");
+                }
+            }
             return TriggerKind::Action;
         }
         return TriggerKind::GenericEvent;
@@ -488,6 +570,7 @@ void CollisionWorld::clear() {
     geom_names_.clear();
     start_points_.clear();
     safespots_.clear();
+    named_ref_points_.clear();
     world_bounds_ = {};
     visited_stamp_.clear();
     current_stamp_ = 0;
@@ -501,13 +584,16 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
         geom_names_.push_back(g.name);
     }
 
-    // Collect START* and SAFESPOT* markers from Section 1 ref_points.
+    // Collect START*, SAFESPOT*/SAFEPOS*/SAFE SPOT/PSAFESPOT, and all named ref_points.
     for (const auto& rp : world.ref_points) {
         const std::string upper = to_upper_trimmed(rp.name);
+        const hb::math::Vec3 pos(rp.position);
+        named_ref_points_.push_back({upper, pos});
         if (starts_with(upper, "START")) {
-            start_points_.push_back({upper, hb::math::Vec3(rp.position)});
-        } else if (starts_with(upper, "SAFESPOT")) {
-            safespots_.push_back({upper, hb::math::Vec3(rp.position)});
+            start_points_.push_back({upper, pos});
+        } else if (starts_with(upper, "SAFESPOT") || starts_with(upper, "SAFEPOS") ||
+                   starts_with(upper, "SAFE SPOT") || starts_with(upper, "PSAFESPOT")) {
+            safespots_.push_back({upper, pos});
         }
     }
 
@@ -520,7 +606,11 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
 
         int32_t param_time = 0;
         hb::math::Vec3 param_vec{};
-        const TriggerKind trig = classify_trigger_name(geom.name, &param_time, &param_vec);
+        std::string param_tag;
+        int32_t param_score = 0;
+        bool param_once = false;
+        const TriggerKind trig = classify_trigger_name(
+            geom.name, &param_time, &param_vec, &param_tag, &param_score, &param_once);
         const bool is_trigger_only = geom.flags.no_render;  // E: prefix
 
         const size_t tri_count = geom.indices.size() / 3;
@@ -557,6 +647,9 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
             tri.is_trigger_only = is_trigger_only;
             tri.param_time = param_time;
             tri.param_vec = param_vec;
+            tri.param_tag = param_tag;
+            tri.param_score = param_score;
+            tri.param_once = param_once;
 
             if (is_trigger_only) {
                 trigger_triangles_.push_back(tri);
@@ -574,9 +667,14 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
 }
 
 void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangles,
-                                          std::vector<Safespot> safespots) {
+                                          std::vector<Safespot> safespots,
+                                          std::vector<std::string> geom_names) {
     clear();
     safespots_ = std::move(safespots);
+    geom_names_ = std::move(geom_names);
+    for (auto& sp : safespots_) {
+        sp.name = to_upper_trimmed(sp.name);
+    }
     for (auto& tri : triangles) {
         const hb::math::Vec3 cross_n = (tri.v1 - tri.v0).cross(tri.v2 - tri.v0);
         const float area2 = cross_n.length();
@@ -585,6 +683,33 @@ void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangl
         }
         tri.normal = cross_n * (1.0f / area2);
         tri.bounds = hb::math::AABB::from_triangle(tri.v0, tri.v1, tri.v2);
+        if (tri.geom_index < geom_names_.size()) {
+            int32_t pt = 0;
+            hb::math::Vec3 pv{};
+            std::string ptag;
+            int32_t pscore = 0;
+            bool ponce = false;
+            const TriggerKind parsed = classify_trigger_name(
+                geom_names_[tri.geom_index], &pt, &pv, &ptag, &pscore, &ponce);
+            if (tri.trigger == TriggerKind::None) {
+                tri.trigger = parsed;
+            }
+            if (tri.param_time == 0 && pt != 0) {
+                tri.param_time = pt;
+            }
+            if (tri.param_vec.length_sq() <= 1e-8f) {
+                tri.param_vec = pv;
+            }
+            if (tri.param_tag.empty()) {
+                tri.param_tag = std::move(ptag);
+            }
+            if (tri.param_score == 0) {
+                tri.param_score = pscore;
+            }
+            if (!tri.param_once) {
+                tri.param_once = ponce;
+            }
+        }
         if (tri.is_trigger_only) {
             trigger_triangles_.push_back(tri);
         } else {
@@ -870,6 +995,9 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers(const hb::math::Vec3&
                 ov.normal = diff.normalized(tri.normal);
                 ov.param_time = tri.param_time;
                 ov.param_vec = tri.param_vec;
+                ov.param_tag = tri.param_tag;
+                ov.param_score = tri.param_score;
+                ov.param_once = tri.param_once;
                 overlaps.push_back(std::move(ov));
             }
         }
@@ -912,47 +1040,135 @@ std::optional<hb::math::Vec3> CollisionWorld::find_spawn_position(
 
 std::optional<hb::math::Vec3> CollisionWorld::find_closest_safespot(
     const hb::math::Vec3& lgp,
-    float ball_radius) const {
+    float ball_radius,
+    const std::string& safespot_filter,
+    int32_t gravity_plane) const {
     if (safespots_.empty()) {
         return std::nullopt;
     }
 
-    const float min_y = lgp.y - (ball_radius + 2.0f);
-    float best_dist_sq = std::numeric_limits<float>::max();
-    const Safespot* best = nullptr;
+    const std::string filter_upper = to_upper_trimmed(safespot_filter);
+    const std::string filter_key = (filter_upper.size() >= 2) ? filter_upper.substr(0, 2) : "";
 
-    for (const auto& sp : safespots_) {
-        if (sp.position.y <= min_y) {
-            continue;  // Ball_FindClosestRespawnPoint height gate (0x00405190)
+    auto matches_filter = [&](const Safespot& sp) -> bool {
+        // Square-bracket gravity tags ([X], [Z]) per SAFESWITCH_CHECKPOINT_SYSTEM.md.
+        const bool has_x = (sp.name.find("[X]") != std::string::npos);
+        const bool has_z = (sp.name.find("[Z]") != std::string::npos);
+        if (gravity_plane == 0 && (has_x || has_z)) {
+            return false;
         }
-        const float d2 = (sp.position - lgp).length_sq();
-        if (d2 < best_dist_sq) {
-            best_dist_sq = d2;
-            best = &sp;
+        if (gravity_plane == 1 && has_z) {
+            return false;
         }
+        if (gravity_plane == 2 && has_x) {
+            return false;
+        }
+
+        if (filter_key.empty()) {
+            // Without an active E:SAFESWITCH(X), reject parenthesized zone tags so upper/early
+            // falls cannot skip into a later checkpoint zone.
+            return sp.name.find('(') == std::string::npos;
+        }
+        const size_t paren = sp.name.find('(');
+        if (paren == std::string::npos || paren + 1 >= sp.name.size()) {
+            return false;
+        }
+        return sp.name.compare(paren, 2, filter_key) == 0;
+    };
+
+    hb::math::Vec3 gdir{0.0f, -1.0f, 0.0f};
+    hb::math::Vec3 up{0.0f, 1.0f, 0.0f};
+    if (gravity_plane == 1) {
+        gdir = {-1.0f, 0.0f, 0.0f};
+        up = {1.0f, 0.0f, 0.0f};
+    } else if (gravity_plane == 2) {
+        gdir = {0.0f, 0.0f, 1.0f};
+        up = {0.0f, 0.0f, -1.0f};
     }
 
-    if (best == nullptr) {
-        // Fallback: closest safespot regardless of height if LGP fell below all spots.
+    auto probe_floor = [&](const Safespot& sp) -> std::optional<hb::math::Vec3> {
+        const hb::math::Vec3 probe_origin = sp.position + up * (ball_radius * 2.5f);
+        if (const auto hit = raycast(probe_origin, gdir, 185.0f, false)) {
+            return hit->point + up * (ball_radius + 0.5f);
+        }
+        return std::nullopt;
+    };
+
+    const float lgp_height = lgp.dot(up);
+    const float min_height = lgp_height - (ball_radius + 2.0f);
+    const float same_floor_min_height = lgp_height - 100.0f;
+
+    auto pick_best = [&](auto&& predicate) -> std::optional<hb::math::Vec3> {
+        float best_floored_d2 = std::numeric_limits<float>::max();
+        std::optional<hb::math::Vec3> best_floored_pos;
+        float best_any_d2 = std::numeric_limits<float>::max();
+        const Safespot* best_any = nullptr;
+
         for (const auto& sp : safespots_) {
+            if (!predicate(sp)) {
+                continue;
+            }
             const float d2 = (sp.position - lgp).length_sq();
-            if (d2 < best_dist_sq) {
-                best_dist_sq = d2;
-                best = &sp;
+            if (d2 < best_any_d2) {
+                best_any_d2 = d2;
+                best_any = &sp;
+            }
+            if (d2 < best_floored_d2) {
+                if (auto landed = probe_floor(sp)) {
+                    best_floored_d2 = d2;
+                    best_floored_pos = landed;
+                }
             }
         }
-    }
-
-    if (best == nullptr) {
+        if (best_floored_pos.has_value()) {
+            return best_floored_pos;
+        }
+        if (best_any != nullptr) {
+            return best_any->position + up * (ball_radius + 0.5f);
+        }
         return std::nullopt;
+    };
+
+    // Pass 1: filter + gravity-plane height gate (Ball_FindClosestRespawnPoint 0x00405190)
+    if (auto res = pick_best([&](const Safespot& sp) {
+            return matches_filter(sp) && sp.position.dot(up) >= min_height;
+        })) {
+        return res;
     }
 
-    // Probe downward so respawn sits cleanly above floor surface.
-    const hb::math::Vec3 probe_origin = best->position + hb::math::Vec3{0.0f, ball_radius * 2.5f, 0.0f};
-    if (const auto hit = raycast(probe_origin, {0.0f, -1.0f, 0.0f}, 300.0f, false)) {
-        return hit->point + hb::math::Vec3{0.0f, ball_radius + 0.5f, 0.0f};
+    // Pass 2: same-floor band only (prevents jumping down 200-500 units to a lower floor)
+    if (auto res = pick_best([&](const Safespot& sp) {
+            return matches_filter(sp) && sp.position.dot(up) >= same_floor_min_height;
+        })) {
+        return res;
     }
-    return best->position + hb::math::Vec3{0.0f, ball_radius + 0.5f, 0.0f};
+
+    // Pass 3a: any non-[X]/[Z] safespot within same-floor elevation band (last-resort anti-skip)
+    if (auto res = pick_best([&](const Safespot& sp) {
+            return sp.position.dot(up) >= same_floor_min_height;
+        })) {
+        return res;
+    }
+
+    // Pass 3b: closest matching safespot anywhere (only when nothing exists near/above LGP)
+    if (auto res = pick_best([&](const Safespot& sp) {
+            return matches_filter(sp);
+        })) {
+        return res;
+    }
+
+    // Pass 3c: unconditional fallback if filter matched zero safespots
+    return pick_best([](const Safespot&) { return true; });
+}
+
+std::optional<hb::math::Vec3> CollisionWorld::find_ref_point(const std::string& name) const {
+    const std::string key = to_upper_trimmed(name);
+    for (const auto& rp : named_ref_points_) {
+        if (rp.name == key) {
+            return rp.position;
+        }
+    }
+    return std::nullopt;
 }
 
 const std::string& CollisionWorld::geom_name(uint32_t geom_index) const {

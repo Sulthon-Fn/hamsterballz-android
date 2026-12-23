@@ -103,7 +103,7 @@ class SetupActivity : Activity() {
         root.addView(title)
 
         val subtitle = TextView(this).apply {
-            text = "Impor arsip .ZIP berisi folder Levels/, Meshes/, dan Textures/ dari instalasi game asli."
+            text = "Impor arsip .ZIP berisi Data/, Fonts/, Levels/, Meshes/, Music/, Sounds/, Textures/, RaceData.xml, dan Jukebox.xml dari instalasi game asli."
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             gravity = Gravity.CENTER

@@ -61,6 +61,8 @@ endif()
 # ------------------------------------------------------------------------------
 add_library(hamsterball_core STATIC
     src/core/BinaryReader.hpp
+    src/core/BitmapFontData.hpp
+    src/core/BitmapFontData.cpp
     src/core/MeshWorldLoader.hpp
     src/core/MeshWorldLoader.cpp
     src/core/MeshLoader.hpp
@@ -77,6 +79,16 @@ add_library(hamsterball_core STATIC
     src/camera/FollowCamera.hpp
     src/camera/FollowCamera.cpp
     src/camera/FreeCamera.hpp
+    src/game/TagParser.hpp
+    src/game/TagParser.cpp
+    src/game/RaceData.hpp
+    src/game/RaceData.cpp
+    src/game/EventDispatcher.hpp
+    src/game/EventDispatcher.cpp
+    src/game/RaceController.hpp
+    src/game/RaceController.cpp
+    src/game/LevelSelectMenu.hpp
+    src/game/LevelSelectMenu.cpp
 )
 
 target_include_directories(hamsterball_core
@@ -116,6 +128,10 @@ if(HAMSTERBALL_ENABLE_SDL3 OR ANDROID)
         src/render/GlApi.cpp
         src/render/TextureCache.hpp
         src/render/TextureCache.cpp
+        src/render/BitmapFont.hpp
+        src/render/BitmapFont.cpp
+        src/render/HudRenderer.hpp
+        src/render/HudRenderer.cpp
         src/render/SceneRenderer.hpp
         src/render/SceneRenderer.cpp
     )
@@ -200,4 +216,15 @@ if(HAMSTERBALL_BUILD_TESTS AND NOT ANDROID)
             HAMSTERBALL_LEVEL_CASCADE_PATH="${HAMSTERBALL_CASCADE_DEFAULT}"
     )
     add_test(NAME physics_unit_tests COMMAND test_physics_m2)
+
+    add_executable(test_race_m3a
+        tests/test_race_m3a.cpp
+    )
+    target_link_libraries(test_race_m3a PRIVATE hamsterball_core)
+    hamsterball_apply_warnings(test_race_m3a)
+    target_compile_definitions(test_race_m3a
+        PRIVATE
+            HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    )
+    add_test(NAME race_m3a_unit_tests COMMAND test_race_m3a)
 endif()

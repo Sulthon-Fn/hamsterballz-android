@@ -18,6 +18,7 @@ enum class InputSourceKind : uint8_t {
     Mouse,
     Gamepad,
     TouchTrackpad,
+    VirtualAnalog,
 };
 
 /** Unified 2D control vector independent of physical input hardware (SPEC_M2.md §3.2). */
@@ -44,6 +45,56 @@ struct InputConfig {
     float gamepad_deadzone = 0.15f;        // Scaled radial deadzone for analog sticks
     float touch_full_scale_norm = 0.08f;   // 8% of viewport min dimension = 100% thrust
     bool touch_relative_trackpad = true;   // True: trackpad delta anywhere; False: fixed-anchor stick
+    bool virtual_analog_enabled = false;         // True on Android & Desktop --touch-ui (disables legacy trackpad)
+    float virtual_analog_deadzone = 0.12f;       // Radial deadzone with smooth rescaling to [0, 1]
+    float virtual_analog_radius_norm_h = 0.145f; // Outer ring radius relative to min(viewport_w, viewport_h)
+};
+
+/** Screen-pixel geometry for the hybrid-anchor Virtual Analog Stick and bottom-right RESET button. */
+struct TouchUiLayout {
+    float viewport_w = 1280.0f;
+    float viewport_h = 720.0f;
+    float ring_radius_px = 104.0f;
+    float knob_radius_px = 44.0f;
+    float base_cx_px = 151.0f;
+    float base_cy_px = 569.0f;
+    float origin_min_x_px = 126.0f;
+    float origin_max_x_px = 563.0f;
+    float origin_min_y_px = 320.0f;
+    float origin_max_y_px = 594.0f;
+    float zone_max_x_px = 614.0f;
+    float zone_min_y_px = 180.0f;
+    float reset_x_px = 1082.0f;
+    float reset_y_px = 598.0f;
+    float reset_w_px = 158.0f;
+    float reset_h_px = 68.0f;
+
+    [[nodiscard]] bool analog_zone_contains(float px, float py) const noexcept {
+        return px >= 0.0f && px <= zone_max_x_px && py >= zone_min_y_px && py <= viewport_h;
+    }
+    [[nodiscard]] bool reset_button_contains(float px, float py) const noexcept {
+        return px >= reset_x_px && px <= reset_x_px + reset_w_px &&
+               py >= reset_y_px && py <= reset_y_px + reset_h_px;
+    }
+};
+
+/** Snapshot fed directly to HudRenderer to draw the frosted-glass Virtual Analog Stick and RESET button. */
+struct VirtualAnalogVisualState {
+    bool visible = false;
+    bool active = false;
+    bool reset_pressed = false;
+    float origin_x_px = 0.0f;
+    float origin_y_px = 0.0f;
+    float knob_x_px = 0.0f;
+    float knob_y_px = 0.0f;
+    float ring_radius_px = 0.0f;
+    float knob_radius_px = 0.0f;
+    float axis_x = 0.0f;  // [-1, 1], matches WASD (-1=A, +1=D)
+    float axis_y = 0.0f;  // [-1, 1], matches WASD (-1=W, +1=S)
+    float reset_x_px = 0.0f;
+    float reset_y_px = 0.0f;
+    float reset_w_px = 0.0f;
+    float reset_h_px = 0.0f;
 };
 
 struct WorldForceInput {
@@ -63,6 +114,21 @@ public:
 
     void set_config(const InputConfig& cfg) { config_ = cfg; }
     [[nodiscard]] const InputConfig& config() const { return config_; }
+
+    /** Updates active pixel viewport size for Virtual Analog hit-testing and layout scaling. */
+    void set_viewport_size(int width, int height);
+    /** Enables/disables the hybrid-anchor Virtual Analog Stick (disables legacy relative trackpad when on). */
+    void set_virtual_analog_enabled(bool enabled);
+    /** Immediately releases active analog/RESET fingers and resets output axis to (0, 0). */
+    void reset_virtual_analog();
+
+    [[nodiscard]] static TouchUiLayout compute_touch_ui_layout(
+        int viewport_w,
+        int viewport_h,
+        float radius_norm_h = 0.145f) noexcept;
+    [[nodiscard]] VirtualAnalogVisualState virtual_analog_visual_state() const noexcept;
+    [[nodiscard]] bool has_active_analog_finger() const noexcept { return analog_active_; }
+    [[nodiscard]] int64_t active_analog_finger_id() const noexcept { return analog_finger_id_; }
 
     /** Clears transient per-tick deltas (mouse motion, touch relative delta, edge buttons). */
     void begin_tick();
@@ -153,6 +219,23 @@ private:
     bool pause_edge_ = false;
     bool respawn_edge_ = false;
     bool camera_toggle_edge_ = false;
+
+    void update_virtual_analog_from_px(float px, float py);
+
+    // Hybrid-anchor Virtual Analog Stick & bottom-right RESET button state (Android / --touch-ui)
+    int viewport_w_ = 1280;
+    int viewport_h_ = 720;
+    bool analog_active_ = false;
+    int64_t analog_finger_id_ = -1;
+    float analog_origin_x_ = 0.0f;
+    float analog_origin_y_ = 0.0f;
+    float analog_knob_x_ = 0.0f;
+    float analog_knob_y_ = 0.0f;
+    float analog_axis_x_ = 0.0f;
+    float analog_axis_y_ = 0.0f;
+    bool reset_btn_active_ = false;
+    int64_t reset_btn_finger_id_ = -1;
+    bool reset_btn_inside_ = false;
 };
 
 }  // namespace hb::input

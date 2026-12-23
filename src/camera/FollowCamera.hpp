@@ -30,6 +30,14 @@ public:
     static constexpr float kArenaOrbitDist = 800.0f;       // CameraLookAt (0x413280)
     static constexpr float kPathDamping = 0.95f;           // CameraLocus spring damping
     static constexpr float kPathMaxOffset = 700.0f;        // _DAT_004CFF78
+    static constexpr float kChaseStiffnessXZ = 14.0f;      // framerate-independent XZ chase stiffness
+    static constexpr float kChaseStiffnessY = 12.0f;       // framerate-independent Y chase stiffness
+    static constexpr float kMaxLagDistance = 90.0f;        // hard lag leash at high speeds
+    static constexpr float kLookAheadScale = 12.0f;        // units per (unit/tick) velocity
+    static constexpr float kMaxLookAhead = 85.0f;          // cap velocity look-ahead distance
+    static constexpr float kLookAheadStiffness = 5.5f;     // look-ahead smoothing rate
+    static constexpr float kRailBiasWeight = 0.06f;        // gentle CameraLocus pull (down from 0.20)
+    static constexpr float kMaxRailBias = 40.0f;           // prevents auto-center fighting sharp turns
     static constexpr float kFovYDeg = 45.0f;
     static constexpr float kNearPlane = 10.0f;
     static constexpr float kFarPlane = 15000.0f;
@@ -48,7 +56,9 @@ public:
     void add_shake(float amplitude = 50.0f);
 
     /** Updates camera target & eye position (call once per fixed physics tick or render frame). */
-    void update(const hb::math::Vec3& ball_display_pos, float dt_seconds);
+    void update(const hb::math::Vec3& ball_display_pos,
+                float dt_seconds,
+                const hb::math::Vec3& ball_velocity = {});
 
     /** Evaluates the CameraLocus cubic spline at parameter t in [0, N-1]. */
     [[nodiscard]] hb::math::Vec3 evaluate_locus_spline(float t) const;
@@ -81,6 +91,9 @@ private:
     float orbit_dist_ = kRaceOrbitDist;
     float tilt_y_ = kDefaultTiltY;
 
+    hb::math::Vec3 base_target_{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 look_ahead_offset_{0.0f, 0.0f, 0.0f};
+    bool target_initialized_ = false;
     hb::math::Vec3 target_{0.0f, 0.0f, 0.0f};
     hb::math::Vec3 eye_{0.0f, 300.0f, -300.0f};
     hb::math::Vec3 locus_offset_{0.0f, 0.0f, 0.0f};

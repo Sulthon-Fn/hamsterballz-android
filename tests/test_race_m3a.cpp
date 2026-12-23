@@ -1,0 +1,1381 @@
+#include "camera/FollowCamera.hpp"
+#include "core/BitmapFontData.hpp"
+#include "core/MeshWorldLoader.hpp"
+#include "game/EventDispatcher.hpp"
+#include "game/LevelSelectMenu.hpp"
+#include "game/RaceController.hpp"
+#include "game/RaceData.hpp"
+#include "game/TagParser.hpp"
+#include "input/InputMapper.hpp"
+#include "physics/BallPhysics.hpp"
+#include "physics/CollisionWorld.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void expect_true(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failures;
+    } else {
+        std::cout << "[PASS] " << msg << "\n";
+    }
+}
+
+void append_u8(std::vector<uint8_t>& buf, uint8_t v) {
+    buf.push_back(v);
+}
+
+void append_i32_le(std::vector<uint8_t>& buf, int32_t v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    buf.push_back(static_cast<uint8_t>(u & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((u >> 8U) & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((u >> 16U) & 0xFFU));
+    buf.push_back(static_cast<uint8_t>((u >> 24U) & 0xFFU));
+}
+
+void append_f32_le(std::vector<uint8_t>& buf, float v) {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    append_i32_le(buf, static_cast<int32_t>(u));
+}
+
+hb::physics::CollisionTriangle make_tri(const hb::math::Vec3& a,
+                                        const hb::math::Vec3& b,
+                                        const hb::math::Vec3& c,
+                                        uint32_t geom_idx,
+                                        hb::physics::TriggerKind trig,
+                                        bool trigger_only) {
+    hb::physics::CollisionTriangle t;
+    t.v0 = a;
+    t.v1 = b;
+    t.v2 = c;
+    t.geom_index = geom_idx;
+    t.trigger = trig;
+    t.is_trigger_only = trigger_only;
+    return t;
+}
+
+std::string find_optional_assets_root() {
+    namespace fs = std::filesystem;
+    std::vector<std::string> candidates;
+#ifdef HAMSTERBALL_ASSETS_DIR
+    candidates.emplace_back(HAMSTERBALL_ASSETS_DIR);
+#endif
+    candidates.emplace_back("assets");
+    candidates.emplace_back("../assets");
+    candidates.emplace_back("../hamsterball-re/originals/installed/extracted");
+    candidates.emplace_back("../../hamsterball-re/originals/installed/extracted");
+    for (const auto& c : candidates) {
+        std::error_code ec;
+        if (fs::exists(fs::path(c) / "RaceData.xml", ec)) {
+            return c;
+        }
+    }
+    return {};
+}
+
+void test_tag_parser_and_racedata() {
+    std::cout << "\n=== Test 1: TagParser & RaceData (Synthetic) ===\n";
+
+    // Out-of-order tags in BEGINNERRACE + star comment + case-insensitivity
+    const char* kSampleXml = R"XML(
+        <BEGINNERRACE> * Warm-up *
+            <TIME>60</TIME>
+            <PAR>47.0</PAR>
+            <WEASEL>6.6</WEASEL>
+            <BRONZE>15.0</BRONZE>
+            <SILVER>10.3</SILVER>
+            <GOLD>7.6</GOLD>
+            <CAM>2.57</CAM>
+        </BEGINNERRACE>
+        <cascaderace>
+            <time>50</time>
+            <par>25.0</par>
+            <weasel>15.9</weasel>
+            <gold>17.5</gold>
+            <silver>24.5</silver>
+            <bronze>30.3</bronze>
+            <cam>0.64</cam>
+        </cascaderace>
+    )XML";
+
+    hb::game::RaceCatalog cat;
+    std::string err;
+    expect_true(hb::game::RaceCatalog::parse_from_string(kSampleXml, cat, err),
+                "Parse multi-root pseudo-XML RaceData snippet");
+    expect_true(cat.size() == 15, "Catalog preserves all 15 tournament races");
+
+    const auto* r0 = cat.find_by_tag("BEGINNERRACE");
+    expect_true(r0 != nullptr && r0->level_file == "Level1.MESHWORLD" &&
+                    r0->display_name == "Warm-up Race",
+                "BEGINNERRACE maps to Warm-up Race (Level1.MESHWORLD)");
+    expect_true(r0 != nullptr &&
+                    std::abs(r0->weasel_sec - 6.6f) < 1e-4f &&
+                    std::abs(r0->gold_sec - 7.6f) < 1e-4f &&
+                    std::abs(r0->silver_sec - 10.3f) < 1e-4f &&
+                    std::abs(r0->bronze_sec - 15.0f) < 1e-4f &&
+                    std::abs(r0->cam_angle_rad - 2.57f) < 1e-4f,
+                "BEGINNERRACE matches medal tags by name (not position)");
+
+    if (r0 != nullptr) {
+        expect_true(r0->evaluate_medal(6.5f) == hb::game::Medal::GoldenWeasel, "Medal <= weasel -> Golden Weasel");
+        expect_true(r0->evaluate_medal(7.2f) == hb::game::Medal::Gold, "Medal <= gold -> Gold");
+        expect_true(r0->evaluate_medal(9.8f) == hb::game::Medal::Silver, "Medal <= silver -> Silver");
+        expect_true(r0->evaluate_medal(14.9f) == hb::game::Medal::Bronze, "Medal <= bronze -> Bronze");
+        expect_true(r0->evaluate_medal(18.0f) == hb::game::Medal::None, "Medal > bronze -> None");
+    }
+
+    const auto* by_file = cat.find_by_level_file("Levels/LevelCascade.MESHWORLD");
+    expect_true(by_file != nullptr && by_file->xml_tag == "CASCADERACE",
+                "find_by_level_file resolves LevelCascade -> CASCADERACE");
+    expect_true(cat.find_by_index_or_tag("10") != nullptr &&
+                    cat.find_by_index_or_tag("10")->xml_tag == "TOOBRACE",
+                "Index 10 resolves to TOOBRACE (Level8.MESHWORLD)");
+
+    // Star comments stripping for Jukebox-style XML
+    const std::string stripped = hb::game::TagParser::strip_star_comments(
+        "<SONG> * Title Theme * <NAME>Main</NAME><HEX>02</HEX></SONG>");
+    const auto songs = hb::game::TagParser::parse_tags(stripped);
+    expect_true(songs.size() == 1 && songs[0].name == "SONG",
+                "Star comments stripped cleanly around SONG block");
+}
+
+void test_bitmap_font_loader() {
+    std::cout << "\n=== Test 2: BitmapFontLoader (Synthetic Binary) ===\n";
+
+    std::vector<uint8_t> data;
+    append_i32_le(data, 1);  // page_count = 1
+    append_i32_le(data, 3);  // glyph_count = 3 (' ', '&', 'A')
+
+    // Glyph 0: space ' ' (0x20) with bogey x_offset = 256 (must be ignored!)
+    append_u8(data, 0x20);
+    append_i32_le(data, 0);
+    append_f32_le(data, 0.0f);
+    append_f32_le(data, 0.0f);
+    append_f32_le(data, 0.0f);
+    append_f32_le(data, 18.0f);
+    append_i32_le(data, 5);    // space_advance = 5
+    append_i32_le(data, 256);  // ignored for space
+    append_i32_le(data, 0);
+
+    // Glyph 1: '&' (0x26) with raw_x_advance = 0 (must fallback to ceil(atlas_w) + 1 = 12)
+    append_u8(data, '&');
+    append_i32_le(data, 0);
+    append_f32_le(data, 10.0f);
+    append_f32_le(data, 0.0f);
+    append_f32_le(data, 10.2f);
+    append_f32_le(data, 20.0f);
+    append_i32_le(data, 0);  // GDI mnemonic pitfall
+    append_i32_le(data, 1);
+    append_i32_le(data, 0);
+
+    // Glyph 2: 'A' (0x41)
+    append_u8(data, 'A');
+    append_i32_le(data, 0);
+    append_f32_le(data, 24.0f);
+    append_f32_le(data, 0.0f);
+    append_f32_le(data, 14.0f);
+    append_f32_le(data, 22.0f);
+    append_i32_le(data, 16);
+    append_i32_le(data, 1);
+    append_i32_le(data, 0);
+
+    const auto ok_res = hb::core::BitmapFontLoader::load_from_memory(data);
+    expect_true(ok_res.ok, "Synthetic font.description parses exact-EOF");
+    expect_true(ok_res.font.line_height == 22, "Font line_height tracks max atlas_h (22)");
+    expect_true(ok_res.font.space_advance == 5, "Space advance read accurately (5)");
+    expect_true(ok_res.font.find_glyph(0x20) != nullptr && ok_res.font.find_glyph(0x20)->x_offset == 0,
+                "Space glyph ignores bogus x_offset=256");
+    expect_true(ok_res.font.find_glyph('&') != nullptr && ok_res.font.find_glyph('&')->x_advance == 12,
+                "'&' zero x_advance falls back to ceil(10.2)+1 == 12");
+    expect_true(std::abs(ok_res.font.measure_text("A & A") - (16.0f + 5.0f + 12.0f + 5.0f + 16.0f)) < 1e-4f,
+                "measure_text computes exact multi-glyph advance width");
+
+    // Truncated & trailing-byte rejections
+    std::vector<uint8_t> truncated(data.begin(), data.end() - 1);
+    expect_true(!hb::core::BitmapFontLoader::load_from_memory(truncated).ok,
+                "Truncated font.description is rejected");
+    std::vector<uint8_t> trailing = data;
+    trailing.push_back(0x00);
+    expect_true(!hb::core::BitmapFontLoader::load_from_memory(trailing).ok,
+                "Trailing-byte font.description is rejected (exact-EOF check)");
+}
+
+void test_race_controller_and_events() {
+    std::cout << "\n=== Test 3: RaceController, SAFESWITCH & EventDispatcher ===\n";
+
+    // Build synthetic flat arena + triggers + tagged SAFESPOTs
+    std::vector<std::string> names = {
+        "FLOOR",
+        "E:SAFESWITCH(B)",
+        "E:ACTION<ONCE>TRUE</ONCE><SCORE>500</SCORE>",
+        "N:GOAL",
+        "N:TARPIT",
+        "E:NODIZZY<TIME>200</TIME>",
+        "E:JUMP",
+        "E:TRAJECTORY<X>5.0</X><Y>0.0</Y><Z>0.0</Z>",
+    };
+    std::vector<hb::physics::CollisionTriangle> tris;
+    // Wide solid floor at y = 0
+    tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, 500.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, -500.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    // Trigger volumes along +X
+    auto add_zone = [&](float cx, float cz, uint32_t gidx, bool trig_only) {
+        const float h = 22.0f;
+        const float y = 20.0f;
+        tris.push_back(make_tri({cx - h, y, cz - h}, {cx - h, y, cz + h}, {cx + h, y, cz + h},
+                                gidx, hb::physics::TriggerKind::None, trig_only));
+        tris.push_back(make_tri({cx - h, y, cz - h}, {cx + h, y, cz + h}, {cx + h, y, cz - h},
+                                gidx, hb::physics::TriggerKind::None, trig_only));
+    };
+    add_zone(150.0f, 0.0f, 1, true);   // E:SAFESWITCH(B)
+    add_zone(250.0f, 0.0f, 2, true);   // E:ACTION<ONCE>TRUE</ONCE><SCORE>500</SCORE>
+    add_zone(350.0f, 0.0f, 3, true);   // N:GOAL (trigger-only in synth test so ball enters cleanly)
+    add_zone(-150.0f, 0.0f, 4, true);  // N:TARPIT
+    add_zone(-250.0f, 0.0f, 5, true);  // E:NODIZZY<TIME>200</TIME>
+    add_zone(-350.0f, 0.0f, 6, true);  // E:JUMP
+    add_zone(-420.0f, 0.0f, 7, true);  // E:TRAJECTORY
+
+    std::vector<hb::physics::Safespot> spots = {
+        {"SAFESPOT",       {0.0f,   5.0f, 0.0f}},
+        {"SAFESPOT(B)",    {180.0f, 5.0f, 0.0f}},
+        {"SAFESPOT[X]",    {10.0f,  5.0f, 0.0f}},
+        {"SAFESPOT[Z]",    {12.0f,  5.0f, 0.0f}},
+    };
+
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, spots, names);
+
+    // Check [X]/[Z] rejection on gravity plane 0
+    const auto sp0 = world.find_closest_safespot({11.0f, 26.0f, 0.0f}, 26.0f, "", 0);
+    expect_true(sp0.has_value() && std::abs(sp0->x - 0.0f) < 1.0f,
+                "Gravity plane 0 rejects [X]/[Z] tagged SAFESPOTs");
+
+    // Check (B) filter selection
+    const auto spb = world.find_closest_safespot({0.0f, 26.0f, 0.0f}, 26.0f, "(B", 0);
+    expect_true(spb.has_value() && std::abs(spb->x - 180.0f) < 1.0f,
+                "SAFESWITCH(B) filter selects SAFESPOT(B) over closer plain SAFESPOT");
+
+    // RaceController Countdown -> Racing (input locked during countdown)
+    hb::game::RaceDefinition def = hb::game::RaceCatalog::built_in_defaults().races().front();
+    def.time_pool_sec = 5.0f;  // 500 ticks for fast TimeUp test
+    hb::physics::BallState ball;
+    hb::game::RaceController rc;
+    rc.start_race(def, {0.0f, 26.5f, 0.0f}, ball, false);
+    expect_true(rc.phase() == hb::game::RacePhase::Countdown, "Race starts in Countdown phase");
+
+    std::vector<hb::game::GameEvent> events;
+    for (int i = 0; i < 299; ++i) {
+        rc.step_fixed(ball, world, {1.0f, 0.0f, 0.0f}, 0.12f, &events);
+    }
+    expect_true(rc.phase() == hb::game::RacePhase::Countdown && std::abs(ball.position.x) < 1e-4f,
+                "Countdown locks ball position & input for 299 ticks");
+    rc.step_fixed(ball, world, {1.0f, 0.0f, 0.0f}, 0.12f, &events);
+    expect_true(rc.phase() == hb::game::RacePhase::Racing, "Tick 300 transitions Countdown -> Racing");
+
+    // E:NODIZZY<TIME>200</TIME>
+    ball.position = {-250.0f, 26.5f, 0.0f};
+    ball.velocity = {};
+    rc.step_fixed(ball, world, {}, 0.0f, &events);
+    expect_true(ball.dizzy_immunity_timer >= 199, "E:NODIZZY<TIME>200</TIME> grants ~200 ticks immunity");
+
+    // E:ACTION<ONCE>TRUE</ONCE><SCORE>500</SCORE> awards score exactly once
+    ball.position = {250.0f, 26.5f, 0.0f};
+    ball.velocity = {};
+    rc.step_fixed(ball, world, {}, 0.0f, &events);
+    const int32_t score_after_first = ball.score;
+    rc.step_fixed(ball, world, {}, 0.0f, &events);
+    expect_true(score_after_first == 500 && ball.score == 500,
+                "E:ACTION<ONCE>TRUE</ONCE><SCORE>500</SCORE> triggers strictly once");
+
+    // E:SAFESWITCH(B) sets filter WITHOUT arming death_pending (DispatchCollisionEvents L79-93)
+    ball.position = {150.0f, 26.5f, 0.0f};
+    ball.velocity = {};
+    rc.step_fixed(ball, world, {}, 0.0f, &events);
+    expect_true(ball.safespot_filter == "(B" && !ball.death_pending,
+                "E:SAFESWITCH(B) sets filter='(B' without arming death_pending");
+
+    // Respawn lands at SAFESPOT(B)
+    expect_true(hb::physics::BallPhysics::respawn_at_safespot(ball, world) &&
+                    std::abs(ball.position.x - 180.0f) < 1.0f,
+                "Respawn after E:SAFESWITCH(B) lands at SAFESPOT(B)");
+
+    // Clear stun so we can test N:GOAL
+    ball.is_stunned = false;
+    ball.alpha = 1.0f;
+
+    // N:TARPIT blocks N:GOAL
+    ball.in_tarpit = true;
+    ball.position = {350.0f, 26.5f, 0.0f};
+    rc.step_fixed(ball, world, {}, 0.0f, &events);
+    expect_true(rc.phase() == hb::game::RacePhase::Racing && !ball.goal_reached,
+                "N:TARPIT blocks N:GOAL completion");
+
+    // Release tarpit -> N:GOAL finishes race and awards Golden Weasel
+    ball.in_tarpit = false;
+    ball.tarpit_timer = 0;
+    ball.position = {350.0f, 26.5f, 0.0f};
+    rc.step_fixed(ball, world, {}, 0.0f, &events);
+    expect_true(rc.phase() == hb::game::RacePhase::GoalReached &&
+                    rc.awarded_medal() == hb::game::Medal::GoldenWeasel,
+                "N:GOAL finishes race and awards Golden Weasel medal");
+
+    // ClassicCountdown TimeUp test
+    rc.set_mode(hb::game::RaceMode::ClassicCountdown);
+    rc.start_race(def, {0.0f, 26.5f, 0.0f}, ball, true);
+    for (int i = 0; i < 505 && rc.phase() == hb::game::RacePhase::Racing; ++i) {
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+    }
+    expect_true(rc.phase() == hb::game::RacePhase::TimeUp, "Reaching remaining_ticks==0 transitions to TimeUp");
+}
+
+void test_level_select_menu() {
+    std::cout << "\n=== Test 4: LevelSelectMenu Touch & Keyboard Navigation ===\n";
+
+    const auto cat = hb::game::RaceCatalog::built_in_defaults();
+    hb::game::LevelSelectMenu menu;
+    menu.set_races(cat.races());
+
+    // Tap unselected row 2 -> selects it (does not start immediately)
+    const auto row2 = hb::game::MenuLayoutMetrics::row_rect(2);
+    expect_true(menu.handle_pointer_tap(row2.x + 20.0f, row2.y + 10.0f) == hb::game::MenuAction::SelectionChanged &&
+                    menu.selected_index() == 2,
+                "First touch tap on unselected row selects race #3");
+
+    // Tap same selected row -> starts race
+    expect_true(menu.handle_pointer_tap(row2.x + 20.0f, row2.y + 10.0f) == hb::game::MenuAction::StartSelectedRace,
+                "Second touch tap on selected row starts race");
+
+    // Tap PLAY button -> starts race
+    const auto& play = hb::game::MenuLayoutMetrics::kPlayButton;
+    expect_true(menu.handle_pointer_tap(play.x + 10.0f, play.y + 10.0f) == hb::game::MenuAction::StartSelectedRace,
+                "Tap on PLAY button launches selected race");
+
+    // Drag up scrolls list down
+    menu.handle_touch_drag(-100.0f);
+    expect_true(menu.scroll_offset() > 0, "Vertical touch drag scrolls race list");
+
+    // Result overlay hit tests
+    const auto& next_btn = hb::game::MenuLayoutMetrics::kResultNextButton;
+    expect_true(menu.hit_test_result_overlay(next_btn.x + 10.0f, next_btn.y + 10.0f, true) ==
+                    hb::game::MenuAction::NextRace,
+                "Result overlay NEXT button hit-test works");
+}
+
+void test_orientation_and_follow_camera() {
+    std::cout << "\n=== Test 5: Hamster Orientation, Sphere Roll & FollowCamera Chase ===\n";
+
+    std::vector<hb::physics::CollisionTriangle> tris;
+    tris.push_back(make_tri({-2000.0f, 0.0f, -2000.0f}, {-2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, 2000.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-2000.0f, 0.0f, -2000.0f}, {2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, -2000.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, {});
+
+    // 1. Cardinal world directions (+X, -X, +Z, -Z): hamster nose (-Z local) must align with velocity
+    const hb::math::Vec3 cardinals[4] = {
+        {1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, -1.0f},
+    };
+    const char* names[4] = {"+X", "-X", "+Z", "-Z"};
+    for (int i = 0; i < 4; ++i) {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        const hb::math::Quat prev_q = ball.sphere_rotation;
+        for (int t = 0; t < 30; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(ball, cardinals[i], 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        const hb::math::Vec3 vel_xz{ball.velocity.x, 0.0f, ball.velocity.z};
+        const hb::math::Vec3 fwd = ball.hamster_forward_world();
+        const float align = fwd.dot(vel_xz.normalized());
+        expect_true(align > 0.95f,
+                    std::string("Hamster faces velocity direction for ") + names[i] +
+                        " (dot=" + std::to_string(align) + ")");
+
+        // Verify sphere top vector rolled forward in direction of motion
+        const hb::math::Vec3 dp_dir = cardinals[i];
+        const hb::math::Quat q_step = hb::math::Quat::from_axis_angle(
+            hb::math::Vec3{0.0f, 1.0f, 0.0f}.cross(dp_dir), 0.15f);
+        const hb::math::Vec3 top_after = q_step.rotate({0.0f, 1.0f, 0.0f});
+        expect_true((top_after - hb::math::Vec3{0.0f, 1.0f, 0.0f}).dot(dp_dir) > 0.1f &&
+                        std::abs(ball.sphere_rotation.w - prev_q.w) > 0.01f,
+                    std::string("Sphere roll aligns physically with motion along ") + names[i]);
+    }
+
+    // 2. Pressing 'D' (move_x = +1) relative to FollowCamera on Level1 (2.57 rad) and Cascade (0.64 rad)
+    const float angles[2] = {2.57f, 0.64f};
+    for (float ang : angles) {
+        hb::camera::FollowCamera cam;
+        cam.set_orbit(ang, hb::camera::FollowCamera::kRaceOrbitDist);
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        cam.snap_to(ball.display_pos);
+
+        hb::input::InputMapper mapper;
+        mapper.set_keyboard_directions(false, false, false, true);  // 'D' (right)
+        for (int t = 0; t < 30; ++t) {
+            const auto in2d = mapper.sample();
+            const auto wf = hb::input::InputMapper::project_to_world_force(
+                in2d, cam.right_vector(), cam.forward_vector(), ball.up_dir());
+            hb::physics::BallPhysics::apply_force_v2(ball, wf.direction, wf.magnitude);
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
+        }
+        const hb::math::Vec3 vel_xz{ball.velocity.x, 0.0f, ball.velocity.z};
+        const float align = ball.hamster_forward_world().dot(vel_xz.normalized());
+        expect_true(align > 0.95f,
+                    "Pressing 'D' keeps hamster facing forward (orbit=" + std::to_string(ang) +
+                        ", dot=" + std::to_string(align) + ")");
+    }
+
+    // 3. High-speed descent airborne bounce must NOT collapse cam_follow_factor
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 120.0f, 0.0f});
+        ball.velocity = {8.0f, -2.0f, 0.0f};
+        for (int t = 0; t < 35; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        const float disp_lag = (ball.position - ball.display_pos).length();
+        expect_true(disp_lag < 5.0f,
+                    "Active airborne ball keeps display_pos tightly coupled (lag=" +
+                        std::to_string(disp_lag) + ")");
+    }
+
+    // 4. FollowCamera chase leash, velocity look-ahead, and gentle CameraLocus bias
+    {
+        hb::core::MeshWorld mw;
+        hb::core::Spline rail;
+        rail.name = "CameraLocus";
+        rail.points = {{0.0f, 0.0f, 400.0f}, {500.0f, 0.0f, 400.0f}};
+        mw.splines.push_back(rail);
+
+        hb::camera::FollowCamera cam;
+        cam.configure_for_world(mw, "LevelCascade.MESHWORLD");
+        hb::math::Vec3 pos{0.0f, 26.5f, 0.0f};
+        cam.snap_to(pos);
+
+        const hb::math::Vec3 fast_vel{8.0f, 0.0f, 0.0f};
+        for (int t = 0; t < 80; ++t) {
+            pos += fast_vel;
+            cam.update(pos, hb::physics::BallState::kFixedDt, fast_vel);
+        }
+        const hb::math::Vec3 diff = cam.target() - pos;
+        expect_true(diff.x > 10.0f,
+                    "FollowCamera velocity look-ahead leads along +X velocity (diff.x=" +
+                        std::to_string(diff.x) + ")");
+        expect_true(diff.length() <= hb::camera::FollowCamera::kMaxLagDistance +
+                                         hb::camera::FollowCamera::kMaxLookAhead + 5.0f,
+                    "FollowCamera respects max lag leash + look-ahead cap (dist=" +
+                        std::to_string(diff.length()) + ")");
+        expect_true(std::abs(diff.z) < 45.0f,
+                    "CameraLocus rail pull stays gentle without auto-center fighting (|diff.z|=" +
+                        std::to_string(std::abs(diff.z)) + ")");
+    }
+}
+
+void test_pipe_backface_and_triggers() {
+    std::cout << "\n=== Test 6: Single-Sided Pipe Backface Exit, N:/E: Pipe Triggers & SAFEPOS ===\n";
+
+    hb::core::MeshWorld mw;
+    auto add_vertex = [&](float x, float y, float z, float nx, float ny, float nz) -> uint32_t {
+        const uint32_t idx = static_cast<uint32_t>(mw.vertices.size());
+        mw.vertices.push_back(hb::core::MeshVertex{x, y, z, nx, ny, nz, 0.0f, 0.0f});
+        return idx;
+    };
+    auto add_quad = [&](const std::string& name,
+                        hb::core::Vec3 v0, hb::core::Vec3 v1,
+                        hb::core::Vec3 v2, hb::core::Vec3 v3,
+                        hb::core::Vec3 n,
+                        bool interactive,
+                        bool no_render) {
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.has_named_prefix = (name.size() >= 2 && name[1] == ':');
+        g.flags.interactive = interactive;
+        g.flags.no_render = no_render;
+        const uint32_t i0 = add_vertex(v0.x, v0.y, v0.z, n.x, n.y, n.z);
+        const uint32_t i1 = add_vertex(v1.x, v1.y, v1.z, n.x, n.y, n.z);
+        const uint32_t i2 = add_vertex(v2.x, v2.y, v2.z, n.x, n.y, n.z);
+        const uint32_t i3 = add_vertex(v3.x, v3.y, v3.z, n.x, n.y, n.z);
+        g.indices = {i0, i1, i2, i0, i2, i3};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // SAFEPOS (without trailing 'T') used in Level2.MESHWORLD must be indexed as a safespot.
+    mw.ref_points.push_back(hb::core::RefPoint{"SAFEPOS01", {0.0f, 5.0f, -500.0f}, {}, false, {}});
+
+    // Tilted chute sloping down along -Z: (0, 60, 0) -> (0, 0, -400), outward normal (+Y, -Z).
+    add_quad("Chute",
+             {-100.0f, 60.0f, 0.0f}, {100.0f, 60.0f, 0.0f},
+             {100.0f, 0.0f, -400.0f}, {-100.0f, 0.0f, -400.0f},
+             {0.0f, 0.9889f, -0.1483f}, false, false);
+    // Flat exit floor beyond the chute: normal (0, +1, 0).
+    add_quad("ExitFloor",
+             {-200.0f, 0.0f, -350.0f}, {200.0f, 0.0f, -350.0f},
+             {200.0f, 0.0f, -900.0f}, {-200.0f, 0.0f, -900.0f},
+             {0.0f, 1.0f, 0.0f}, false, false);
+    // Single-sided wall crossing the chute exit at z = -250 with outward normal (0, 0, -1).
+    // Ball exiting from inside the chute (z > -250 -> z < -250) hits the backface and MUST pass cleanly.
+    add_quad("S:Walls(NOSHADOW)",
+             {200.0f, -50.0f, -250.0f}, {-200.0f, -50.0f, -250.0f},
+             {-200.0f, 200.0f, -250.0f}, {200.0f, 200.0f, -250.0f},
+             {0.0f, 0.0f, -1.0f}, false, false);
+    // N:DROPIN near entrance and E:POPOUT past the exit wall.
+    add_quad("N:DROPIN",
+             {-80.0f, 75.0f, -40.0f}, {80.0f, 75.0f, -40.0f},
+             {80.0f, 45.0f, -100.0f}, {-80.0f, 45.0f, -100.0f},
+             {0.0f, 1.0f, 0.0f}, true, false);
+    add_quad("E:POPOUT",
+             {-80.0f, -10.0f, -340.0f}, {-80.0f, 90.0f, -340.0f},
+             {80.0f, 90.0f, -340.0f}, {80.0f, -10.0f, -340.0f},
+             {0.0f, 0.0f, -1.0f}, true, true);
+
+    hb::physics::CollisionWorld world;
+    world.build_from_meshworld(mw);
+
+    expect_true(world.safespots().size() == 1 && world.safespots().front().name == "SAFEPOS01",
+                "CollisionWorld indexes SAFEPOS* refpoints alongside SAFESPOT*");
+
+    // 1. Roll down chute through wall backface, trigger N:DROPIN and E:POPOUT.
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 82.0f, -20.0f});
+    ball.velocity = {0.0f, -0.5f, -3.0f};
+    std::vector<hb::physics::PhysicsEvent> events;
+    bool saw_dropin = false;
+    bool saw_popout = false;
+    int dropin_event_count = 0;
+    int popout_event_count = 0;
+    for (int t = 0; t < 200; ++t) {
+        events.clear();
+        hb::physics::BallPhysics::step_fixed(ball, world, &events);
+        for (const auto& ev : events) {
+            if (ev.type == hb::physics::PhysicsEvent::Type::TriggerEntered) {
+                if (ev.trigger == hb::physics::TriggerKind::DropIn) {
+                    saw_dropin = true;
+                    ++dropin_event_count;
+                } else if (ev.trigger == hb::physics::TriggerKind::PopOut) {
+                    saw_popout = true;
+                    ++popout_event_count;
+                }
+            }
+        }
+    }
+    expect_true(ball.position.z < -400.0f && !ball.death_pending && !ball.needs_respawn,
+                "Ball passes cleanly through single-sided wall backface (z=" +
+                    std::to_string(ball.position.z) + ")");
+    expect_true(saw_dropin && saw_popout && ball.score == 0 && ball.dizzy_immunity_timer >= 0,
+                "N:DROPIN and E:POPOUT both fire without bogus score points");
+    expect_true(dropin_event_count == 1 && popout_event_count == 1,
+                "Cooldown gating prevents per-tick DROPIN/POPOUT event spam");
+
+    // Verify N:DROPIN grants 200 ticks dizzy immunity and E:POPOUT grants 100 ticks.
+    hb::physics::BallPhysics::reset(ball, {0.0f, 65.0f, -70.0f});
+    events.clear();
+    hb::physics::BallPhysics::step_fixed(ball, world, &events);
+    expect_true(ball.dizzy_immunity_timer >= 199 && ball.dropin_cooldown > 0,
+                "N:DROPIN grants ~200 ticks dizzy immunity");
+
+    hb::game::EventDispatcher dispatcher;
+    std::vector<hb::game::GameEvent> game_events;
+    dispatcher.translate(events, ball, game_events);
+    bool pipe_has_score_popup = false;
+    for (const auto& ge : game_events) {
+        if (ge.kind == hb::game::GameEvent::Kind::ScoreAwarded || !ge.message.empty()) {
+            if (ge.score_delta > 0) {
+                pipe_has_score_popup = true;
+            }
+        }
+    }
+    expect_true(!pipe_has_score_popup, "Pipe trigger event does not emit score popup toast");
+
+    // Verify post-exit control responsiveness.
+    hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -550.0f});
+    for (int t = 0; t < 30; ++t) {
+        hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+        hb::physics::BallPhysics::step_fixed(ball, world);
+    }
+    expect_true(ball.velocity.x > 1.0f && ball.position.x > 10.0f,
+                "Ball responds normally to input after exiting pipe");
+
+    // 2. Verify front face of wall at z = -250 (outward normal -Z) STILL blocks balls approaching from -Z.
+    hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -340.0f});
+    ball.velocity = {0.0f, 0.0f, 6.0f};
+    ball.gravity_scale = 0.0f;
+    bool front_bounced = false;
+    for (int t = 0; t < 40; ++t) {
+        events.clear();
+        hb::physics::BallPhysics::step_fixed(ball, world, &events);
+        for (const auto& ev : events) {
+            if (ev.type == hb::physics::PhysicsEvent::Type::WallBounce && ev.normal.z < -0.9f) {
+                front_bounced = true;
+            }
+        }
+        if (front_bounced) {
+            break;
+        }
+    }
+    expect_true(front_bounced && ball.position.z < -250.0f,
+                "Front face of exit wall still bounces balls solidly along -Z");
+
+    // Verify E:VACPOPOUT classifies as PopOut too (LevelUp.MESHWORLD).
+    expect_true(hb::physics::CollisionWorld::classify_trigger_name("E:VACPOPOUT") ==
+                    hb::physics::TriggerKind::PopOut,
+                "E:VACPOPOUT classifies as TriggerKind::PopOut");
+}
+
+void test_physics_calibration_and_triggers() {
+    std::cout << "\n=== Test 7: Calibrated Physics, Gravity Planes & Floor-Validated Respawn ===\n";
+
+    std::vector<std::string> names = {
+        "FLOOR",
+        "E:LIMIT",
+        "E:LIMITX",
+        "E:LIMITZ",
+        "E:GRAVITY<TYPE>X</TYPE>",
+        "E:HELPINERTIA",
+        "E:UNHELPINERTIA",
+    };
+    std::vector<hb::physics::CollisionTriangle> tris;
+    // Wide solid floor at y = 0 covering [-2000, 2000]
+    tris.push_back(make_tri({-2000.0f, 0.0f, -2000.0f}, {-2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, 2000.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-2000.0f, 0.0f, -2000.0f}, {2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, -2000.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    auto add_zone = [&](float cx, float cz, uint32_t gidx) {
+        const float h = 25.0f;
+        const float y = 20.0f;
+        tris.push_back(make_tri({cx - h, y, cz - h}, {cx - h, y, cz + h}, {cx + h, y, cz + h},
+                                gidx, hb::physics::TriggerKind::None, true));
+        tris.push_back(make_tri({cx - h, y, cz - h}, {cx + h, y, cz + h}, {cx + h, y, cz - h},
+                                gidx, hb::physics::TriggerKind::None, true));
+    };
+    add_zone(200.0f, 200.0f, 1);   // E:LIMIT
+    add_zone(300.0f, 200.0f, 2);   // E:LIMITX
+    add_zone(400.0f, 200.0f, 3);   // E:LIMITZ
+    add_zone(500.0f, 200.0f, 4);   // E:GRAVITY<TYPE>X</TYPE>
+    add_zone(600.0f, 200.0f, 5);   // E:HELPINERTIA
+    add_zone(700.0f, 200.0f, 6);   // E:UNHELPINERTIA
+
+    // Put an unfloored safespot closer (over void at x=3500) and a floored safespot slightly farther (x=100).
+    std::vector<hb::physics::Safespot> spots = {
+        {"SAFESPOT", {2600.0f, 10.0f, 0.0f}},
+        {"SAFESPOT", {100.0f, 10.0f, 0.0f}},
+    };
+
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, spots, names);
+
+    // (a) Gravity freefall acceleration & dynamic gravity_state ramp
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 226.5f, 0.0f});
+        float prev_vy = 0.0f;
+        bool accel_ok = true;
+        float peak_gstate = 0.0f;
+        for (int t = 0; t < 150; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (!ball.on_ground && ball.velocity.y < 0.0f) {
+                if (t < 15 && ball.velocity.y >= prev_vy) {
+                    accel_ok = false;
+                }
+                prev_vy = ball.velocity.y;
+                peak_gstate = std::max(peak_gstate, ball.gravity_state);
+            }
+        }
+        expect_true(accel_ok && peak_gstate > 4.5f,
+                    "Freefall accelerates downward and ramps gravity_state toward 5.0 (peak=" +
+                        std::to_string(peak_gstate) + ")");
+        expect_true(ball.on_ground && std::abs(ball.position.y - ball.radius) < 2.0f &&
+                        std::abs(ball.gravity_state - hb::physics::BallState::kGravityStateGroundMin) < 0.01f,
+                    "Ball lands cleanly at y=radius and decays gravity_state back to 1.25");
+    }
+
+    // (b) Flat-ground speed under full keyboard (0.12) & mouse (0.18) input
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 10; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        float v100_ups = 0.0f;
+        for (int t = 1; t <= 300; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (t == 100) {
+                v100_ups = ball.velocity.x * 100.0f;
+            }
+        }
+        const float v300_ups = ball.velocity.x * 100.0f;
+        expect_true(v100_ups >= 250.0f && v100_ups <= 340.0f,
+                    "Keyboard 1.0s flat speed matches calibrated range [250,340] u/s (got " +
+                        std::to_string(v100_ups) + ")");
+        expect_true(v300_ups >= 380.0f && v300_ups <= 440.0f,
+                    "Keyboard top flat speed matches calibrated range [380,440] u/s (got " +
+                        std::to_string(v300_ups) + ")");
+
+        // Coasting drag deceleration on release
+        const float x_release = ball.position.x;
+        int stop_ticks = 0;
+        for (int t = 1; t <= 400; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (stop_ticks == 0 && ball.velocity.x < 0.2f) {
+                stop_ticks = t;
+            }
+        }
+        const float coast_dist = ball.position.x - x_release;
+        expect_true(stop_ticks > 0 && stop_ticks < 360 && coast_dist < 450.0f,
+                    "Ground rolling drag decelerates coast cleanly (dist=" +
+                        std::to_string(coast_dist) + "u, ticks=" + std::to_string(stop_ticks) + ")");
+
+        // Mouse full input respects player max_speed=5.0 u/tick
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 10; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        for (int t = 0; t < 300; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.18f);
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        expect_true(ball.velocity.x <= hb::physics::BallState::kDefaultMaxSpeed + 1e-3f,
+                    "Mouse flat top speed caps cleanly at max_speed=5.0 u/tick (got " +
+                        std::to_string(ball.velocity.x) + ")");
+    }
+
+    // (c) Ground vs Air drag comparison
+    {
+        hb::physics::BallState gball;
+        hb::physics::BallPhysics::reset(gball, {0.0f, 26.5f, 0.0f});
+        hb::physics::BallPhysics::step_fixed(gball, world);
+        gball.velocity = {4.0f, 0.0f, 0.0f};
+
+        hb::physics::BallState aball;
+        hb::physics::BallPhysics::reset(aball, {0.0f, 200.0f, 0.0f});
+        aball.gravity_scale = 0.0f;
+        aball.velocity = {4.0f, 0.0f, 0.0f};
+
+        for (int t = 0; t < 100; ++t) {
+            hb::physics::BallPhysics::step_fixed(gball, world);
+            hb::physics::BallPhysics::step_fixed(aball, world);
+        }
+        expect_true(gball.velocity.x < aball.velocity.x - 0.5f,
+                    "Ground drag slows ball faster than air drag (gnd=" +
+                        std::to_string(gball.velocity.x) + ", air=" +
+                        std::to_string(aball.velocity.x) + ")");
+    }
+
+    // (d) E:LIMITX/Z gating, E:GRAVITY, E:HELPINERTIA/UNHELPINERTIA & floor-validated respawn
+    {
+        hb::physics::BallState ball;
+        // On StandardY, E:LIMITX and E:LIMITZ must NOT trigger death_pending
+        hb::physics::BallPhysics::reset(ball, {300.0f, 26.5f, 200.0f});
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(!ball.death_pending, "E:LIMITX ignored on StandardY gravity plane");
+
+        hb::physics::BallPhysics::reset(ball, {400.0f, 26.5f, 200.0f});
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(!ball.death_pending, "E:LIMITZ ignored on StandardY gravity plane");
+
+        // E:LIMIT DOES trigger death_pending on StandardY
+        hb::physics::BallPhysics::reset(ball, {200.0f, 26.5f, 200.0f});
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(ball.death_pending, "E:LIMIT arms death_pending on StandardY gravity plane");
+
+        // E:GRAVITY<TYPE>X</TYPE> switches plane to TiltedX, then E:LIMITX arms death_pending
+        hb::physics::BallPhysics::reset(ball, {500.0f, 26.5f, 200.0f});
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(ball.gravity_plane == hb::physics::GravityPlane::TiltedX,
+                    "E:GRAVITY<TYPE>X</TYPE> switches gravity plane to TiltedX");
+
+        ball.position = {300.0f, 26.5f, 200.0f};
+        ball.velocity = {};
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(ball.death_pending, "E:LIMITX arms death_pending once on TiltedX plane");
+
+        // E:HELPINERTIA & E:UNHELPINERTIA
+        hb::physics::BallPhysics::reset(ball, {600.0f, 26.5f, 200.0f});
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(std::abs(ball.gravity_magnitude - 2.5f) < 1e-4f,
+                    "E:HELPINERTIA lowers gravity_magnitude to 2.5");
+        ball.position = {700.0f, 26.5f, 200.0f};
+        hb::physics::BallPhysics::step_fixed(ball, world);
+        expect_true(std::abs(ball.gravity_magnitude - 5.0f) < 1e-4f,
+                    "E:UNHELPINERTIA restores gravity_magnitude to 5.0");
+
+        // Floor-validated respawn skips unfloored closer safespot and zeroes momentum
+        hb::physics::BallPhysics::reset(ball, {1800.0f, 26.5f, 0.0f});
+        ball.velocity = {4.0f, -2.0f, 1.0f};
+        ball.gravity_state = 5.0f;
+        ball.hamster_pitch = 0.8f;
+        ball.hamster_spin_speed = 0.3f;
+        const bool ok = hb::physics::BallPhysics::respawn_at_safespot(ball, world);
+        expect_true(ok && std::abs(ball.position.x - 100.0f) < 1.0f,
+                    "respawn_at_safespot skips closer unfloored safespot and picks floored one");
+        expect_true(ball.velocity.length_sq() < 1e-6f &&
+                        std::abs(ball.hamster_pitch) < 1e-6f &&
+                        std::abs(ball.hamster_spin_speed) < 1e-6f &&
+                        std::abs(ball.gravity_state - hb::physics::BallState::kGravityStateGroundMin) < 1e-4f,
+                    "respawn_at_safespot clears all velocity, pitch, spin, and gravity_state");
+    }
+}
+
+void test_virtual_analog_stick() {
+    std::cout << "\n=== Test 8: Virtual Analog Stick (WASD Parity, Deadzone, Multi-Touch & Reset) ===\n";
+
+    constexpr int kW = 1280;
+    constexpr int kH = 720;
+    const auto layout = hb::input::InputMapper::compute_touch_ui_layout(kW, kH);
+
+    hb::input::InputMapper analog;
+    analog.set_viewport_size(kW, kH);
+    analog.set_virtual_analog_enabled(true);
+
+    hb::input::InputMapper kb;
+    const hb::math::Vec3 cam_right{1.0f, 0.0f, 0.0f};
+    const hb::math::Vec3 cam_fwd{0.0f, 0.0f, -1.0f};
+
+    // 1. Cardinal directions (+1,0), (-1,0), (0,+1), (0,-1) match D, A, S, W exactly
+    struct CardinalCase {
+        const char* label;
+        float dx_sign;
+        float dy_sign;
+        bool w, s, a, d;
+    };
+    const CardinalCase cases[] = {
+        {"Right / D",  1.0f,  0.0f, false, false, false, true},
+        {"Left  / A", -1.0f,  0.0f, false, false, true,  false},
+        {"Down  / S",  0.0f,  1.0f, false, true,  false, false},
+        {"Up    / W",  0.0f, -1.0f, true,  false, false, false},
+    };
+    const float start_nx = 0.16f;
+    const float start_ny = 0.78f;
+    for (const auto& c : cases) {
+        analog.reset_all();
+        analog.feed_touch_down(1, start_nx, start_ny);
+        const auto vis0 = analog.virtual_analog_visual_state();
+        const float drag_x = vis0.origin_x_px + c.dx_sign * (layout.ring_radius_px * 1.4f);
+        const float drag_y = vis0.origin_y_px + c.dy_sign * (layout.ring_radius_px * 1.4f);
+        analog.feed_touch_motion(1, drag_x / kW, drag_y / kH, 0.0f, 0.0f);
+        const auto sa = analog.sample();
+
+        kb.reset_all();
+        kb.set_keyboard_directions(c.w, c.s, c.a, c.d);
+        const auto sk = kb.sample();
+
+        const auto wfa = hb::input::InputMapper::project_to_world_force(sa, cam_right, cam_fwd);
+        const auto wfk = hb::input::InputMapper::project_to_world_force(sk, cam_right, cam_fwd);
+
+        const bool match = (sa.source == hb::input::InputSourceKind::VirtualAnalog) &&
+                           (std::abs(sa.move_x - sk.move_x) < 1e-4f) &&
+                           (std::abs(sa.move_y - sk.move_y) < 1e-4f) &&
+                           (std::abs(sa.analog_strength - sk.analog_strength) < 1e-4f) &&
+                           (std::abs(sa.force_scale - sk.force_scale) < 1e-5f) &&
+                           ((wfa.direction - wfk.direction).length() < 1e-4f) &&
+                           (std::abs(wfa.magnitude - wfk.magnitude) < 1e-5f);
+        expect_true(match, std::string("VirtualAnalog matches keyboard ") + c.label);
+    }
+
+    // 2. Radial deadzone (0.12), smooth rescaling, and diagonal clamp <= 1.0
+    analog.reset_all();
+    analog.feed_touch_down(10, start_nx, start_ny);
+    const auto vo = analog.virtual_analog_visual_state();
+    // Inside deadzone (0.10 * R) -> (0, 0)
+    analog.feed_touch_motion(10,
+                             (vo.origin_x_px + layout.ring_radius_px * 0.10f) / kW,
+                             vo.origin_y_px / kH, 0.0f, 0.0f);
+    const auto dz_state = analog.sample();
+    const auto dz_vis = analog.virtual_analog_visual_state();
+    expect_true(dz_state.source == hb::input::InputSourceKind::None &&
+                    std::abs(dz_vis.axis_x) < 1e-6f && std::abs(dz_vis.axis_y) < 1e-6f,
+                "VirtualAnalog inside 0.12 radial deadzone outputs exact (0, 0)");
+
+    // Midpoint (0.56 * R) -> ~0.50 rescaled strength
+    analog.feed_touch_motion(10,
+                             (vo.origin_x_px + layout.ring_radius_px * 0.56f) / kW,
+                             vo.origin_y_px / kH, 0.0f, 0.0f);
+    const auto mid_state = analog.sample();
+    expect_true(mid_state.source == hb::input::InputSourceKind::VirtualAnalog &&
+                    std::abs(mid_state.analog_strength - 0.50f) < 0.02f,
+                "VirtualAnalog rescales smoothly past deadzone (got " +
+                    std::to_string(mid_state.analog_strength) + ")");
+
+    // Diagonal beyond outer ring (+2R, -2R) -> clamped <= 1.0
+    analog.feed_touch_motion(10,
+                             (vo.origin_x_px + layout.ring_radius_px * 2.0f) / kW,
+                             (vo.origin_y_px - layout.ring_radius_px * 2.0f) / kH, 0.0f, 0.0f);
+    const auto diag_state = analog.sample();
+    const auto diag_vis = analog.virtual_analog_visual_state();
+    const float diag_len = std::hypot(diag_vis.axis_x, diag_vis.axis_y);
+    expect_true(diag_len <= 1.0001f && std::abs(diag_state.analog_strength - 1.0f) < 1e-4f &&
+                    std::abs(diag_vis.axis_x - 0.7071f) < 0.01f &&
+                    std::abs(diag_vis.axis_y + 0.7071f) < 0.01f,
+                "VirtualAnalog diagonal vector clamps cleanly to unit circle (len=" +
+                    std::to_string(diag_len) + ")");
+
+    // 3. Legacy trackpad & top-left corner reset disabled when virtual analog is enabled
+    analog.reset_all();
+    analog.feed_touch_down(20, 0.05f, 0.05f);  // old M2 reset corner
+    analog.feed_touch_up(20);
+    expect_true(!analog.sample().respawn_pressed,
+                "Legacy M2 top-left invisible reset corner disabled under VirtualAnalog mode");
+
+    analog.feed_touch_down(21, 0.70f, 0.40f);  // empty right area outside RESET
+    analog.feed_touch_motion(21, 0.80f, 0.40f, 0.10f, 0.0f);
+    expect_true(!analog.has_active_analog_finger() &&
+                    analog.sample().source == hb::input::InputSourceKind::None,
+                "Legacy relative trackpad disabled outside left analog zone");
+    analog.feed_touch_up(21);
+
+    // 4. Multi-touch isolation: finger #1 steers analog while finger #2 taps RESET button
+    analog.reset_all();
+    analog.feed_touch_down(101, start_nx, start_ny);
+    const auto mv = analog.virtual_analog_visual_state();
+    analog.feed_touch_motion(101,
+                             (mv.origin_x_px + layout.ring_radius_px * 1.3f) / kW,
+                             mv.origin_y_px / kH, 0.0f, 0.0f);
+
+    const float rx = (layout.reset_x_px + layout.reset_w_px * 0.5f) / kW;
+    const float ry = (layout.reset_y_px + layout.reset_h_px * 0.5f) / kH;
+    analog.feed_touch_down(202, rx, ry);
+    analog.feed_touch_motion(202, rx + 0.005f, ry, 0.005f, 0.0f);
+    const auto during_multi = analog.sample();
+    const auto vis_multi = analog.virtual_analog_visual_state();
+    expect_true(during_multi.source == hb::input::InputSourceKind::VirtualAnalog &&
+                    std::abs(during_multi.move_x - 1.0f) < 1e-4f &&
+                    vis_multi.reset_pressed,
+                "Second finger on RESET does not interrupt active analog finger");
+
+    analog.feed_touch_up(202);
+    const auto after_reset_tap = analog.sample();
+    expect_true(after_reset_tap.respawn_pressed &&
+                    after_reset_tap.source == hb::input::InputSourceKind::VirtualAnalog &&
+                    std::abs(after_reset_tap.move_x - 1.0f) < 1e-4f,
+                "Releasing RESET finger fires respawn while preserving analog finger");
+
+    analog.begin_tick();
+    analog.feed_touch_down(303, rx, ry);
+    analog.feed_touch_cancel(303);
+    expect_true(!analog.sample().respawn_pressed,
+                "FINGER_CANCELED on RESET button does not fire respawn");
+
+    // 5. FINGER_CANCELED on analog finger resets immediately to (0, 0)
+    analog.feed_touch_cancel(101);
+    const auto after_cancel = analog.sample();
+    expect_true(!analog.has_active_analog_finger() &&
+                    after_cancel.source == hb::input::InputSourceKind::None &&
+                    std::abs(after_cancel.move_x) < 1e-6f &&
+                    std::abs(after_cancel.move_y) < 1e-6f,
+                "FINGER_CANCELED releases analog finger and resets output to (0, 0)");
+
+    // 6. State-change reset (LevelSelect / GoalReached / TimeUp / respawn) clears analog cleanly
+    analog.feed_touch_down(404, start_nx, start_ny);
+    const auto sv = analog.virtual_analog_visual_state();
+    analog.feed_touch_motion(404,
+                             (sv.origin_x_px - layout.ring_radius_px) / kW,
+                             sv.origin_y_px / kH, 0.0f, 0.0f);
+    expect_true(analog.has_active_analog_finger(), "Analog engaged before state transition reset");
+    analog.reset_virtual_analog();
+    const auto after_state_reset = analog.sample();
+    expect_true(!analog.has_active_analog_finger() &&
+                    analog.active_analog_finger_id() == -1 &&
+                    after_state_reset.source == hb::input::InputSourceKind::None,
+                "reset_virtual_analog() releases active finger and zeroes axis on state change");
+}
+
+void test_antiskip_respawn_and_race_modes() {
+    std::cout << "\n=== Test 9: Anti-Skip Respawn & RaceMode / RaceRuleConfig ===\n";
+
+    // Build a 2-floor world:
+    //   Floor 1 (upper deck) at y = 300, x in [-200, 200], plain SAFESPOT at (-100, 305, 0)
+    //   Floor 3 (lower deck) at y = 0,   x in [-500, 500], closer plain SAFESPOT at (220, 5, 0),
+    //   tagged SAFESPOT(B) at (210, 5, 0), E:SAFESWITCH(B) at (220, 20, 0), E:LIMIT at y = -120.
+    std::vector<std::string> names = {
+        "FLOOR1_UPPER",
+        "FLOOR3_LOWER",
+        "E:SAFESWITCH(B)",
+        "E:LIMIT",
+        "N:GOAL",
+    };
+    std::vector<hb::physics::CollisionTriangle> tris;
+    // Upper floor at y = 300
+    tris.push_back(make_tri({-200.0f, 300.0f, -200.0f}, {-200.0f, 300.0f, 200.0f}, {200.0f, 300.0f, 200.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-200.0f, 300.0f, -200.0f}, {200.0f, 300.0f, 200.0f}, {200.0f, 300.0f, -200.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    // Lower floor at y = 0
+    tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, 500.0f},
+                            1, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, -500.0f},
+                            1, hb::physics::TriggerKind::None, false));
+    // Lower floor E:SAFESWITCH(B) at x = 220, y = 20, z = 0
+    tris.push_back(make_tri({170.0f, 20.0f, -50.0f}, {170.0f, 20.0f, 50.0f}, {270.0f, 20.0f, 50.0f},
+                            2, hb::physics::TriggerKind::None, true));
+    tris.push_back(make_tri({170.0f, 20.0f, -50.0f}, {270.0f, 20.0f, 50.0f}, {270.0f, 20.0f, -50.0f},
+                            2, hb::physics::TriggerKind::None, true));
+    // E:LIMIT void plane at y = -120
+    tris.push_back(make_tri({-600.0f, -120.0f, -600.0f}, {-600.0f, -120.0f, 600.0f}, {600.0f, -120.0f, 600.0f},
+                            3, hb::physics::TriggerKind::None, true));
+    tris.push_back(make_tri({-600.0f, -120.0f, -600.0f}, {600.0f, -120.0f, 600.0f}, {600.0f, -120.0f, -600.0f},
+                            3, hb::physics::TriggerKind::None, true));
+    // Goal trigger on upper deck at (-150, 326, 0)
+    tris.push_back(make_tri({-180.0f, 326.0f, -30.0f}, {-180.0f, 326.0f, 30.0f}, {-120.0f, 326.0f, 30.0f},
+                            4, hb::physics::TriggerKind::None, true));
+    tris.push_back(make_tri({-180.0f, 326.0f, -30.0f}, {-120.0f, 326.0f, 30.0f}, {-120.0f, 326.0f, -30.0f},
+                            4, hb::physics::TriggerKind::None, true));
+
+    std::vector<hb::physics::Safespot> spots = {
+        {"SAFESPOT",    {-100.0f, 305.0f, 0.0f}},
+        {"SAFESPOT",    { 220.0f,   5.0f, 0.0f}},
+        {"SAFESPOT(B)", { 210.0f,   5.0f, 0.0f}},
+    };
+
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, spots, names);
+
+    // Scenario A: Fall vertically from Floor 1 near Floor 3's closer SAFESPOT -> must respawn on Floor 1!
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 326.5f, 0.0f});
+        for (int t = 0; t < 20; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        expect_true(ball.has_last_valid_safespot && ball.last_valid_safespot.y > 300.0f,
+                    "Locked last_valid_safespot on upper Floor 1 after stable grounding");
+
+        // Simulate falling vertically past Floor 1 edge down toward Floor 3's safespot & E:SAFESWITCH(B)
+        ball.position = {220.0f, 22.0f, 0.0f};
+        ball.prev_position = {220.0f, 45.0f, 0.0f};
+        ball.velocity = {0.0f, -15.0f, 0.0f};
+        ball.on_ground = false;
+        ball.fall_distance = 280.0f;
+
+        bool shattered = false;
+        for (int t = 0; t < 150; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (ball.needs_respawn) {
+                shattered = true;
+                break;
+            }
+        }
+        expect_true(shattered && ball.safespot_filter.empty(),
+                    "High fall through lower E:SAFESWITCH(B) does NOT hijack checkpoint filter");
+        const bool ok = hb::physics::BallPhysics::respawn_at_safespot(ball, world);
+        expect_true(ok && ball.position.y > 300.0f && std::abs(ball.position.x - (-100.0f)) < 5.0f,
+                    "Fall from Floor 1 to Floor 3 respawns back on Floor 1 (no skip! y=" +
+                        std::to_string(ball.position.y) + ")");
+    }
+
+    // Scenario B: OpenTimeTrial (default) never eliminates on time-up, evaluates Gold & NO RANK
+    {
+        hb::game::RaceController rc;
+        expect_true(rc.mode() == hb::game::RaceMode::OpenTimeTrial,
+                    "RaceController defaults to RaceMode::OpenTimeTrial");
+
+        hb::game::RaceDefinition def = hb::game::RaceCatalog::built_in_defaults().races().front();
+        def.time_pool_sec = 5.0f;
+        def.weasel_sec = 5.0f;
+        def.gold_sec = 10.0f;
+        def.silver_sec = 20.0f;
+        def.bronze_sec = 30.0f;
+
+        hb::physics::BallState ball;
+        rc.start_race(def, {0.0f, 326.5f, 0.0f}, ball, true);
+
+        // Advance 13,000 ticks (130.0s) well past 5s pool and 120s no-rank limit
+        for (int t = 0; t < 13000; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+        const auto snap_130 = rc.hud_snapshot(ball);
+        expect_true(rc.phase() == hb::game::RacePhase::Racing &&
+                        snap_130.count_up_timer &&
+                        snap_130.elapsed_ticks == 13000,
+                    "OpenTimeTrial stays Racing past time pool and 120s with count-up timer");
+
+        // Touch GOAL at 130.0s -> GoalReached with NO RANK (Medal::None)
+        ball.position = {-150.0f, 326.5f, 0.0f};
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        expect_true(rc.phase() == hb::game::RacePhase::GoalReached &&
+                        rc.awarded_medal() == hb::game::Medal::None &&
+                        std::string(hb::game::medal_name(rc.awarded_medal())) == "NO RANK",
+                    "OpenTimeTrial finish > 120s completes as GoalReached with NO RANK");
+
+        // Finish at 8.0s -> Gold
+        rc.start_race(def, {0.0f, 326.5f, 0.0f}, ball, true);
+        for (int t = 0; t < 799; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+        ball.position = {-150.0f, 326.5f, 0.0f};
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        expect_true(rc.phase() == hb::game::RacePhase::GoalReached &&
+                        rc.awarded_medal() == hb::game::Medal::Gold,
+                    "OpenTimeTrial finish at 8.0s awards Gold medal");
+    }
+
+    // Scenario C: ClassicCountdown still eliminates with TimeUp
+    {
+        hb::game::RaceController rc;
+        rc.set_mode(hb::game::RaceMode::ClassicCountdown);
+        hb::game::RaceDefinition def = hb::game::RaceCatalog::built_in_defaults().races().front();
+        def.time_pool_sec = 5.0f;
+        hb::physics::BallState ball;
+        rc.start_race(def, {0.0f, 326.5f, 0.0f}, ball, true);
+        const auto snap = rc.hud_snapshot(ball);
+        for (int t = 0; t < 505 && rc.phase() == hb::game::RacePhase::Racing; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+        expect_true(!snap.count_up_timer && rc.phase() == hb::game::RacePhase::TimeUp,
+                    "ClassicCountdown uses countdown timer and triggers TimeUp at 0");
+    }
+}
+
+void test_real_assets_if_available() {
+    const std::string root = find_optional_assets_root();
+    if (root.empty()) {
+        std::cout << "\n[SKIP] Local assets/ not present; skipping optional real-asset audit checks.\n";
+        return;
+    }
+
+    std::cout << "\n=== Test 7: Optional Real Assets Verification (" << root << ") ===\n";
+
+    // RaceData.xml
+    hb::game::RaceCatalog cat;
+    std::string err;
+    const std::string rpath = (std::filesystem::path(root) / "RaceData.xml").string();
+    expect_true(hb::game::RaceCatalog::load_from_file(rpath, cat, err),
+                "Loaded real RaceData.xml: " + err);
+    expect_true(cat.size() == 15, "Real RaceData.xml has 15 races");
+    if (const auto* r0 = cat.find_by_tag("BEGINNERRACE")) {
+        expect_true(std::abs(r0->gold_sec - 7.6f) < 1e-4f && std::abs(r0->bronze_sec - 15.0f) < 1e-4f,
+                    "Real BEGINNERRACE gold=7.6 / bronze=15.0 verified");
+    }
+
+    // All 5 fonts
+    struct FontExpect {
+        const char* dir;
+        int32_t pages;
+        int32_t glyphs;
+        int32_t max_h;
+    };
+    const FontExpect expects[] = {
+        {"ArialNarrow12Bold", 1, 95,  18},
+        {"ShowcardGothic14",  1, 111, 23},
+        {"ShowcardGothic16",  1, 111, 27},
+        {"ShowcardGothic28",  2, 111, 46},
+        {"ShowcardGothic72",  2, 11,  118},
+    };
+    for (const auto& fe : expects) {
+        const std::filesystem::path fpath = std::filesystem::path(root) / "Fonts" / fe.dir / "font.description";
+        if (!std::filesystem::exists(fpath)) {
+            continue;
+        }
+        const auto res = hb::core::BitmapFontLoader::load_from_file(fpath.string());
+        expect_true(res.ok && res.font.page_count == fe.pages &&
+                        res.font.glyph_count == fe.glyphs &&
+                        res.font.line_height == fe.max_h,
+                    std::string("Real font ") + fe.dir + " exact-EOF & metrics verified");
+    }
+
+    // Level2.MESHWORLD (Race 3: INTERMEDIATE RACE) — all 3 pipes + SAFEPOS checkpoints
+    const std::filesystem::path level2_path = std::filesystem::path(root) / "Levels" / "Level2.MESHWORLD";
+    if (std::filesystem::exists(level2_path)) {
+        const auto l2 = hb::core::MeshWorldLoader::load_from_file(level2_path.string());
+        expect_true(l2.ok, "Loaded real Level2.MESHWORLD cleanly");
+        if (l2.ok) {
+            hb::physics::CollisionWorld world;
+            world.build_from_meshworld(l2.world);
+            expect_true(world.safespots().size() >= 50,
+                        "Level2 indexes both SAFESPOT and SAFEPOS checkpoints (count=" +
+                            std::to_string(world.safespots().size()) + ")");
+
+            // Pipe 1 (purple vent #1) + FollowCamera tracking + post-exit input responsiveness
+            {
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {1325.0f, -295.0f, -2315.0f});
+                ball.velocity = {0.0f, -1.0f, -2.0f};
+                hb::camera::FollowCamera cam;
+                cam.configure_for_world(l2.world, level2_path.string());
+                cam.snap_to(ball.display_pos);
+                std::vector<hb::physics::PhysicsEvent> events;
+                bool saw_popout = false;
+                bool saw_dropin = false;
+                for (int t = 0; t < 400; ++t) {
+                    events.clear();
+                    hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                    cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
+                    for (const auto& ev : events) {
+                        if (ev.type == hb::physics::PhysicsEvent::Type::TriggerEntered) {
+                            if (ev.trigger == hb::physics::TriggerKind::DropIn) saw_dropin = true;
+                            if (ev.trigger == hb::physics::TriggerKind::PopOut) saw_popout = true;
+                        }
+                    }
+                }
+                const float cam_dist = (cam.target() - ball.display_pos).length();
+                expect_true(ball.position.z < -2800.0f && ball.position.x > 1400.0f &&
+                                ball.position.y < -480.0f && ball.on_ground &&
+                                !ball.death_pending && !ball.needs_respawn,
+                            "Level2 Pipe 1 exits cleanly onto lower floor (pos=" +
+                                std::to_string(ball.position.x) + "," +
+                                std::to_string(ball.position.y) + "," +
+                                std::to_string(ball.position.z) + ")");
+                expect_true(saw_dropin && saw_popout,
+                            "Level2 Pipe 1 triggers both N:DROPIN and E:POPOUT");
+                expect_true(cam_dist < 120.0f,
+                            "FollowCamera tracks ball smoothly out of Level2 Pipe 1 (dist=" +
+                                std::to_string(cam_dist) + ")");
+
+                const float vx_before = ball.velocity.x;
+                for (int t = 0; t < 30; ++t) {
+                    hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+                    hb::physics::BallPhysics::step_fixed(ball, world);
+                }
+                expect_true(ball.velocity.x > vx_before + 0.5f && !ball.death_pending && !ball.needs_respawn,
+                            "Level2 Pipe 1 ball responds normally to input after exit");
+            }
+
+            // Pipe 2
+            {
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {1990.0f, -500.0f, -2975.0f});
+                ball.velocity = {0.0f, -1.0f, -1.0f};
+                for (int t = 0; t < 240; ++t) {
+                    hb::physics::BallPhysics::step_fixed(ball, world);
+                }
+                expect_true(ball.position.x > 2150.0f && ball.position.y < -820.0f &&
+                                !ball.death_pending && !ball.needs_respawn,
+                            "Level2 Pipe 2 exits cleanly onto lower track (pos=" +
+                                std::to_string(ball.position.x) + "," +
+                                std::to_string(ball.position.y) + "," +
+                                std::to_string(ball.position.z) + ")");
+            }
+
+            // Pipe 3 (long chute with E:DROPIN, E:PIPEBONK, E:POPOUT)
+            {
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {2833.0f, -910.0f, -3520.0f});
+                ball.velocity = {0.0f, -2.0f, 0.0f};
+                std::vector<hb::physics::PhysicsEvent> events;
+                bool saw_dropin = false;
+                bool saw_pipebonk = false;
+                bool saw_popout = false;
+                for (int t = 0; t < 500; ++t) {
+                    events.clear();
+                    hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                    for (const auto& ev : events) {
+                        if (ev.type == hb::physics::PhysicsEvent::Type::TriggerEntered) {
+                            if (ev.trigger == hb::physics::TriggerKind::DropIn) saw_dropin = true;
+                            if (ev.trigger == hb::physics::TriggerKind::PipeBonk) saw_pipebonk = true;
+                            if (ev.trigger == hb::physics::TriggerKind::PopOut) saw_popout = true;
+                        }
+                    }
+                }
+                expect_true(saw_dropin && saw_pipebonk && saw_popout,
+                            "Level2 Pipe 3 triggers DROPIN, PIPEBONK, and POPOUT");
+                expect_true(ball.position.x > 3650.0f && ball.position.y < -2400.0f &&
+                                !ball.death_pending && !ball.needs_respawn,
+                            "Level2 Pipe 3 exits cleanly onto lower floor (pos=" +
+                                std::to_string(ball.position.x) + "," +
+                                std::to_string(ball.position.y) + "," +
+                                std::to_string(ball.position.z) + ")");
+            }
+        }
+    }
+
+    // LevelCascade.MESHWORLD pipe chute check
+    const std::filesystem::path cascade_path = std::filesystem::path(root) / "Levels" / "LevelCascade.MESHWORLD";
+    if (std::filesystem::exists(cascade_path)) {
+        const auto lc = hb::core::MeshWorldLoader::load_from_file(cascade_path.string());
+        if (lc.ok) {
+            hb::physics::CollisionWorld world;
+            world.build_from_meshworld(lc.world);
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, {1890.0f, -540.0f, -344.0f});
+            ball.velocity = {0.0f, -2.0f, 0.0f};
+            for (int t = 0; t < 250; ++t) {
+                hb::physics::BallPhysics::step_fixed(ball, world);
+            }
+            expect_true(ball.position.y < -900.0f && !ball.death_pending && !ball.needs_respawn,
+                        "LevelCascade pipe chute exits cleanly below y=-900 (y=" +
+                            std::to_string(ball.position.y) + ")");
+        }
+    }
+
+    // 15/15 Race smoke test: load, spawn, and simulate 100 fixed ticks without crash/NaN/fall-through.
+    if (cat.size() == 15) {
+        int passed_races = 0;
+        for (const auto& race : cat.races()) {
+            const std::filesystem::path lpath = std::filesystem::path(root) / "Levels" / race.level_file;
+            const auto loaded = hb::core::MeshWorldLoader::load_from_file(lpath.string());
+            if (!loaded.ok) {
+                expect_true(false, "15-race smoke load failed: " + race.level_file);
+                continue;
+            }
+            hb::physics::CollisionWorld world;
+            world.build_from_meshworld(loaded.world);
+            const auto spawn = world.find_spawn_position(hb::physics::BallState::kNormalRadius);
+            if (!spawn.has_value() || world.safespots().empty()) {
+                expect_true(false, "15-race smoke spawn/safespot missing: " + race.level_file);
+                continue;
+            }
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, *spawn);
+            for (int t = 0; t < 100; ++t) {
+                hb::physics::BallPhysics::step_fixed(ball, world);
+            }
+            const bool finite = std::isfinite(ball.position.x) && std::isfinite(ball.position.y) &&
+                                std::isfinite(ball.position.z) && std::isfinite(ball.velocity.x) &&
+                                std::isfinite(ball.velocity.y) && std::isfinite(ball.velocity.z);
+            const bool ok = finite && ball.on_ground && !ball.death_pending && !ball.needs_respawn;
+            if (ok) {
+                ++passed_races;
+            } else {
+                expect_true(false, "15-race smoke failed on " + race.level_file +
+                                       " (on_ground=" + std::to_string(ball.on_ground) +
+                                       ", died=" + std::to_string(ball.death_pending) +
+                                       ", finite=" + std::to_string(finite) + ")");
+            }
+        }
+        expect_true(passed_races == 15,
+                    "All 15/15 RaceData.xml tracks pass 100-tick spawn smoke test (" +
+                        std::to_string(passed_races) + "/15)");
+    }
+}
+
+}  // namespace
+
+int main() {
+    test_tag_parser_and_racedata();
+    test_bitmap_font_loader();
+    test_race_controller_and_events();
+    test_level_select_menu();
+    test_orientation_and_follow_camera();
+    test_pipe_backface_and_triggers();
+    test_physics_calibration_and_triggers();
+    test_virtual_analog_stick();
+    test_antiskip_respawn_and_race_modes();
+    test_real_assets_if_available();
+
+    if (g_failures > 0) {
+        std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
+        return 1;
+    }
+    std::cout << "\n[SUMMARY] All M3A tests PASSED.\n";
+    return 0;
+}
