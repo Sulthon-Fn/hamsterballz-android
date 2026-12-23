@@ -1,3 +1,4 @@
+#include "audio/AudioEngine.hpp"
 #include "camera/FollowCamera.hpp"
 #include "camera/FreeCamera.hpp"
 #include "core/MeshLoader.hpp"
@@ -32,9 +33,13 @@ struct AppOptions {
     std::string textures_dir;
     std::string meshes_dir;
     std::string fonts_dir;
+    std::string sounds_dir;
+    std::string music_dir;
     std::string racedata_path;
+    std::string jukebox_path;
     std::string race_arg;
     std::string screenshot_path;
+    bool mute_audio = false;
     int width = 1280;
     int height = 720;
     bool use_free_camera = false;
@@ -152,8 +157,17 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
         if (opts.fonts_dir.empty()) {
             opts.fonts_dir = resolve_dir_ci(root.string(), "Fonts");
         }
+        if (opts.sounds_dir.empty()) {
+            opts.sounds_dir = resolve_dir_ci(root.string(), "Sounds");
+        }
+        if (opts.music_dir.empty()) {
+            opts.music_dir = resolve_dir_ci(root.string(), "Music");
+        }
         if (opts.racedata_path.empty()) {
             opts.racedata_path = resolve_file_ci(root.string(), "RaceData.xml");
+        }
+        if (opts.jukebox_path.empty()) {
+            opts.jukebox_path = resolve_file_ci(root.string(), "Jukebox.xml");
         }
         return true;
     }
@@ -182,6 +196,10 @@ void print_usage(const char* argv0) {
               << "  --textures <dir>           Textures directory (.jpg/.png/.bmp)\n"
               << "  --meshes <dir>             Meshes directory (Sphere.MESH, Hamster-*.MESH)\n"
               << "  --fonts <dir>              Fonts directory (ShowcardGothic*, ArialNarrow*)\n"
+              << "  --sounds <dir>             Sounds directory (63 .ogg SFX files)\n"
+              << "  --music <dir>              Music directory (Music.mo3)\n"
+              << "  --jukebox <path.xml>       Jukebox.xml track order mapping\n"
+              << "  --mute                     Start with audio muted\n"
               << "  --camera <follow|free>     Initial camera mode (default: follow)\n"
               << "  --orbit-angle <rad>        Override FollowCamera orbit angle\n"
               << "  --orbit-dist <units>       Override FollowCamera orbit distance\n"
@@ -218,6 +236,14 @@ bool parse_args(int argc, char** argv, AppOptions& opts) {
             if (!next_val(opts.meshes_dir)) return false;
         } else if (arg == "--fonts") {
             if (!next_val(opts.fonts_dir)) return false;
+        } else if (arg == "--sounds") {
+            if (!next_val(opts.sounds_dir)) return false;
+        } else if (arg == "--music") {
+            if (!next_val(opts.music_dir)) return false;
+        } else if (arg == "--jukebox") {
+            if (!next_val(opts.jukebox_path)) return false;
+        } else if (arg == "--mute") {
+            opts.mute_audio = true;
         } else if (arg == "--screenshot") {
             if (!next_val(opts.screenshot_path)) return false;
         } else if (arg == "--camera") {
@@ -635,6 +661,32 @@ int main(int argc, char** argv) {
     }
 
     // 8. Interactive gameplay / menu loop
+    if (!offscreen_mode) {
+        if (!SDL_InitSubSystem(SDL_INIT_AUDIO)) {
+            log_warn(std::string("SDL_INIT_AUDIO failed (running silent): ") + SDL_GetError());
+        }
+    }
+    hb::audio::AudioEngine audio_engine;
+    {
+        hb::audio::AudioConfig acfg;
+        acfg.sounds_dir = opts.sounds_dir;
+        acfg.music_dir = opts.music_dir;
+        acfg.jukebox_path = opts.jukebox_path;
+        acfg.open_device = !offscreen_mode;
+        acfg.start_muted = opts.mute_audio;
+        std::string awarn;
+        audio_engine.init(acfg, awarn);
+        if (!awarn.empty()) {
+            log_warn(awarn);
+        }
+        audio_engine.preload_core_sfx();
+        SDL_Log("[Audio] device_open=%d openmpt=%d music_loaded=%d sfx_cached=%llu",
+                audio_engine.is_device_open() ? 1 : 0,
+                audio_engine.has_openmpt() ? 1 : 0,
+                audio_engine.is_music_loaded() ? 1 : 0,
+                static_cast<unsigned long long>(audio_engine.loaded_sfx_count()));
+    }
+
     hb::input::InputMapper input_mapper;
     input_mapper.set_virtual_analog_enabled(opts.touch_ui);
     SDL_Gamepad* active_gamepad = nullptr;
@@ -665,6 +717,9 @@ int main(int argc, char** argv) {
     bool prev_ball_stunned = ball.is_stunned;
 
     auto handle_menu_action = [&](hb::game::MenuAction act) {
+        if (act != hb::game::MenuAction::None) {
+            audio_engine.play_ui_click();
+        }
         switch (act) {
             case hb::game::MenuAction::SelectionChanged:
                 break;
@@ -745,11 +800,13 @@ int main(int argc, char** argv) {
                 app_paused = true;
                 input_mapper.reset_all();
                 mouse_touch_dragging = false;
+                audio_engine.set_paused(true);
                 continue;
             }
             if (ev.type == SDL_EVENT_WILL_ENTER_FOREGROUND ||
                 ev.type == SDL_EVENT_DID_ENTER_FOREGROUND) {
                 app_paused = false;
+                audio_engine.set_paused(false);
                 last_ticks = SDL_GetPerformanceCounter();
                 physics_accum = 0.0f;
                 continue;
@@ -823,6 +880,10 @@ int main(int argc, char** argv) {
                 }
                 if (ev.key.scancode == SDL_SCANCODE_T) {
                     render_settings.show_triggers = !render_settings.show_triggers;
+                    continue;
+                }
+                if (ev.key.scancode == SDL_SCANCODE_M) {
+                    audio_engine.set_muted(!audio_engine.is_muted());
                     continue;
                 }
             }
@@ -1047,9 +1108,12 @@ int main(int argc, char** argv) {
                 const float clamped_dt = std::clamp(frame_dt, 0.0f, 0.25f);
                 physics_accum += clamped_dt;
                 int steps = 0;
+                std::vector<hb::game::GameEvent> step_events;
                 while (physics_accum >= hb::physics::BallState::kFixedDt &&
                        steps < hb::physics::BallState::kMaxSubstepsPerFrame) {
-                    race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude);
+                    step_events.clear();
+                    race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, &step_events);
+                    audio_engine.process_game_events(step_events);
                     follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
                     physics_accum -= hb::physics::BallState::kFixedDt;
                     ++steps;
@@ -1068,6 +1132,12 @@ int main(int argc, char** argv) {
         }
         prev_phase = race_controller.phase();
         prev_ball_stunned = ball.is_stunned;
+
+        audio_engine.set_listener(ball.position, follow_cam.right_vector());
+        const bool roll_active = (phase == hb::game::RacePhase::Racing &&
+                                  !ball.is_stunned && !ball.in_tarpit && !use_free_cam);
+        audio_engine.update_ball_rolling(ball.velocity.length(), ball.on_ground, roll_active);
+        audio_engine.sync_race_phase(phase, race_controller.current_race());
 
         const float aspect = static_cast<float>(std::max(win_w, 1)) /
                              static_cast<float>(std::max(win_h, 1));
@@ -1093,6 +1163,7 @@ int main(int argc, char** argv) {
         SDL_GL_SwapWindow(window);
     }
 
+    audio_engine.shutdown();
     if (active_gamepad != nullptr) {
         SDL_CloseGamepad(active_gamepad);
     }

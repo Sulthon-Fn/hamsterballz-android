@@ -33,6 +33,11 @@ struct GameEvent {
         Respawn,
         ScoreAwarded,
         WallBounce,
+        PipeDropIn,
+        PipePopOut,
+        PipeBonk,
+        Shrink,
+        Grow,
     };
 
     Kind kind = Kind::WallBounce;

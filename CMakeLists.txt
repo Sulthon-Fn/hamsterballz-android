@@ -21,6 +21,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 option(HAMSTERBALL_BUILD_CLI_TOOLS "Build headless CLI tools (meshworld_inspect, mesh_inspect)" ON)
 option(HAMSTERBALL_BUILD_TESTS     "Build unit tests (CTest)" ON)
 option(HAMSTERBALL_ENABLE_SDL3     "Enable SDL3 + OpenGL ES 3.0 runtime targets" OFF)
+option(HAMSTERBALL_ENABLE_OPENMPT  "Enable libopenmpt tracker music playback (Music.mo3)" ON)
 
 # Single source of truth for SDL3 version (parsed by android/app/build.gradle.kts)
 set(HAMSTERBALL_SDL3_TAG "release-3.2.30" CACHE STRING "Pinned SDL3 git tag (shared with Android Gradle)")
@@ -53,6 +54,25 @@ if(HAMSTERBALL_ENABLE_SDL3 OR ANDROID)
         GIT_PROGRESS   TRUE
     )
     FetchContent_MakeAvailable(SDL3)
+endif()
+
+# ------------------------------------------------------------------------------
+# Single-file Ogg Vorbis decoder (public domain stb_vorbis, shared by SFX & libopenmpt)
+# ------------------------------------------------------------------------------
+add_library(hb_stb_vorbis STATIC
+    src/third_party/stb_vorbis.c
+)
+set_target_properties(hb_stb_vorbis PROPERTIES
+    C_STANDARD 11
+    C_STANDARD_REQUIRED ON
+    POSITION_INDEPENDENT_CODE ON
+)
+target_include_directories(hb_stb_vorbis PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/third_party)
+target_compile_definitions(hb_stb_vorbis PRIVATE STB_VORBIS_NO_STDIO)
+if(MSVC)
+    target_compile_options(hb_stb_vorbis PRIVATE /W0)
+else()
+    target_compile_options(hb_stb_vorbis PRIVATE -w)
 endif()
 
 # ------------------------------------------------------------------------------
@@ -89,6 +109,12 @@ add_library(hamsterball_core STATIC
     src/game/RaceController.cpp
     src/game/LevelSelectMenu.hpp
     src/game/LevelSelectMenu.cpp
+    src/audio/JukeboxParser.hpp
+    src/audio/JukeboxParser.cpp
+    src/audio/OggDecoder.hpp
+    src/audio/OggDecoder.cpp
+    src/audio/AudioEngine.hpp
+    src/audio/AudioEngine.cpp
 )
 
 target_include_directories(hamsterball_core
@@ -97,10 +123,17 @@ target_include_directories(hamsterball_core
 )
 
 target_compile_features(hamsterball_core PUBLIC cxx_std_20)
+target_link_libraries(hamsterball_core PRIVATE hb_stb_vorbis)
 
 if(HAMSTERBALL_ENABLE_SDL3 OR ANDROID)
     target_link_libraries(hamsterball_core PUBLIC SDL3::SDL3)
     target_compile_definitions(hamsterball_core PUBLIC HAMSTERBALL_HAS_SDL3=1)
+endif()
+
+if(HAMSTERBALL_ENABLE_OPENMPT AND (HAMSTERBALL_ENABLE_SDL3 OR ANDROID))
+    include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/LibOpenMPT.cmake)
+    target_link_libraries(hamsterball_core PRIVATE hb_openmpt)
+    target_compile_definitions(hamsterball_core PUBLIC HAMSTERBALL_HAS_OPENMPT=1)
 endif()
 
 function(hamsterball_apply_warnings target_name)
@@ -227,4 +260,15 @@ if(HAMSTERBALL_BUILD_TESTS AND NOT ANDROID)
             HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
     )
     add_test(NAME race_m3a_unit_tests COMMAND test_race_m3a)
+
+    add_executable(test_audio_m3b
+        tests/test_audio_m3b.cpp
+    )
+    target_link_libraries(test_audio_m3b PRIVATE hamsterball_core)
+    hamsterball_apply_warnings(test_audio_m3b)
+    target_compile_definitions(test_audio_m3b
+        PRIVATE
+            HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    )
+    add_test(NAME audio_m3b_unit_tests COMMAND test_audio_m3b)
 endif()

@@ -68,10 +68,19 @@ void EventDispatcher::translate(const std::vector<hb::physics::PhysicsEvent>& ph
                         out_events.push_back(GameEvent{GameEvent::Kind::WaterSplash, "", 0, pe.position});
                         break;
                     case hb::physics::TriggerKind::DropIn:
+                        out_events.push_back(GameEvent{GameEvent::Kind::PipeDropIn, "", 0, pe.position});
+                        break;
                     case hb::physics::TriggerKind::PopOut:
+                        out_events.push_back(GameEvent{GameEvent::Kind::PipePopOut, "", 0, pe.position});
+                        break;
                     case hb::physics::TriggerKind::PipeBonk:
-                        // Original engine plays 3D pipe SFX + grants silent dizzy immunity (no score popup).
-                        out_events.push_back(GameEvent{GameEvent::Kind::NoDizzyGranted, "", 0, pe.position});
+                        out_events.push_back(GameEvent{GameEvent::Kind::PipeBonk, "", 0, pe.position});
+                        break;
+                    case hb::physics::TriggerKind::Shrink:
+                        out_events.push_back(GameEvent{GameEvent::Kind::Shrink, "", 0, pe.position});
+                        break;
+                    case hb::physics::TriggerKind::Grow:
+                        out_events.push_back(GameEvent{GameEvent::Kind::Grow, "", 0, pe.position});
                         break;
                     case hb::physics::TriggerKind::Action:
                         out_events.push_back(GameEvent{GameEvent::Kind::ScoreAwarded, "BONUS!", 0, pe.position});
