@@ -288,6 +288,27 @@ void test_hamster_mesh_animations_and_ball_fx() {
     EXPECT_TRUE(is_finite_mat4(ball.shatter_half_model_matrix(1)));
 }
 
+void test_gear_z_fighting_micro_offset() {
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("GEAR", 100.0f, 200.0f, 300.0f));
+    world.ref_points.push_back(make_ref("GEAR01", 100.0f, 200.0f, 300.0f));
+
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "LevelImpossible");
+    EXPECT_TRUE(dw.size() == 2);
+
+    // Physics positions remain identical.
+    EXPECT_TRUE(std::abs(dw.entities()[0].position.x - dw.entities()[1].position.x) < 1e-4f);
+    EXPECT_TRUE(std::abs(dw.entities()[0].position.y - dw.entities()[1].position.y) < 1e-4f);
+    EXPECT_TRUE(std::abs(dw.entities()[0].position.z - dw.entities()[1].position.z) < 1e-4f);
+
+    // Visual render matrices receive distinct micro-offsets along local spin axis.
+    std::vector<hb::game::DynamicRenderItem> items;
+    dw.collect_render_items(1.0f, items);
+    EXPECT_TRUE(items.size() == 2);
+    EXPECT_TRUE(std::abs(items[0].model_matrix.at(3, 0) - items[1].model_matrix.at(3, 0)) > 0.2f);
+}
+
 void test_all_15_races_smoke_with_dynamic_entities() {
 #if defined(HAMSTERBALL_ASSETS_DIR)
     namespace fs = std::filesystem;
@@ -354,6 +375,7 @@ int main() {
     test_timebutton_secret_glassbonus_and_reset();
     test_mousetrap_launch();
     test_hamster_mesh_animations_and_ball_fx();
+    test_gear_z_fighting_micro_offset();
     test_all_15_races_smoke_with_dynamic_entities();
 
     if (g_failures > 0) {

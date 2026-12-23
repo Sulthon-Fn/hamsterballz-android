@@ -425,15 +425,10 @@ void HudRenderer::draw_text(const BitmapFont& font,
                 continue;
             }
             const TextureEntry* page = active->page_texture(g->page_index);
-            if (page != nullptr && g->atlas_w > 0.0f && g->atlas_h > 0.0f) {
-                const float tw = static_cast<float>(std::max(page->width, 1));
-                const float th = static_cast<float>(std::max(page->height, 1));
+            float u0 = 0.0f, v0 = 0.0f, u1 = 0.0f, v1 = 0.0f;
+            if (page != nullptr && active->compute_glyph_uv(*g, u0, v0, u1, v1)) {
                 const float gw = g->atlas_w + 1.0f;
                 const float gh = g->atlas_h + 1.0f;
-                const float u0 = g->atlas_x / tw;
-                const float v0 = g->atlas_y / th;
-                const float u1 = (g->atlas_x + gw) / tw;
-                const float v1 = (g->atlas_y + gh) / th;
                 const float dx = pen_x + static_cast<float>(g->x_offset) * scale;
                 const float dy = pen_y + static_cast<float>(g->y_offset) * scale;
                 draw_textured_rect(page->id, dx, dy, gw * scale, gh * scale, u0, v0, u1, v1, col);

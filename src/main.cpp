@@ -33,6 +33,7 @@ struct AppOptions {
     std::string levels_dir;
     std::string level_path;
     std::string textures_dir;
+    std::string textures_hd_dir;
     std::string meshes_dir;
     std::string fonts_dir;
     std::string sounds_dir;
@@ -153,6 +154,12 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
         if (opts.textures_dir.empty()) {
             opts.textures_dir = resolve_dir_ci(root.string(), "Textures");
         }
+        if (opts.textures_hd_dir.empty()) {
+            const std::string hd_candidate = resolve_dir_ci(root.string(), "TexturesHD");
+            if (fs::exists(hd_candidate, ec) && fs::is_directory(hd_candidate, ec)) {
+                opts.textures_hd_dir = hd_candidate;
+            }
+        }
         if (opts.meshes_dir.empty()) {
             opts.meshes_dir = resolve_dir_ci(root.string(), "Meshes");
         }
@@ -196,6 +203,7 @@ void print_usage(const char* argv0) {
               << "  --touch-ui                 Enable Virtual Analog Stick & RESET button overlay\n"
               << "  --skip-countdown           Skip 3-2-1 countdown when launching a race\n"
               << "  --textures <dir>           Textures directory (.jpg/.png/.bmp)\n"
+              << "  --textures-hd <dir>        Optional TexturesHD override directory\n"
               << "  --meshes <dir>             Meshes directory (Sphere.MESH, Hamster-*.MESH)\n"
               << "  --fonts <dir>              Fonts directory (ShowcardGothic*, ArialNarrow*)\n"
               << "  --sounds <dir>             Sounds directory (63 .ogg SFX files)\n"
@@ -234,6 +242,8 @@ bool parse_args(int argc, char** argv, AppOptions& opts) {
             if (!next_val(opts.race_arg)) return false;
         } else if (arg == "--textures") {
             if (!next_val(opts.textures_dir)) return false;
+        } else if (arg == "--textures-hd") {
+            if (!next_val(opts.textures_hd_dir)) return false;
         } else if (arg == "--meshes") {
             if (!next_val(opts.meshes_dir)) return false;
         } else if (arg == "--fonts") {
@@ -389,7 +399,7 @@ int main(int argc, char** argv) {
     // 4. Initialize SceneRenderer & HudRenderer
     hb::render::SceneRenderer renderer;
     std::string err;
-    if (!renderer.init(opts.textures_dir, err)) {
+    if (!renderer.init(opts.textures_dir, err, opts.textures_hd_dir)) {
         log_error("SceneRenderer::init failed: " + err);
         SDL_GL_DestroyContext(gl_ctx);
         SDL_DestroyWindow(window);
@@ -735,6 +745,31 @@ int main(int argc, char** argv) {
         return instances;
     };
 
+    auto compute_ball_blob_shadow = [&](float interp_alpha) -> hb::render::BlobShadow {
+        hb::render::BlobShadow sh;
+        if (ball.needs_respawn || ball.alpha <= 0.05f) {
+            return sh;
+        }
+        const hb::math::Vec3 center = ball.interpolated_position(interp_alpha);
+        const hb::math::Vec3 g_dir = ball.gravity_dir();
+        constexpr float kMaxShadowDist = 420.0f;
+        const auto hit = collision_world.raycast(center, g_dir, kMaxShadowDist, false);
+        if (!hit.has_value()) {
+            return sh;
+        }
+        const float clearance = std::max(0.0f, hit->distance - ball.radius);
+        const float fade = 1.0f - std::clamp(clearance / 240.0f, 0.0f, 1.0f);
+        if (fade <= 0.02f) {
+            return sh;
+        }
+        sh.valid = true;
+        sh.position = hit->point;
+        sh.normal = hit->normal;
+        sh.radius = ball.radius * (1.08f + (1.0f - fade) * 0.55f);
+        sh.opacity = 0.58f * fade * ball.alpha;
+        return sh;
+    };
+
     // 7. Offscreen verification screenshot path
     if (offscreen_mode) {
         hb::input::InputMapper mapper;
@@ -765,7 +800,8 @@ int main(int argc, char** argv) {
             cam_view.camera_pos = follow_cam.eye();
         }
 
-        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f), render_settings);
+        const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
+        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f), render_settings, &blob_shadow);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, opts.width, opts.height);
         } else {
@@ -816,7 +852,9 @@ int main(int argc, char** argv) {
                       << "  Ball pos   : (" << ball.position.x << ", " << ball.position.y << ", " << ball.position.z << ")\n"
                       << "  Fonts      : " << (hud_renderer.has_fonts() ? "loaded" : "fallback/missing") << "\n"
                       << "  Textures   : loaded=" << renderer.textures().loaded_count()
-                      << " missing=" << renderer.textures().missing_count() << "\n";
+                      << " missing=" << renderer.textures().missing_count()
+                      << " hd=" << renderer.textures().hd_override_count()
+                      << " aniso=" << renderer.textures().max_anisotropy() << "x\n";
         }
 
         hud_renderer.shutdown();
@@ -1322,7 +1360,8 @@ int main(int argc, char** argv) {
             cam_view.camera_pos = follow_cam.eye();
         }
 
-        renderer.render(cam_view, win_w, win_h, build_ball_instances(interp), render_settings);
+        const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);
+        renderer.render(cam_view, win_w, win_h, build_ball_instances(interp), render_settings, &blob_shadow);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, win_w, win_h);
         } else {

@@ -21,7 +21,9 @@ struct TextureEntry {
  */
 class TextureCache {
 public:
-    bool init(const GlApi& gl, const std::string& textures_dir);
+    bool init(const GlApi& gl,
+              const std::string& textures_dir,
+              const std::string& hd_override_dir = "");
     void shutdown();
 
     [[nodiscard]] GLuint get_or_load(const std::string& bare_filename);
@@ -31,9 +33,16 @@ public:
     [[nodiscard]] GLuint white_texture() const { return white_tex_; }
     [[nodiscard]] size_t loaded_count() const { return cache_.size(); }
     [[nodiscard]] size_t missing_count() const { return missing_count_; }
+    [[nodiscard]] size_t hd_override_count() const { return hd_override_count_; }
+    [[nodiscard]] float max_anisotropy() const { return max_anisotropy_; }
+    [[nodiscard]] const std::string& hd_dir() const { return hd_override_dir_; }
 
 private:
     void build_directory_index();
+    void detect_anisotropy();
+    [[nodiscard]] std::string resolve_texture_path(const std::string& base,
+                                                   const std::string& key,
+                                                   bool& out_is_hd) const;
     [[nodiscard]] GLuint create_rgba_texture(int width,
                                              int height,
                                              const unsigned char* rgba,
@@ -42,9 +51,14 @@ private:
 
     const GlApi* gl_ = nullptr;
     std::string textures_dir_;
+    std::string hd_override_dir_;
     GLuint white_tex_ = 0;
+    float max_anisotropy_ = 1.0f;
     size_t missing_count_ = 0;
+    size_t hd_override_count_ = 0;
     std::unordered_map<std::string, std::string> dir_index_;
+    std::unordered_map<std::string, std::string> hd_dir_index_;
+    std::unordered_map<std::string, std::string> hd_stem_index_;
     std::unordered_map<std::string, TextureEntry> cache_;
 };
 

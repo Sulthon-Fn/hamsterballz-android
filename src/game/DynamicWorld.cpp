@@ -851,7 +851,9 @@ void DynamicWorld::step_fixed(hb::physics::BallState& ball,
 void DynamicWorld::collect_render_items(float interp_alpha,
                                         std::vector<DynamicRenderItem>& out_items) const {
     const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    size_t entity_idx = 0;
     for (const auto& e : entities_) {
+        const size_t current_idx = entity_idx++;
         if (!e.active) {
             continue;
         }
@@ -948,9 +950,17 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                 break;
         }
 
+        // Micro-offset overlapping gears visually along local spin axis to prevent Z-fighting
+        // without altering physics positions.
+        hb::math::Mat4 z_offset_m = hb::math::Mat4::identity();
+        if (e.kind == DynamicEntityKind::Gear || e.kind == DynamicEntityKind::BigGear) {
+            const float axis_bias = static_cast<float>(static_cast<int>(current_idx % 7U) - 3) * 0.45f;
+            z_offset_m = hb::math::Mat4::translate({axis_bias, 0.0f, 0.0f});
+        }
+
         out_items.push_back(DynamicRenderItem{
             e.primary_asset,
-            base_m * anim_rot * hb::math::Mat4::scale(e.scale),
+            base_m * z_offset_m * anim_rot * hb::math::Mat4::scale(e.scale),
             1.0f,
             false,
         });

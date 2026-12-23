@@ -16,6 +16,7 @@ object AssetStorage {
         "levels" to "Levels",
         "meshes" to "Meshes",
         "textures" to "Textures",
+        "textureshd" to "TexturesHD",
         "data" to "Data",
         "fonts" to "Fonts",
         "music" to "Music",
@@ -111,7 +112,7 @@ object AssetStorage {
             ZipInputStream(BufferedInputStream(raw)).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    val normalizedRel = normalizeZipPath(entry.name)
+                    val normalizedRel = normalizeZipPath(entry.name, entry.isDirectory)
                     if (normalizedRel == null) {
                         skippedEntries++
                         zis.closeEntry()
@@ -175,7 +176,7 @@ object AssetStorage {
      * (Levels/, Meshes/, Textures/, etc.) directly under assetsDir regardless of wrapper folders
      * or casing inside the ZIP.
      */
-    private fun normalizeZipPath(rawName: String): String? {
+    private fun normalizeZipPath(rawName: String, isDirectory: Boolean): String? {
         val cleaned = rawName.replace('\\', '/').trimStart('/')
         if (cleaned.isEmpty()) return null
 
@@ -184,8 +185,15 @@ object AssetStorage {
         if (rawSegments.any { it == ".." }) return null
         if (rawSegments[0].equals("__MACOSX", ignoreCase = true)) return null
 
-        val knownDirIdx = rawSegments.indexOfFirst { seg ->
-            CANONICAL_TOP_DIRS.containsKey(seg.lowercase(Locale.ROOT))
+        // Only match canonical top-level names against directory segments so a file
+        // cannot accidentally be rewritten as a folder.
+        val dirSegmentCount = if (isDirectory) rawSegments.size else rawSegments.size - 1
+        var knownDirIdx = -1
+        for (i in 0 until dirSegmentCount) {
+            if (CANONICAL_TOP_DIRS.containsKey(rawSegments[i].lowercase(Locale.ROOT))) {
+                knownDirIdx = i
+                break
+            }
         }
         if (knownDirIdx >= 0) {
             val canonicalTop = CANONICAL_TOP_DIRS[rawSegments[knownDirIdx].lowercase(Locale.ROOT)]!!
@@ -195,10 +203,12 @@ object AssetStorage {
 
         // Map root XML configs (RaceData.xml, Jukebox.xml) directly to assetsDir even when
         // the ZIP wraps everything inside a single parent folder (SPEC_M3.md §3.3).
-        val lastSegLower = rawSegments.last().lowercase(Locale.ROOT)
-        val canonicalRootFile = CANONICAL_ROOT_FILES[lastSegLower]
-        if (canonicalRootFile != null) {
-            return canonicalRootFile
+        if (!isDirectory) {
+            val lastSegLower = rawSegments.last().lowercase(Locale.ROOT)
+            val canonicalRootFile = CANONICAL_ROOT_FILES[lastSegLower]
+            if (canonicalRootFile != null) {
+                return canonicalRootFile
+            }
         }
 
         return rawSegments.joinToString("/")

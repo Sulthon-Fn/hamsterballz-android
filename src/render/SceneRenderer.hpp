@@ -57,13 +57,24 @@ struct MeshInstance {
     bool translucent_glass = false;
 };
 
+/** Soft contact blob shadow projected onto the surface beneath the player ball. */
+struct BlobShadow {
+    bool valid = false;
+    hb::math::Vec3 position{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 normal{0.0f, 1.0f, 0.0f};
+    float radius = 26.0f;
+    float opacity = 0.55f;
+};
+
 /**
  * OpenGL ES 3.0 renderer for .MESHWORLD levels and dynamic .MESH models
  * (Sphere.MESH translucent shell + Hamster-Waiting/Trot.MESH inside).
  */
 class SceneRenderer {
 public:
-    bool init(const std::string& textures_dir, std::string& error_out);
+    bool init(const std::string& textures_dir,
+              std::string& error_out,
+              const std::string& textures_hd_dir = "");
     void shutdown();
 
     bool upload_world(const hb::core::MeshWorld& world, std::string& error_out);
@@ -81,7 +92,8 @@ public:
                 int viewport_w,
                 int viewport_h,
                 const std::vector<MeshInstance>& instances,
-                const RenderSettings& settings = {}) const;
+                const RenderSettings& settings = {},
+                const BlobShadow* shadow = nullptr) const;
 
     /** Saves current GL framebuffer (vertically flipped) to PNG (via libpng) or BMP. */
     [[nodiscard]] bool save_framebuffer_png(int viewport_w,
@@ -136,10 +148,15 @@ private:
         GLint uGlassFresnel = -1;
         GLint uShaderMode = -1;
         GLint uWireColor = -1;
+        GLint uFogColor = -1;
         GLint uTex = -1;
     };
 
     bool compile_program(std::string& error_out);
+    bool compile_sky_program(std::string& error_out);
+    bool init_shadow_quad();
+    void draw_sky_gradient() const;
+    void draw_blob_shadow(const BlobShadow& shadow) const;
     void draw_world_batch(const DrawBatch& batch, int shader_mode) const;
     void draw_world_wireframe(const DrawBatch& batch, float r, float g, float b, float a) const;
     void draw_mesh_instance(const MeshInstance& inst, int shader_mode) const;
@@ -148,6 +165,14 @@ private:
     TextureCache textures_{};
     GLuint program_ = 0;
     UniformLocations uniforms_{};
+
+    GLuint sky_program_ = 0;
+    GLuint sky_vao_ = 0;
+    GLint sky_u_bg_color_ = -1;
+
+    GLuint shadow_vao_ = 0;
+    GLuint shadow_vbo_ = 0;
+    GLuint shadow_ebo_ = 0;
 
     GLuint world_vao_ = 0;
     GLuint world_vbo_ = 0;

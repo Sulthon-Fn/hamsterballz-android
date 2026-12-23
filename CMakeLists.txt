@@ -127,6 +127,11 @@ target_include_directories(hamsterball_core
 target_compile_features(hamsterball_core PUBLIC cxx_std_20)
 target_link_libraries(hamsterball_core PRIVATE hb_stb_vorbis)
 
+if(UNIX AND NOT ANDROID)
+    find_package(Threads REQUIRED)
+    target_link_libraries(hamsterball_core PRIVATE Threads::Threads)
+endif()
+
 if(HAMSTERBALL_ENABLE_SDL3 OR ANDROID)
     target_link_libraries(hamsterball_core PUBLIC SDL3::SDL3)
     target_compile_definitions(hamsterball_core PUBLIC HAMSTERBALL_HAS_SDL3=1)

@@ -34,6 +34,7 @@ struct GlApi {
     decltype(&glPixelStorei) PixelStorei = nullptr;
     decltype(&glReadPixels) ReadPixels = nullptr;
     decltype(&glGetError) GetError = nullptr;
+    decltype(&glGetFloatv) GetFloatv = nullptr;
     decltype(&glGetString) GetString = nullptr;
 
     // Shaders & programs
@@ -67,6 +68,7 @@ struct GlApi {
     decltype(&glBufferData) BufferData = nullptr;
     decltype(&glEnableVertexAttribArray) EnableVertexAttribArray = nullptr;
     decltype(&glVertexAttribPointer) VertexAttribPointer = nullptr;
+    decltype(&glDrawArrays) DrawArrays = nullptr;
     decltype(&glDrawElements) DrawElements = nullptr;
 
     // Textures
@@ -76,6 +78,7 @@ struct GlApi {
     decltype(&glBindTexture) BindTexture = nullptr;
     decltype(&glTexImage2D) TexImage2D = nullptr;
     decltype(&glTexParameteri) TexParameteri = nullptr;
+    decltype(&glTexParameterf) TexParameterf = nullptr;
     decltype(&glGenerateMipmap) GenerateMipmap = nullptr;
 
     [[nodiscard]] bool load(std::string& error_out);

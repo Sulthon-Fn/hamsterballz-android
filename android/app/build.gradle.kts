@@ -100,7 +100,9 @@ android {
                 arguments += listOf(
                     "-DANDROID_PLATFORM=android-26",
                     "-DANDROID_STL=c++_static",
+                    "-DANDROID_CPP_FEATURES=rtti exceptions",
                     "-DHAMSTERBALL_ENABLE_SDL3=ON",
+                    "-DHAMSTERBALL_ENABLE_OPENMPT=ON",
                     "-DHAMSTERBALL_BUILD_CLI_TOOLS=OFF",
                     "-DHAMSTERBALL_BUILD_TESTS=OFF",
                     "-DFETCHCONTENT_SOURCE_DIR_SDL3=${sdl3SourceDir.absolutePath}"

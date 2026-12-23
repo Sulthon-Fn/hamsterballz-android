@@ -26,10 +26,25 @@ public:
     [[nodiscard]] bool valid() const noexcept { return valid_; }
     [[nodiscard]] const hb::core::BitmapFontData& data() const noexcept { return data_; }
     [[nodiscard]] const TextureEntry* page_texture(int32_t page_index) const noexcept;
+    [[nodiscard]] float base_atlas_width() const noexcept { return base_atlas_width_; }
+    [[nodiscard]] float base_atlas_height() const noexcept { return base_atlas_height_; }
+
+    /**
+     * Computes normalized UV coordinates for a glyph using the actual loaded page texture
+     * dimensions so upscaled HD font atlases (e.g. 512x512 / 1024x1024 in TexturesHD/)
+     * stay aligned with the original font.description coordinates.
+     */
+    [[nodiscard]] bool compute_glyph_uv(const hb::core::BitmapGlyph& g,
+                                        float& u0,
+                                        float& v0,
+                                        float& u1,
+                                        float& v1) const noexcept;
 
 private:
     bool valid_ = false;
     hb::core::BitmapFontData data_{};
+    float base_atlas_width_ = 256.0f;
+    float base_atlas_height_ = 256.0f;
     std::vector<TextureEntry> pages_;
 };
 

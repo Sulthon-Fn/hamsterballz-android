@@ -35,6 +35,7 @@ bool GlApi::load(std::string& error_out) {
            load_proc(PixelStorei, "glPixelStorei", error_out) &&
            load_proc(ReadPixels, "glReadPixels", error_out) &&
            load_proc(GetError, "glGetError", error_out) &&
+           load_proc(GetFloatv, "glGetFloatv", error_out) &&
            load_proc(GetString, "glGetString", error_out) &&
            load_proc(CreateShader, "glCreateShader", error_out) &&
            load_proc(ShaderSource, "glShaderSource", error_out) &&
@@ -64,6 +65,7 @@ bool GlApi::load(std::string& error_out) {
            load_proc(BufferData, "glBufferData", error_out) &&
            load_proc(EnableVertexAttribArray, "glEnableVertexAttribArray", error_out) &&
            load_proc(VertexAttribPointer, "glVertexAttribPointer", error_out) &&
+           load_proc(DrawArrays, "glDrawArrays", error_out) &&
            load_proc(DrawElements, "glDrawElements", error_out) &&
            load_proc(GenTextures, "glGenTextures", error_out) &&
            load_proc(DeleteTextures, "glDeleteTextures", error_out) &&
@@ -71,6 +73,7 @@ bool GlApi::load(std::string& error_out) {
            load_proc(BindTexture, "glBindTexture", error_out) &&
            load_proc(TexImage2D, "glTexImage2D", error_out) &&
            load_proc(TexParameteri, "glTexParameteri", error_out) &&
+           load_proc(TexParameterf, "glTexParameterf", error_out) &&
            load_proc(GenerateMipmap, "glGenerateMipmap", error_out);
 }
 

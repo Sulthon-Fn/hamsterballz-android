@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <filesystem>
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -38,21 +39,95 @@ std::string extract_basename(const std::string& path) {
     return (pos == std::string::npos) ? path : path.substr(pos + 1);
 }
 
+std::string extract_stem(const std::string& filename) {
+    const size_t dot = filename.find_last_of('.');
+    return (dot == std::string::npos) ? filename : filename.substr(0, dot);
+}
+
+int hd_ext_priority(const std::string& lower_filename) {
+    if (lower_filename.size() >= 4 && lower_filename.compare(lower_filename.size() - 4, 4, ".png") == 0) {
+        return 3;
+    }
+    if (lower_filename.size() >= 4 && lower_filename.compare(lower_filename.size() - 4, 4, ".jpg") == 0) {
+        return 2;
+    }
+    if (lower_filename.size() >= 5 && lower_filename.compare(lower_filename.size() - 5, 5, ".jpeg") == 0) {
+        return 2;
+    }
+    if (lower_filename.size() >= 4 && lower_filename.compare(lower_filename.size() - 4, 4, ".bmp") == 0) {
+        return 1;
+    }
+    return 0;
+}
+
+std::string find_sibling_dir_ci(const std::string& dir, const std::string& sibling_name) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path parent = fs::path(dir).parent_path();
+    if (parent.empty() || !fs::exists(parent, ec) || !fs::is_directory(parent, ec)) {
+        return {};
+    }
+    const fs::path direct = parent / sibling_name;
+    if (fs::exists(direct, ec) && fs::is_directory(direct, ec)) {
+        return direct.string();
+    }
+    const std::string needle = to_lower(sibling_name);
+    for (const auto& entry : fs::directory_iterator(parent, ec)) {
+        if (entry.is_directory(ec) && to_lower(entry.path().filename().string()) == needle) {
+            return entry.path().string();
+        }
+    }
+    return {};
+}
+
+constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
+constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
+
 }  // namespace
 
-bool TextureCache::init(const GlApi& gl, const std::string& textures_dir) {
+bool TextureCache::init(const GlApi& gl,
+                        const std::string& textures_dir,
+                        const std::string& hd_override_dir) {
     gl_ = &gl;
     textures_dir_ = textures_dir;
+    hd_override_dir_ = hd_override_dir;
+    if (hd_override_dir_.empty() && !textures_dir_.empty()) {
+        hd_override_dir_ = find_sibling_dir_ci(textures_dir_, "TexturesHD");
+    }
     missing_count_ = 0;
+    hd_override_count_ = 0;
+    max_anisotropy_ = 1.0f;
 
     // Match Direct3D 8 top-left UV origin (row 0 = top, SPEC_M1.md §2.3).
     stbi_set_flip_vertically_on_load(0);
 
+    detect_anisotropy();
     build_directory_index();
 
     const unsigned char white_pixel[4] = {255, 255, 255, 255};
-    white_tex_ = create_rgba_texture(1, 1, white_pixel);
+    white_tex_ = create_rgba_texture(1, 1, white_pixel, false, false);
     return white_tex_ != 0;
+}
+
+void TextureCache::detect_anisotropy() {
+    max_anisotropy_ = 1.0f;
+    if (gl_ == nullptr || gl_->GetString == nullptr || gl_->GetFloatv == nullptr) {
+        return;
+    }
+    const auto* ext_raw = reinterpret_cast<const char*>(gl_->GetString(GL_EXTENSIONS));
+    if (ext_raw == nullptr || std::strstr(ext_raw, "GL_EXT_texture_filter_anisotropic") == nullptr) {
+        SDL_Log("[TextureCache] Anisotropic filtering extension unavailable (using trilinear mipmaps)");
+        return;
+    }
+    GLfloat max_val = 1.0f;
+    gl_->GetFloatv(kGlMaxTextureMaxAnisotropyExt, &max_val);
+    if (gl_->GetError() != GL_NO_ERROR) {
+        max_anisotropy_ = 1.0f;
+        return;
+    }
+    max_anisotropy_ = std::clamp(static_cast<float>(max_val), 1.0f, 8.0f);
+    SDL_Log("[TextureCache] Anisotropic filtering enabled: %.1fx (HW max %.1fx)",
+            static_cast<double>(max_anisotropy_), static_cast<double>(max_val));
 }
 
 void TextureCache::shutdown() {
@@ -69,23 +144,75 @@ void TextureCache::shutdown() {
     }
     cache_.clear();
     dir_index_.clear();
+    hd_dir_index_.clear();
+    hd_stem_index_.clear();
     gl_ = nullptr;
 }
 
 void TextureCache::build_directory_index() {
     dir_index_.clear();
+    hd_dir_index_.clear();
+    hd_stem_index_.clear();
     namespace fs = std::filesystem;
     std::error_code ec;
+
     const fs::path root(textures_dir_);
-    if (!fs::exists(root, ec) || !fs::is_directory(root, ec)) {
-        return;
-    }
-    for (const auto& entry : fs::directory_iterator(root, ec)) {
-        if (entry.is_regular_file(ec)) {
-            const std::string fname = entry.path().filename().string();
-            dir_index_[to_lower(fname)] = entry.path().string();
+    if (!textures_dir_.empty() && fs::exists(root, ec) && fs::is_directory(root, ec)) {
+        for (const auto& entry : fs::directory_iterator(root, ec)) {
+            if (entry.is_regular_file(ec)) {
+                const std::string fname = entry.path().filename().string();
+                dir_index_[to_lower(fname)] = entry.path().string();
+            }
         }
     }
+
+    const fs::path hd_root(hd_override_dir_);
+    if (!hd_override_dir_.empty() && fs::exists(hd_root, ec) && fs::is_directory(hd_root, ec)) {
+        std::unordered_map<std::string, int> stem_prio;
+        for (const auto& entry : fs::directory_iterator(hd_root, ec)) {
+            if (!entry.is_regular_file(ec)) {
+                continue;
+            }
+            const std::string fname = entry.path().filename().string();
+            const std::string low = to_lower(fname);
+            hd_dir_index_[low] = entry.path().string();
+
+            const std::string stem = to_lower(extract_stem(fname));
+            const int prio = hd_ext_priority(low);
+            const auto prev_it = stem_prio.find(stem);
+            if (prev_it == stem_prio.end() || prio > prev_it->second) {
+                stem_prio[stem] = prio;
+                hd_stem_index_[stem] = entry.path().string();
+            }
+        }
+        SDL_Log("[TextureCache] TexturesHD override active: '%s' (%llu files indexed)",
+                hd_override_dir_.c_str(),
+                static_cast<unsigned long long>(hd_dir_index_.size()));
+    }
+}
+
+std::string TextureCache::resolve_texture_path(const std::string& base,
+                                               const std::string& key,
+                                               bool& out_is_hd) const {
+    out_is_hd = false;
+    if (!hd_dir_index_.empty()) {
+        if (const auto it = hd_dir_index_.find(key); it != hd_dir_index_.end()) {
+            out_is_hd = true;
+            return it->second;
+        }
+        const std::string stem_key = to_lower(extract_stem(base));
+        if (const auto it = hd_stem_index_.find(stem_key); it != hd_stem_index_.end()) {
+            out_is_hd = true;
+            return it->second;
+        }
+    }
+    if (const auto idx_it = dir_index_.find(key); idx_it != dir_index_.end()) {
+        return idx_it->second;
+    }
+    if (!textures_dir_.empty()) {
+        return textures_dir_ + "/" + base;
+    }
+    return base;
 }
 
 GLuint TextureCache::create_rgba_texture(int width,
@@ -116,6 +243,9 @@ GLuint TextureCache::create_rgba_texture(int width,
     if (generate_mips && (width > 1 || height > 1)) {
         gl_->GenerateMipmap(GL_TEXTURE_2D);
         gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+        if (max_anisotropy_ > 1.0f && gl_->TexParameterf != nullptr) {
+            gl_->TexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, max_anisotropy_);
+        }
     } else {
         gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     }
@@ -140,14 +270,8 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
         return it->second;
     }
 
-    std::string resolved_path;
-    if (const auto idx_it = dir_index_.find(key); idx_it != dir_index_.end()) {
-        resolved_path = idx_it->second;
-    } else if (!textures_dir_.empty()) {
-        resolved_path = textures_dir_ + "/" + base;
-    } else {
-        resolved_path = base;
-    }
+    bool is_hd = false;
+    const std::string resolved_path = resolve_texture_path(base, key, is_hd);
 
     size_t file_size = 0;
     void* raw = SDL_LoadFile(resolved_path.c_str(), &file_size);
@@ -192,6 +316,9 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
         return fallback;
     }
 
+    if (is_hd) {
+        ++hd_override_count_;
+    }
     const TextureEntry entry{tex_id, w, h, channels == 4};
     cache_[key] = entry;
     return entry;
