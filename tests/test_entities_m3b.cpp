@@ -1448,6 +1448,228 @@ void test_allrace_badball_and_upward_bridge() {
 #endif
 }
 
+void test_race5_catapult_and_90deg_trapdoor() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Synthetic double-leaf Trapdoor (CI-safe, matches Level4-Trapdoor1/2 local bounds)
+    {
+        auto leaf1_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> t1;
+        t1.push_back(make_tri({-47.5f, 0.0f, 0.0f}, {47.5f, 0.0f, 47.5f}, {47.5f, 0.0f, 0.0f}));
+        t1.push_back(make_tri({-47.5f, 0.0f, 0.0f}, {-47.5f, 0.0f, 47.5f}, {47.5f, 0.0f, 47.5f}));
+        leaf1_cw->build_from_triangles(std::move(t1));
+
+        auto leaf2_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> t2;
+        t2.push_back(make_tri({-47.5f, 0.0f, -47.5f}, {47.5f, 0.0f, 0.0f}, {47.5f, 0.0f, -47.5f}));
+        t2.push_back(make_tri({-47.5f, 0.0f, -47.5f}, {-47.5f, 0.0f, 0.0f}, {47.5f, 0.0f, 0.0f}));
+        leaf2_cw->build_from_triangles(std::move(t2));
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("Trapdoor", 100.0f, -10.0f, 200.0f));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level4");
+        dw.register_prefab_collider("Levels/Level4-Trapdoor1.MESHWORLD", leaf1_cw);
+        dw.register_prefab_collider("Levels/Level4-Trapdoor2.MESHWORLD", leaf2_cw);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Trapdoor) == 2);
+
+        const auto& leaf1 = dw.entities()[0];
+        const auto& leaf2 = dw.entities()[1];
+        EXPECT_TRUE(std::abs(leaf1.position.x - 100.0f) < 1e-3f);
+        EXPECT_TRUE(std::abs(leaf1.position.y - (-0.5f)) < 1e-3f);
+        EXPECT_TRUE(std::abs(leaf1.position.z - 152.5f) < 1e-3f);
+        EXPECT_TRUE(leaf1.hinge_open_sign == 1.0f);
+        EXPECT_TRUE(std::abs(leaf2.position.x - 100.0f) < 1e-3f);
+        EXPECT_TRUE(std::abs(leaf2.position.y - (-0.5f)) < 1e-3f);
+        EXPECT_TRUE(std::abs(leaf2.position.z - 247.5f) < 1e-3f);
+        EXPECT_TRUE(leaf2.hinge_open_sign == -1.0f);
+
+        // When closed (t=0), ball rests on closed doors AND triggers opening in lockstep
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {100.0f, 35.0f, 200.0f});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        for (int t = 0; t < 18; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.position.y >= -0.5f + 20.0f);
+        EXPECT_TRUE(dw.entities()[0].phase >= 1.70f);
+        EXPECT_TRUE(dw.entities()[1].phase >= 1.70f);
+
+        // Reset and step to fully open window (t = 3.0s)
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f && dw.entities()[0].phase == 0.0f);
+        EXPECT_TRUE(dw.entities()[1].anim_angle == 0.0f && dw.entities()[1].phase == 0.0f);
+        for (int t = 0; t < 300; ++t) {
+            dw.step_idle();
+        }
+        EXPECT_TRUE(std::abs(std::abs(leaf1.anim_angle) - hb::math::kPi * 0.5f) < 0.01f);
+        EXPECT_TRUE(std::abs(std::abs(leaf2.anim_angle) - hb::math::kPi * 0.5f) < 0.01f);
+        const hb::math::Vec3 leaf1_tip = leaf1.position + leaf1.world_rot.rotate({0.0f, 0.0f, 47.5f});
+        const hb::math::Vec3 leaf2_tip = leaf2.position + leaf2.world_rot.rotate({0.0f, 0.0f, -47.5f});
+        EXPECT_TRUE(leaf1_tip.y < leaf1.position.y - 46.0f);
+        EXPECT_TRUE(std::abs(leaf1_tip.z - (200.0f - 47.5f)) < 1.0f);
+        EXPECT_TRUE(leaf2_tip.y < leaf2.position.y - 46.0f);
+        EXPECT_TRUE(std::abs(leaf2_tip.z - (200.0f + 47.5f)) < 1.0f);
+
+        // Dropping a ball through the fully open hole falls cleanly without obstruction
+        hb::physics::BallPhysics::reset(ball, {100.0f, 35.0f, 200.0f});
+        for (int t = 0; t < 60; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+        }
+        EXPECT_TRUE(ball.position.y < -150.0f);
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f && dw.entities()[0].phase == 0.0f);
+        EXPECT_TRUE(dw.entities()[1].anim_angle == 0.0f && dw.entities()[1].phase == 0.0f);
+    }
+
+    // 2. Synthetic Level9 TRAPDOOR spawns 1 leaf opening 90 deg downward (-Z leaf -> -angle)
+    {
+        hb::core::MeshWorld mw9;
+        mw9.ref_points.push_back(make_ref("TRAPDOOR", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw9;
+        dw9.build_from_meshworld(mw9, "Level9");
+        EXPECT_TRUE(dw9.count_kind(hb::game::DynamicEntityKind::Trapdoor) == 1);
+        EXPECT_TRUE(dw9.entities()[0].hinge_open_sign < 0.0f);
+        for (int t = 0; t < 300; ++t) {
+            dw9.step_idle();
+        }
+        EXPECT_TRUE(std::abs(dw9.entities()[0].anim_angle - (-hb::math::kPi * 0.5f)) < 0.01f);
+        const hb::math::Vec3 tip =
+            dw9.entities()[0].position + dw9.entities()[0].world_rot.rotate({0.0f, 0.0f, -100.0f});
+        EXPECT_TRUE(tip.y < -95.0f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+
+    // 3. Real Level4 (Race 5 / Tower): Catapult lands deep onto yellow deck + Trapdoor drops cleanly
+    if (fs::exists(levels_dir / "Level4.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level4.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level4");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        // Catapult extended launch test
+        const hb::math::Vec3 cup{1630.0f, -214.0f, -788.4f};
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, cup);
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        bool launched = false;
+        bool landed = false;
+        hb::math::Vec3 land_pos{};
+        hb::math::Vec3 land_norm{};
+        for (int t = 0; t < 320; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "Catapult") {
+                    launched = true;
+                }
+            }
+            if (launched && !landed && t > 130 && ball.on_ground) {
+                landed = true;
+                land_pos = ball.position;
+                land_norm = ball.ground_normal;
+            }
+        }
+        const float horiz_dist = std::hypot(land_pos.x - cup.x, land_pos.z - cup.z);
+        EXPECT_TRUE(launched);
+        EXPECT_TRUE(landed);
+        EXPECT_TRUE(!ball.death_pending);
+        EXPECT_TRUE(horiz_dist >= 720.0f && horiz_dist <= 1050.0f);
+        EXPECT_TRUE(land_norm.y > 0.9f);
+        EXPECT_TRUE(std::abs(land_pos.y - (-228.2f)) < 5.0f);
+        EXPECT_TRUE(ball.on_ground && ball.position.z < -1500.0f && ball.position.z > -2200.0f);
+
+        // Trapdoor double-leaf flush alignment & open drop-through test
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Trapdoor) == 2);
+        dw.reset();
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Trapdoor) {
+                EXPECT_TRUE(std::abs(e.position.y - (-416.884f)) < 0.5f);
+            }
+        }
+        for (int t = 0; t < 300; ++t) {
+            dw.step_idle();
+        }
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Trapdoor) {
+                EXPECT_TRUE(std::abs(std::abs(e.anim_angle) - hb::math::kPi * 0.5f) < 0.01f);
+            }
+        }
+        hb::physics::BallPhysics::reset(ball, {2078.45f, -385.0f, -1194.84f});
+        for (int t = 0; t < 80; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+        }
+        EXPECT_TRUE(ball.position.y < -460.0f);
+    }
+
+    // 4. Real Level10 (Race 14 / Master): Catapult still lands cleanly on upper deck
+    if (fs::exists(levels_dir / "Level10.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level10.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level10");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {4987.0f, -6223.0f, -3215.08f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        bool launched = false;
+        for (int t = 0; t < 320; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "Catapult") {
+                    launched = true;
+                }
+            }
+        }
+        EXPECT_TRUE(launched);
+        EXPECT_TRUE(!ball.death_pending);
+        EXPECT_TRUE(ball.on_ground);
+        EXPECT_TRUE(ball.position.y > -6050.0f);
+        EXPECT_TRUE(ball.position.z < -3750.0f && ball.position.z > -4480.0f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1468,6 +1690,7 @@ int main() {
     test_batch3_reactive_wobbly_and_toob_spinny();
     test_batch4_obstacles_and_fan_alignment();
     test_allrace_badball_and_upward_bridge();
+    test_race5_catapult_and_90deg_trapdoor();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

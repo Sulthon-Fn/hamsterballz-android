@@ -141,6 +141,11 @@ public:
     static constexpr float kBadBallMeshBaseRadius = 25.0f;   // exact vertex radius of Meshes/8Ball.MESH
     static constexpr float kHingedBridgeCycleSec = 6.0f;     // full closed->open->closed period
     static constexpr float kHingedBridgeMaxOpenRad = 1.30f;  // ~74.5 deg upward barrier
+    static constexpr float kTrapdoorCycleSec = 5.4f;                   // closed -> open 90 deg -> hold -> close
+    static constexpr float kTrapdoorMaxOpenRad = hb::math::kPi * 0.5f; // exact 90 deg downward floor opening
+    static constexpr float kTowerTrapdoorHalfSpan = 47.5f;             // Level4-Trapdoor1/2 half-width along Z
+    static constexpr float kTowerTrapdoorFloorOffsetY = 9.5f;          // RefPoint midpoint -> flush floor surface
+    static constexpr hb::math::Vec3 kCatapultLaunchLocalVel{0.0f, 14.0f, -8.0f};
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.965f;            // angular damping per tick

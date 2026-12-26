@@ -317,6 +317,7 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_world_rot = e.world_rot;
                 break;
             case DynamicEntityKind::Bridge:
+            case DynamicEntityKind::Trapdoor:
                 e.sub_state = 0;
                 e.state_ticks = 0;
                 e.cooldown_ticks = 0;
@@ -620,6 +621,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         }
 
         bool matched = true;
+        std::optional<DynamicEntity> companion_entity;
 
         if (starts_with(match_name, "BADBALL")) {
             e.kind = DynamicEntityKind::BadBall;
@@ -713,11 +715,37 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.primary_asset = "Levels/Level4-Windmill.MESHWORLD";
             e.radius = 85.0f;
         } else if (starts_with(match_name, "TRAPDOOR")) {
+            const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
             e.kind = DynamicEntityKind::Trapdoor;
-            e.primary_asset = (stem_upper == "LEVEL9")
-                                  ? "Levels/Level9-TrapDoor.MESHWORLD"
-                                  : "Levels/Level4-Trapdoor1.MESHWORLD";
-            e.radius = 75.0f;
+            e.phase = 0.0f;
+            e.initial_phase = 0.0f;
+            if (stem_upper == "LEVEL9") {
+                e.primary_asset = "Levels/Level9-TrapDoor.MESHWORLD";
+                e.radius = 75.0f;
+                e.hinge_open_sign = -1.0f;  // -Z leaf swings 90 deg downward under -angle around +X
+                e.aux_pos = e.home_pos + base_q.rotate({0.0f, 0.0f, -50.0f});
+            } else {
+                // Tower Race (Level4) double-leaf trapdoor per GlassStands_Ctor (0x438290):
+                // hole is 95x95 centered at RefPoint + (0, +9.5, 0) flush with floor surface.
+                const hb::math::Vec3 hole_center =
+                    e.home_pos + base_q.rotate({0.0f, kTowerTrapdoorFloorOffsetY, 0.0f});
+                e.primary_asset = "Levels/Level4-Trapdoor1.MESHWORLD";
+                e.home_pos = hole_center + base_q.rotate({0.0f, 0.0f, -kTowerTrapdoorHalfSpan});
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.aux_pos = hole_center;
+                e.radius = 52.0f;
+                e.hinge_open_sign = 1.0f;  // +Z leaf swings 90 deg downward under +pi/2 around +X
+
+                DynamicEntity leaf2 = e;
+                leaf2.name = rp.name + "#Leaf2";
+                leaf2.primary_asset = "Levels/Level4-Trapdoor2.MESHWORLD";
+                leaf2.home_pos = hole_center + base_q.rotate({0.0f, 0.0f, kTowerTrapdoorHalfSpan});
+                leaf2.position = leaf2.home_pos;
+                leaf2.prev_position = leaf2.home_pos;
+                leaf2.hinge_open_sign = -1.0f;  // -Z leaf swings 90 deg downward under -pi/2 around +X
+                companion_entity = std::move(leaf2);
+            }
         } else if (starts_with(match_name, "CHOMPER")) {
             e.kind = DynamicEntityKind::Chomper;
             e.primary_asset = "Meshes/Chomper.MESH";
@@ -858,6 +886,17 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
             e.prev_world_rot = e.world_rot;
             initial_entities_.push_back(std::move(e));
+            if (companion_entity.has_value()) {
+                DynamicEntity& ce = *companion_entity;
+                const std::string ce_asset_low = to_lower(ce.primary_asset);
+                const bool ce_is_mw =
+                    (ce_asset_low.size() >= 10 &&
+                     ce_asset_low.compare(ce_asset_low.size() - 10, 10, ".meshworld") == 0);
+                ce.is_walkable_collider = ce_is_mw && is_walkable_meshworld_kind(ce.kind);
+                ce.world_rot = compute_entity_world_rot(ce, ce.anim_angle, ce.anim_angle_secondary);
+                ce.prev_world_rot = ce.world_rot;
+                initial_entities_.push_back(std::move(ce));
+            }
             ++entity_idx;
         }
     }
@@ -1091,9 +1130,27 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 e.anim_angle = e.hinge_open_sign * kHingedBridgeMaxOpenRad * open_t;
             }
             break;
-        case DynamicEntityKind::Trapdoor:
-            e.anim_angle = std::max(0.0f, std::sin(e.phase * 1.2f) - 0.35f) * 1.1f;
+        case DynamicEntityKind::Trapdoor: {
+            // Downward 90-degree floor trapdoor cycle (distinct from upward '!' Bridge):
+            // [0.0..1.8s) closed flat -> [1.8..2.25s) open to 90 deg downward ->
+            // [2.25..4.55s) hold fully open at 90 deg -> [4.55..5.4s) close back to flat.
+            const float t_mod = std::fmod(std::max(0.0f, e.phase), kTrapdoorCycleSec);
+            float open_t = 0.0f;
+            if (t_mod < 1.8f) {
+                open_t = 0.0f;
+            } else if (t_mod < 2.25f) {
+                const float u = (t_mod - 1.8f) / 0.45f;
+                open_t = u * u * (3.0f - 2.0f * u);
+            } else if (t_mod < 4.55f) {
+                open_t = 1.0f;
+            } else {
+                const float u = (t_mod - 4.55f) / 0.85f;
+                const float s = u * u * (3.0f - 2.0f * u);
+                open_t = 1.0f - s;
+            }
+            e.anim_angle = e.hinge_open_sign * kTrapdoorMaxOpenRad * open_t;
             break;
+        }
         case DynamicEntityKind::Wobbly:
             // Reactive physics-driven tilt: damped restoring spring toward level (0, 0).
             e.ang_vel_primary += -kWobblySpringK * e.anim_angle;
@@ -1490,10 +1547,10 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                             e.cooldown_ticks = 85;
                             ball.position = cup_world + hb::math::Vec3{0.0f, 8.0f, 0.0f};
                             ball.prev_position = ball.position;
-                            ball.velocity = base_q.rotate({0.0f, 12.5f, -5.5f});
+                            ball.velocity = base_q.rotate(kCatapultLaunchLocalVel);
                             ball.on_ground = false;
                             ball.no_control_timer = std::max(ball.no_control_timer, 25);
-                            hb::physics::BallPhysics::grant_dizzy_immunity(ball, 200);
+                            hb::physics::BallPhysics::grant_dizzy_immunity(ball, 240);
                             push_event(out_events, GameEvent::Kind::JumpPad, "LAUNCH!", 0, cup_world, "Catapult");
                         }
                     }
@@ -1726,6 +1783,19 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, e.position, std::move(sfx));
                 }
                 break;
+            case DynamicEntityKind::Trapdoor: {
+                const float dx = std::abs(ball.position.x - e.aux_pos.x);
+                const float dz = std::abs(ball.position.z - e.aux_pos.z);
+                const float dy = ball.position.y - e.aux_pos.y;
+                if (ball.on_ground && dx <= 48.0f && dz <= 48.0f &&
+                    dy >= -6.0f && dy <= ball.radius + 4.0f) {
+                    const float t_mod = std::fmod(std::max(0.0f, e.phase), kTrapdoorCycleSec);
+                    if (t_mod < 1.70f) {
+                        e.phase += (1.70f - t_mod);
+                    }
+                }
+                break;
+            }
             case DynamicEntityKind::Judge:
                 e.base_rot_rad.y = std::atan2(ball.position.x - e.position.x,
                                               ball.position.z - e.position.z);
