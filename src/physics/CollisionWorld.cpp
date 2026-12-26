@@ -439,7 +439,7 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "N:BUMPER")) {
             return TriggerKind::Bumper;
         }
-        if (starts_with(upper, "N:ICE")) {
+        if (starts_with(upper, "N:ICE") || starts_with(upper, "N:GLASS")) {
             return TriggerKind::Ice;
         }
         if (starts_with(upper, "N:JUMPFIRST")) {

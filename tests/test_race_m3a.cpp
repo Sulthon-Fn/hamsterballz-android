@@ -1424,6 +1424,185 @@ void test_real_assets_if_available() {
     }
 }
 
+void test_batch3_ramp_climbing_and_slippery_glass() {
+    std::cout << "[Test] Batch 3: ramp climbing (Race 9) and slippery N:GLASS (Race 12)...\n";
+
+    auto make_quad_tris = [](const std::string& geom_name,
+                             hb::math::Vec3 a,
+                             hb::math::Vec3 b,
+                             hb::math::Vec3 c,
+                             hb::math::Vec3 d,
+                             std::vector<hb::physics::CollisionTriangle>& out_tris,
+                             std::vector<std::string>& out_names) {
+        const uint32_t gi = static_cast<uint32_t>(out_names.size());
+        out_names.push_back(geom_name);
+        hb::physics::CollisionTriangle t1, t2;
+        t1.v0 = a; t1.v1 = b; t1.v2 = c; t1.geom_index = gi;
+        t2.v0 = a; t2.v1 = c; t2.v2 = d; t2.geom_index = gi;
+        out_tris.push_back(t1);
+        out_tris.push_back(t2);
+    };
+
+    // 1. Ramp climbing at Race 9 angles (25, 30, 36 deg) from standstill
+    for (int deg : {25, 30, 36}) {
+        const float rad = static_cast<float>(deg) * 3.14159265f / 180.0f;
+        const float cs = std::cos(rad);
+        const float sn = std::sin(rad);
+        std::vector<std::string> names;
+        std::vector<hb::physics::CollisionTriangle> tris;
+        make_quad_tris("FLOOR", {-1000, 0, -500}, {-1000, 0, 500}, {0, 0, 500}, {0, 0, -500}, tris, names);
+        make_quad_tris("RAMP", {0, 0, -500}, {0, 0, 500}, {2000 * cs, 2000 * sn, 500}, {2000 * cs, 2000 * sn, -500}, tris, names);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_triangles(tris, {}, names);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {200 * cs - 26 * sn, 200 * sn + 26 * cs + 1.0f, 0.0f});
+        const float start_y = ball.position.y;
+        for (int t = 0; t < 250; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, cw);
+        }
+        const float dy = ball.position.y - start_y;
+        expect_true(dy > 50.0f,
+                    "Keyboard full drive climbs " + std::to_string(deg) +
+                        "-deg ramp from standstill (dy=" + std::to_string(dy) + ")");
+    }
+
+    // Zero input on 30-deg ramp must roll downhill naturally
+    {
+        const float rad = 30.0f * 3.14159265f / 180.0f;
+        const float cs = std::cos(rad);
+        const float sn = std::sin(rad);
+        std::vector<std::string> names;
+        std::vector<hb::physics::CollisionTriangle> tris;
+        make_quad_tris("FLOOR", {-1000, 0, -500}, {-1000, 0, 500}, {0, 0, 500}, {0, 0, -500}, tris, names);
+        make_quad_tris("RAMP", {0, 0, -500}, {0, 0, 500}, {2000 * cs, 2000 * sn, 500}, {2000 * cs, 2000 * sn, -500}, tris, names);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_triangles(tris, {}, names);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {300 * cs - 26 * sn, 300 * sn + 26 * cs + 1.0f, 0.0f});
+        const float start_y = ball.position.y;
+        for (int t = 0; t < 150; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, cw);
+        }
+        expect_true(ball.position.y - start_y < -20.0f,
+                    "No input on 30-deg ramp rolls downhill (dy=" +
+                        std::to_string(ball.position.y - start_y) + ")");
+    }
+
+    // 2. Slippery N:GLASS vs normal FLOOR (Race 12)
+    auto make_flat_world = [&](const std::string& name) {
+        std::vector<std::string> names;
+        std::vector<hb::physics::CollisionTriangle> tris;
+        make_quad_tris(name, {-5000, 0, -5000}, {-5000, 0, 5000}, {5000, 0, 5000}, {5000, 0, -5000}, tris, names);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_triangles(tris, {}, names);
+        return cw;
+    };
+    const auto normal_cw = make_flat_world("FLOOR");
+    const auto glass_cw = make_flat_world("N:GLASS");
+
+    // 2a. Contact activates on_ice + ice_timer, lower acceleration from standstill
+    {
+        hb::physics::BallState bn, bg;
+        hb::physics::BallPhysics::reset(bn, {0.0f, 26.5f, 0.0f});
+        hb::physics::BallPhysics::reset(bg, {0.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 10; ++t) {
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        expect_true(bg.on_ice && bg.ice_timer > 0, "N:GLASS contact sets on_ice and ice_timer");
+        for (int t = 0; t < 100; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(bn, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::apply_force_v2(bg, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        expect_true(bg.velocity.x < bn.velocity.x * 0.45f,
+                    "N:GLASS 1.0s acceleration is much lower than normal floor (glass=" +
+                        std::to_string(bg.velocity.x) + ", normal=" + std::to_string(bn.velocity.x) + ")");
+    }
+
+    // 2b. Longer coasting glide on release + slower lateral turn response
+    {
+        hb::physics::BallState bn, bg;
+        hb::physics::BallPhysics::reset(bn, {0.0f, 26.05f, 0.0f});
+        hb::physics::BallPhysics::reset(bg, {0.0f, 26.05f, 0.0f});
+        bn.velocity = {3.5f, 0.0f, 0.0f};
+        bg.velocity = {3.5f, 0.0f, 0.0f};
+        for (int t = 0; t < 250; ++t) {
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        expect_true(bg.position.x > bn.position.x * 2.0f,
+                    "N:GLASS coasting distance > 2x normal floor (glass=" +
+                        std::to_string(bg.position.x) + ", normal=" + std::to_string(bn.position.x) + ")");
+
+        hb::physics::BallPhysics::reset(bn, {0.0f, 26.05f, 0.0f});
+        hb::physics::BallPhysics::reset(bg, {0.0f, 26.05f, 0.0f});
+        bn.velocity = {3.5f, 0.0f, 0.0f};
+        bg.velocity = {3.5f, 0.0f, 0.0f};
+        for (int t = 0; t < 100; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(bn, {0.0f, 0.0f, 1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::apply_force_v2(bg, {0.0f, 0.0f, 1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        expect_true(std::abs(bg.position.z) < std::abs(bn.position.z) * 0.45f,
+                    "N:GLASS lateral turn deflection is lower than normal floor (glass=" +
+                        std::to_string(bg.position.z) + ", normal=" + std::to_string(bn.position.z) + ")");
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 3. Real asset check: LevelGlass.MESHWORLD N:GLASS classification & contact activation
+    {
+        const std::filesystem::path glass_path =
+            std::filesystem::path(HAMSTERBALL_ASSETS_DIR) / "Levels" / "LevelGlass.MESHWORLD";
+        if (std::filesystem::exists(glass_path)) {
+            const auto res = hb::core::MeshWorldLoader::load_from_file(glass_path.string());
+            expect_true(res.ok, "LevelGlass.MESHWORLD loads cleanly");
+            if (res.ok) {
+                hb::physics::CollisionWorld cw;
+                cw.build_from_meshworld(res.world);
+                size_t glass_geoms = 0;
+                for (const auto& g : res.world.geoms) {
+                    std::string u = g.name;
+                    for (char& c : u) {
+                        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                    }
+                    if (u.rfind("N:GLASS", 0) == 0) {
+                        ++glass_geoms;
+                    }
+                }
+                expect_true(glass_geoms >= 19,
+                            "LevelGlass.MESHWORLD has >= 19 N:GLASS geoms (got " +
+                                std::to_string(glass_geoms) + ")");
+
+                bool found_glass_floor = false;
+                hb::math::Vec3 drop_pos{};
+                for (const auto& tri : cw.solid_triangles()) {
+                    if (tri.trigger == hb::physics::TriggerKind::Ice && tri.normal.y > 0.8f) {
+                        drop_pos = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f) + hb::math::Vec3{0.0f, 30.0f, 0.0f};
+                        found_glass_floor = true;
+                        break;
+                    }
+                }
+                expect_true(found_glass_floor, "LevelGlass.MESHWORLD has upward-facing N:GLASS solid triangles");
+                if (found_glass_floor) {
+                    hb::physics::BallState b;
+                    hb::physics::BallPhysics::reset(b, drop_pos);
+                    for (int t = 0; t < 30; ++t) {
+                        hb::physics::BallPhysics::step_fixed(b, cw);
+                    }
+                    expect_true(b.on_ice, "Ball landing on LevelGlass N:GLASS floor activates on_ice");
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1436,6 +1615,7 @@ int main() {
     test_physics_calibration_and_triggers();
     test_virtual_analog_stick();
     test_antiskip_respawn_and_race_modes();
+    test_batch3_ramp_climbing_and_slippery_glass();
     test_real_assets_if_available();
 
     if (g_failures > 0) {

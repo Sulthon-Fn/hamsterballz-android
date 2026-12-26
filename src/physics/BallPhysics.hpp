@@ -65,6 +65,7 @@ struct BallState {
     static constexpr float kFrictionDamping = 0.555f;    // CollisionMesh+0xC68
     static constexpr float kAirDamping = 0.99445f;       // (1 - dt) + (1 - 0.555) * dt (verified RE)
     static constexpr float kGroundRollingDamping = 0.989f;  // calibrated tangential ground drag (unconfirmed in RE)
+    static constexpr float kIceRollingDamping = 0.9978f;    // low rolling drag on N:GLASS / N:ICE (Race 12)
     static constexpr float kInputDriveGain = 0.40f;      // calibrated drive gain on 0.12/0.18 input (unconfirmed in RE)
     static constexpr float kGravityPerTick = 0.120f;     // calibrated grounded baseline gravity (state = 1.25)
     static constexpr float kAirGravityPerTick = 0.170f;  // calibrated freefall gravity (state = 5.0)
@@ -113,6 +114,7 @@ struct BallState {
     bool is_shrunk = false;             // Ball+0xC4C (Odd Race E:SHRINK/E:GROW)
     bool in_tube = false;               // Ball+0x324 (0.0x input force)
     bool on_ice = false;                // Ball+0xC5C (0.20x input force)
+    int32_t ice_timer = 0;              // Ball+0xC5C / Ball+0x317 (15-tick grace timer on N:GLASS / N:ICE)
     bool in_water = false;              // Ball+0x2D5
     int32_t water_timer = 0;            // Ball+0x2D8 (10 ticks)
     bool in_tarpit = false;             // Ball+0x2CC (permanent force_disable until respawn)

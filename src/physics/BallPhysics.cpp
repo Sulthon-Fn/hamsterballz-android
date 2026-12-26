@@ -269,6 +269,8 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.on_ground = true;
     ball.in_tarpit = false;
     ball.in_tube = false;
+    ball.on_ice = false;
+    ball.ice_timer = 0;
     ball.in_water = false;
     ball.water_timer = 0;
     ball.death_pending = false;
@@ -413,6 +415,7 @@ void BallPhysics::process_triggers(BallState& ball,
                 break;
 
             case TriggerKind::Ice:
+                ball.ice_timer = 15;
                 ball.on_ice = true;
                 break;
 
@@ -706,7 +709,10 @@ void BallPhysics::step_fixed(BallState& ball,
             ball.in_water = false;
         }
     }
-    ball.on_ice = false;  // Re-asserted each tick by N:ICE contact
+    if (ball.ice_timer > 0) {
+        --ball.ice_timer;
+    }
+    ball.on_ice = (ball.ice_timer > 0);
 
     if (ball.is_stunned) {
         ball.alpha += 0.01f;  // _DAT_004CF524 (100 ticks = 1.0s at 100 Hz)
@@ -788,10 +794,13 @@ void BallPhysics::step_fixed(BallState& ball,
     // --- Phase 4: Damping (air vs grounded rolling resistance) ---
     // air_damping = (1 - dt) + (1 - friction_damping) * dt = 0.99445f at dt=0.01, friction=0.555
     const float air_damping = (1.0f - dt) + (1.0f - ball.friction_damping) * dt;
-    if (ball.on_ground && !ball.on_ice) {
+    if (ball.on_ground) {
         const hb::math::Vec3 v_norm = up * ball.velocity.dot(up);
         const hb::math::Vec3 v_tan = ball.velocity - v_norm;
-        ball.velocity = v_tan * BallState::kGroundRollingDamping + v_norm * air_damping;
+        const float tan_damp = ball.on_ice
+            ? BallState::kIceRollingDamping
+            : BallState::kGroundRollingDamping;
+        ball.velocity = v_tan * tan_damp + v_norm * air_damping;
     } else {
         ball.velocity *= air_damping;
     }
@@ -817,6 +826,7 @@ void BallPhysics::step_fixed(BallState& ball,
     bool hit_any = false;
     bool hit_ground = false;
     bool hit_steep = false;
+    bool applied_slope_assist = false;
     hb::math::Vec3 best_ground_normal = up;
     float max_impact_normal_speed = 0.0f;
 
@@ -849,9 +859,14 @@ void BallPhysics::step_fixed(BallState& ball,
         const float impact_speed = (vn < 0.0f) ? -vn : 0.0f;
         max_impact_normal_speed = std::max(max_impact_normal_speed, impact_speed);
 
+        if (hit.trigger == TriggerKind::Ice) {
+            ball.ice_timer = 15;
+            ball.on_ice = true;
+        }
+
         const float up_align = n.dot(up);
-        const bool is_floor_like = up_align > 0.45f;
-        const bool is_steep_slope = (up_align >= 0.05f && up_align <= 0.80f);
+        const bool is_floor_like = up_align > 0.35f;
+        const bool is_steep_slope = (up_align >= 0.08f && up_align <= 0.78f);
 
         if (is_floor_like) {
             hit_ground = true;
@@ -875,10 +890,25 @@ void BallPhysics::step_fixed(BallState& ball,
 
         // Reflect / slide relative velocity along surface normal
         if (vn < 0.0f) {
-            const float restitution = is_floor_like
-                ? (impact_speed > 1.2f ? BallState::kFloorRestitution : 0.0f)
-                : (impact_speed > 0.35f ? BallState::kWallRestitution : 0.0f);
+            const float pre_speed = ball.velocity.length();
+            // Only preserve momentum across genuine curved-ramp facet bends (not flat-ground gravity).
+            const bool changing_facet = (n.dot(ball.ground_normal) < 0.998f);
+            const bool curved_ramp_transition =
+                is_floor_like && !hit.is_dynamic && changing_facet &&
+                up_align < 0.995f && pre_speed > 0.5f &&
+                ((-vn) / pre_speed) < 0.35f;
+            const float restitution = curved_ramp_transition
+                ? 0.0f
+                : (is_floor_like
+                    ? (impact_speed > 1.2f ? BallState::kFloorRestitution : 0.0f)
+                    : (impact_speed > 0.35f ? BallState::kWallRestitution : 0.0f));
             ball.velocity -= n * ((1.0f + restitution) * vn);
+            if (curved_ramp_transition) {
+                const float post_speed = ball.velocity.length();
+                if (post_speed > 1e-4f && post_speed < pre_speed) {
+                    ball.velocity *= std::min(1.06f, pre_speed / post_speed);
+                }
+            }
         }
 
         // Dynamic platform carry: gentle tangential carry & rising-surface lift
@@ -895,17 +925,37 @@ void BallPhysics::step_fixed(BallState& ball,
             }
         }
 
-        // Two-regime slope climbing (Sweat Mode, SPEC_M2.md §1.4 & SWEAT_MODE.md)
-        if (is_steep_slope && input_vel.length_sq() > 1e-6f && ball.velocity.length() < 1.25f) {
-            ball.sweat_flag = true;
-            // Gentle grip boost up the slope without launching off the wall
+        // Unified two-regime slope climbing (Speed Climbing + Sweat Mode, SWEAT_MODE.md)
+        if (!applied_slope_assist && !ball.on_ice &&
+            up_align >= 0.08f && up_align < 0.985f &&
+            input_vel.length_sq() > 1e-6f) {
             const hb::math::Vec3 slope_input = input_vel - n * input_vel.dot(n);
-            if (slope_input.length_sq() > 1e-8f) {
-                const float grip = ball.is_shrunk ? 0.0625f : 0.25f;
-                ball.velocity += slope_input.normalized() * (grip * 0.25f);
+            const hb::math::Vec3 slope_up = up - n * up_align;
+            if (slope_input.length_sq() > 1e-8f && slope_up.length_sq() > 1e-8f) {
+                const hb::math::Vec3 slope_up_dir = slope_up.normalized();
+                const float uphill_align = slope_input.normalized().dot(slope_up_dir);
+                if (uphill_align > 0.05f) {
+                    const float sin_slope = std::sqrt(std::max(0.0f, 1.0f - up_align * up_align));
+                    const float g_slope = g_tick * ball.gravity_scale * sin_slope;
+                    const float input_ratio = std::clamp(input_vel.length() / 0.12f, 0.0f, 1.25f);
+                    const float drive_factor = std::min(input_ratio, 1.0f) * uphill_align;
+                    const float shrunk_scale = ball.is_shrunk ? 0.55f : 1.0f;
+                    if (up_align >= 0.78f) {
+                        // Regime 1: Speed Climbing (10..38.7 deg — matches RE ~37 deg limit)
+                        ball.velocity += slope_up_dir * (0.78f * g_slope * drive_factor * shrunk_scale);
+                    } else {
+                        // Regime 2: Sweat/Grip Climbing (38.7..85.4 deg)
+                        if (ball.velocity.length() < 1.50f) {
+                            ball.sweat_flag = true;
+                            const float crawl = ball.is_shrunk ? 0.015f : 0.030f;
+                            ball.velocity += slope_up_dir * ((0.85f * g_slope + crawl) * drive_factor);
+                        } else if (ball.velocity.length() >= 2.20f) {
+                            ball.sweat_flag = false;
+                        }
+                    }
+                    applied_slope_assist = true;
+                }
             }
-        } else if (ball.velocity.length() >= ball.max_speed * 0.95f) {
-            ball.sweat_flag = false;
         }
 
         // Project remaining displacement onto sliding plane for next iteration
@@ -931,13 +981,16 @@ void BallPhysics::step_fixed(BallState& ball,
         ball.fall_distance = 0.0f;
         ball.low_gravity_ticks = 0;
         ball.gravity_state *= 0.5f;
-        if (hit_steep && ball.velocity.length() < 1.25f) {
+        if (hit_steep && ball.velocity.length() < 1.50f) {
             const float sweat_min = ball.is_shrunk
                 ? (BallState::kGravityStateSweatMin * 0.25f)
                 : BallState::kGravityStateSweatMin;
             ball.gravity_state = std::max(ball.gravity_state, sweat_min);
         } else {
             ball.gravity_state = std::max(ball.gravity_state, BallState::kGravityStateGroundMin);
+        }
+        if (best_ground_normal.dot(up) >= 0.95f || ball.velocity.length() >= 2.20f) {
+            ball.sweat_flag = false;
         }
     } else {
         ++ball.airborne_ticks;

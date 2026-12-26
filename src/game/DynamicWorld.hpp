@@ -89,7 +89,14 @@ struct DynamicEntity {
     float prev_anim_angle = 0.0f;
     float anim_angle_secondary = 0.0f;
     float prev_anim_angle_secondary = 0.0f;
+    float ang_vel_primary = 0.0f;
+    float ang_vel_secondary = 0.0f;
     float direction_sign = 1.0f;
+
+    hb::math::Vec3 local_floor_center{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 local_bounds_min{-150.0f, -20.0f, -150.0f};
+    hb::math::Vec3 local_bounds_max{150.0f, 20.0f, 150.0f};
+    bool has_local_bounds = false;
 
     float param_chase = 250.0f;
     float param_home = 375.0f;
@@ -126,6 +133,12 @@ struct DynamicEntity {
  */
 class DynamicWorld {
 public:
+    static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
+    static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
+    static constexpr float kWobblyAngDamp = 0.965f;            // angular damping per tick
+    static constexpr float kWobblyTorqueGain = 0.00024f;       // torque gain from player lever arm
+    static constexpr float kWobblyMaxTiltRad = 0.34f;          // max tilt (~19.5 deg)
+
     void clear();
 
     /** Populates dynamic entities from a loaded .MESHWORLD and its stem (e.g. "Level2"). */
@@ -187,6 +200,7 @@ public:
 
 private:
     void step_kinematic_only(DynamicEntity& e);
+    void refresh_entity_local_bounds();
     static void clamp_vec_finite(hb::math::Vec3& v, float max_len);
 
     std::vector<DynamicEntity> initial_entities_;

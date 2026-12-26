@@ -341,7 +341,8 @@ void test_dynamic_tilting_platform_collision_and_slide() {
 
     hb::physics::BallState ball;
     hb::game::RaceController rc;
-    rc.start_race(dummy_race, {0.0f, 45.0f, 0.0f}, ball, true);
+    // Drop slightly off-center so the reactive Wobbly platform tilts toward +X and slides the ball.
+    rc.start_race(dummy_race, {60.0f, 45.0f, 0.0f}, ball, true);
 
     bool ever_grounded = false;
     float max_lateral_disp = 0.0f;
@@ -357,7 +358,7 @@ void test_dynamic_tilting_platform_collision_and_slide() {
 
     EXPECT_TRUE(ever_grounded);
     EXPECT_TRUE(ball.position.y > -60.0f);  // Supported on wobbling slab (no fall-through)
-    EXPECT_TRUE(max_lateral_disp > 5.0f);   // Tilting slope slides the ball laterally
+    EXPECT_TRUE(max_lateral_disp > 68.0f);  // Reactive tilt slides off-center ball outward
 }
 
 void test_wobbly_race_real_floor_collision() {
@@ -776,6 +777,197 @@ void test_batch2_real_levels_if_available() {
 #endif
 }
 
+void test_batch3_reactive_wobbly_and_toob_spinny() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Synthetic reactive Wobbly platform: flat when idle, tilts toward player weight, springs back, resets.
+    {
+        auto slab_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-250.0f, 0.0f, -250.0f}, {250.0f, 0.0f, 250.0f}, {250.0f, 0.0f, -250.0f}));
+        tris.push_back(make_tri({-250.0f, 0.0f, -250.0f}, {-250.0f, 0.0f, 250.0f}, {250.0f, 0.0f, 250.0f}));
+        slab_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld world;
+        world.ref_points.push_back(make_ref("WOBBLY1", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "Level7");
+        dw.register_prefab_collider("Levels/Level7-Wobbly1.MESHWORLD", slab_cw);
+        EXPECT_TRUE(dw.size() == 1);
+
+        // (a) 150 idle ticks with no ball -> stays perfectly level (not time-driven sine wave).
+        for (int t = 0; t < 150; ++t) {
+            dw.step_idle();
+        }
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+        EXPECT_TRUE(dw.entities()[0].anim_angle_secondary == 0.0f);
+
+        // (b) Ball placed at +X (+100, 26, 0) -> platform tilts +X edge down (anim_angle_secondary < -0.05).
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {100.0f, 26.0f, 0.0f});
+        ball.on_ground = true;
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        for (int t = 0; t < 80; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(dw.entities()[0].anim_angle_secondary < -0.05f);
+        EXPECT_TRUE(ball.position.y > -60.0f);
+
+        // (c) Reset interactions zeroes angles and angular velocities immediately.
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+        EXPECT_TRUE(dw.entities()[0].anim_angle_secondary == 0.0f);
+        EXPECT_TRUE(dw.entities()[0].ang_vel_primary == 0.0f);
+        EXPECT_TRUE(dw.entities()[0].ang_vel_secondary == 0.0f);
+
+        // (d) Ball placed at +Z (0, 26, +100) -> tilts +Z edge down (anim_angle > +0.05).
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.0f, 100.0f});
+        ball.on_ground = true;
+        for (int t = 0; t < 80; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        const float tilted_z = dw.entities()[0].anim_angle;
+        EXPECT_TRUE(tilted_z > 0.05f);
+
+        // (e) Remove ball far away -> restoring spring damps tilt back toward level.
+        hb::physics::BallPhysics::reset(ball, {0.0f, 500.0f, 0.0f});
+        for (int t = 0; t < 350; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle) < 0.04f);
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle_secondary) < 0.04f);
+    }
+
+    // 2. Synthetic Toob Spinny calibration: gentle angular velocity (<0.008 rad/tick) & controllable ride.
+    {
+        EXPECT_TRUE(hb::game::DynamicWorld::kToobSpinnyAngularSpeed <= 0.008f);
+        const float rim_speed_ups = hb::game::DynamicWorld::kToobSpinnyAngularSpeed * 330.0f * 100.0f;
+        EXPECT_TRUE(rim_speed_ups < 250.0f);  // < 50% of player max speed (500 u/s)
+
+        auto disc_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-330.0f, 0.0f, -330.0f}, {330.0f, 0.0f, 330.0f}, {330.0f, 0.0f, -330.0f}));
+        tris.push_back(make_tri({-330.0f, 0.0f, -330.0f}, {-330.0f, 0.0f, 330.0f}, {330.0f, 0.0f, 330.0f}));
+        disc_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld world;
+        world.ref_points.push_back(make_ref("SPINNY", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "Level8");
+        dw.register_prefab_collider("Levels/Level8-Spinny.MESHWORLD", disc_cw);
+        EXPECT_TRUE(dw.size() == 1);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {120.0f, 26.5f, 0.0f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        for (int t = 0; t < 100; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(ball, {-1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(is_finite_vec3(ball.position));
+        EXPECT_TRUE(ball.position.y > -20.0f);
+        EXPECT_TRUE(ball.position.x < 100.0f);  // Player input easily overcomes gentle spin
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 3. Real asset checks for Level7 (Wobbly) & Level8 (Toob Spinny)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (fs::exists(levels_dir / "Level7.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level7.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level7");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        for (int t = 0; t < 100; ++t) {
+            dw.step_idle();
+        }
+        const auto* w1 = &dw.entities()[0];
+        for (const auto& e : dw.entities()) {
+            if (e.name == "WOBBLY1") {
+                w1 = &e;
+                break;
+            }
+        }
+        EXPECT_TRUE(w1->kind == hb::game::DynamicEntityKind::Wobbly);
+        EXPECT_TRUE(w1->anim_angle == 0.0f && w1->anim_angle_secondary == 0.0f);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {-181.0f + 120.0f, 30.0f, -402.0f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        for (int t = 0; t < 80; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(w1->anim_angle_secondary < -0.04f);
+        EXPECT_TRUE(ball.position.y > -120.0f);
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(w1->anim_angle == 0.0f && w1->anim_angle_secondary == 0.0f);
+    }
+
+    if (fs::exists(levels_dir / "Level8.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level8.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level8");
+        dw.load_prefab_colliders(levels_dir.string());
+        bool found_spinny = false;
+        float spin_start = 0.0f;
+        float spin_after = 0.0f;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Spinny) {
+                found_spinny = true;
+                spin_start = e.anim_angle;
+                break;
+            }
+        }
+        EXPECT_TRUE(found_spinny);
+        dw.step_idle();
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Spinny) {
+                spin_after = e.anim_angle;
+                break;
+            }
+        }
+        EXPECT_TRUE(std::abs(std::abs(spin_after - spin_start) -
+                             hb::game::DynamicWorld::kToobSpinnyAngularSpeed) < 1e-5f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -793,6 +985,7 @@ int main() {
     test_vacuum_suction_lift_and_reset();
     test_neon_tube_decal_platform_and_master_launch();
     test_batch2_real_levels_if_available();
+    test_batch3_reactive_wobbly_and_toob_spinny();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
