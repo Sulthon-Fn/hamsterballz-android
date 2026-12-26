@@ -911,11 +911,13 @@ void BallPhysics::step_fixed(BallState& ball,
             }
         }
 
-        // Dynamic platform carry: gentle tangential carry & rising-surface lift
+        // Dynamic platform carry: gentle tangential carry (only when moving) & rising-surface lift
         if (hit.is_dynamic && is_floor_like) {
             const hb::math::Vec3 surf_tan = hit.surface_velocity - n * hit.surface_velocity.dot(n);
-            const hb::math::Vec3 vel_tan = ball.velocity - n * ball.velocity.dot(n);
-            ball.velocity += (surf_tan - vel_tan) * 0.06f;
+            if (surf_tan.length_sq() > 1e-6f) {
+                const hb::math::Vec3 vel_tan = ball.velocity - n * ball.velocity.dot(n);
+                ball.velocity += (surf_tan - vel_tan) * 0.06f;
+            }
             const float surf_vn = hit.surface_velocity.dot(n);
             if (surf_vn > 0.0f) {
                 const float ball_vn = ball.velocity.dot(n);

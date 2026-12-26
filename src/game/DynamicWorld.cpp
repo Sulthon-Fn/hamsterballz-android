@@ -328,6 +328,10 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_world_rot = e.world_rot;
                 break;
             case DynamicEntityKind::Bonk:
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                e.flag_up = false;
                 e.sub_state = 0;
                 e.state_ticks = 0;
                 e.cooldown_ticks = 0;
@@ -504,8 +508,8 @@ hb::math::Vec3 DynamicWorld::fan_forward_dir(const DynamicEntity& e) {
 }
 
 hb::math::Vec3 DynamicWorld::bonk_head_world_pos(const DynamicEntity& e) {
-    // Level5-Bonk.MESHWORLD mallet head is centered around local (0, 0, -195).
-    return e.position + e.world_rot.rotate({0.0f, 0.0f, -195.0f});
+    // Level5-Bonk.MESHWORLD mallet head center (matches IMPACT refpoint (0, -82.99, -254.32) and head AABB).
+    return e.position + e.world_rot.rotate({0.0f, -40.0f, -254.32f});
 }
 
 hb::math::Vec3 DynamicWorld::speed_cylinder_boost_dir(const DynamicEntity& e) {
@@ -687,6 +691,10 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.primary_asset = e.is_spinner_bridge
                                   ? "Levels/Level5-Bridge.MESHWORLD"
                                   : "Levels/Level2-Bridge.MESHWORLD";
+            if (e.is_spinner_bridge) {
+                // Convert DX LH yaw to OpenGL RH so BRIDGE1 spans -Z and BRIDGE2 (rotY=+90) spans +X across gap.
+                e.base_rot_rad.y = -rp.rotation.y * hb::math::kDegToRad;
+            }
             e.radius = 90.0f;
             e.hinge_open_sign = -1.0f;  // -X deck lifts to +Y under -angle around Z
             e.phase = 0.0f;
@@ -816,7 +824,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.primary_asset = "Levels/Level5-Bonk.MESHWORLD";
             // Align local -Z mallet head forward from DX LH ref yaw (Level5 rotY=-135 -> -45 deg).
             e.base_rot_rad.y = hb::math::kPi - e.base_rot_rad.y;
-            e.radius = 78.0f;
+            e.radius = 66.0f;
+            e.flag_up = false;
             e.anim_angle = -0.05f;
             e.prev_anim_angle = -0.05f;
         } else if (starts_with(match_name, "BELL")) {
@@ -991,12 +1000,20 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         initial_entities_.push_back(std::move(e));
     }
 
-    // Attach optional HAMMERSAFESMACK target to Bonk hammers (Level5).
-    if (const auto smack_opt = find_ref_by_upper("HAMMERSAFESMACK")) {
-        for (auto& e : initial_entities_) {
-            if (e.kind == DynamicEntityKind::Bonk) {
+    // Attach optional HAMMERSAFESMACK target and HAMMERAREA1..4 corridor bounds to Bonk hammers (Level5).
+    const auto smack_opt = find_ref_by_upper("HAMMERSAFESMACK");
+    const auto ha1 = find_ref_by_upper("HAMMERAREA1");
+    const auto ha2 = find_ref_by_upper("HAMMERAREA2");
+    const auto ha3 = find_ref_by_upper("HAMMERAREA3");
+    const auto ha4 = find_ref_by_upper("HAMMERAREA4");
+    for (auto& e : initial_entities_) {
+        if (e.kind == DynamicEntityKind::Bonk) {
+            if (smack_opt.has_value()) {
                 e.aux_pos = *smack_opt;
                 e.aux_start = e.home_pos;
+            }
+            if (ha1.has_value() && ha2.has_value() && ha3.has_value() && ha4.has_value()) {
+                e.path_points = {*ha1, *ha2, *ha3, *ha4};
             }
         }
     }
@@ -1164,7 +1181,10 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         case DynamicEntityKind::Bridge:
             if (e.is_spinner_bridge) {
-                e.anim_angle += 0.012f * e.direction_sign;
+                // TODO(race8): Temporarily locked static flush on the CP (C)/(D) track in Level5
+                // so the sawblade bridge remains cleanly crossable until E:ACTIVATESAW1/2 split
+                // dynamics are implemented. Isolated strictly to Level5-Bridge.
+                e.anim_angle = 0.0f;
             } else {
                 // Automatic upward-opening cycle: closed flat -> open UP (+Y) -> hold -> close flat.
                 const float t_mod = std::fmod(std::max(0.0f, e.phase), kHingedBridgeCycleSec);
@@ -1847,21 +1867,92 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             case DynamicEntityKind::Bonk: {
+                const hb::math::Vec3 head_offset =
+                    base_rotation_quat(e.base_rot_rad).rotate({0.0f, 0.0f, -254.32f});
+                const hb::math::Vec3 head_offset_xz{head_offset.x, 0.0f, head_offset.z};
+
+                bool in_corridor = false;
+                hb::math::Vec3 desired_pivot = e.home_pos;
+                if (e.path_points.size() == 4) {
+                    const hb::math::Vec3& a1 = e.path_points[0];
+                    const hb::math::Vec3& a2 = e.path_points[1];
+                    const hb::math::Vec3& a3 = e.path_points[2];
+                    const hb::math::Vec3 u_vec{a2.x - a1.x, 0.0f, a2.z - a1.z};
+                    const hb::math::Vec3 v_vec{a3.x - a1.x, 0.0f, a3.z - a1.z};
+                    const float u_len = std::max(1.0f, u_vec.length());
+                    const float v_len = std::max(1.0f, v_vec.length());
+                    const hb::math::Vec3 u_hat = u_vec * (1.0f / u_len);
+                    const hb::math::Vec3 v_hat = v_vec * (1.0f / v_len);
+                    const hb::math::Vec3 rel{ball.position.x - a1.x, 0.0f, ball.position.z - a1.z};
+                    const float bu = rel.dot(u_hat);
+                    const float bv = rel.dot(v_hat);
+                    in_corridor = (bu >= -40.0f && bu <= u_len + 40.0f &&
+                                   bv >= -120.0f && bv <= v_len + 40.0f &&
+                                   std::abs(ball.position.y - a1.y) <= 180.0f);
+                    if (in_corridor) {
+                        const float tu = std::clamp(bu, 30.0f, std::max(30.0f, u_len - 30.0f));
+                        const float tv = std::clamp(bv, -20.0f, std::max(0.0f, v_len - 15.0f));
+                        const hb::math::Vec3 target_head_xz{
+                            a1.x + u_hat.x * tu + v_hat.x * tv,
+                            e.home_pos.y,
+                            a1.z + u_hat.z * tu + v_hat.z * tv,
+                        };
+                        desired_pivot = {
+                            target_head_xz.x - head_offset_xz.x,
+                            e.home_pos.y,
+                            target_head_xz.z - head_offset_xz.z,
+                        };
+                    }
+                } else {
+                    const hb::math::Vec3 home_head = e.home_pos + head_offset_xz;
+                    const hb::math::Vec3 off_xz{ball.position.x - home_head.x, 0.0f,
+                                                ball.position.z - home_head.z};
+                    const float d_xz = off_xz.length();
+                    in_corridor = (d_xz <= 650.0f && std::abs(ball.position.y - e.home_pos.y) <= 220.0f);
+                    if (in_corridor) {
+                        const hb::math::Vec3 clamped =
+                            (d_xz > 450.0f && d_xz > 1e-4f) ? (off_xz * (450.0f / d_xz)) : off_xz;
+                        desired_pivot = {
+                            home_head.x + clamped.x - head_offset_xz.x,
+                            e.home_pos.y,
+                            home_head.z + clamped.z - head_offset_xz.z,
+                        };
+                    }
+                }
+
+                e.flag_up = in_corridor;
+                const bool in_slam_window =
+                    (e.sub_state == 2) || (e.sub_state == 3 && e.state_ticks <= 15);
+                const float move_speed = in_corridor
+                                             ? (in_slam_window ? kBonkSlamChaseSpeed : kBonkChaseSpeed)
+                                             : kBonkReturnSpeed;
+                const hb::math::Vec3 to_target{desired_pivot.x - e.position.x, 0.0f,
+                                               desired_pivot.z - e.position.z};
+                const float target_dist = to_target.length();
+                if (target_dist > 1e-3f) {
+                    const float step = std::min(move_speed, target_dist);
+                    e.position.x += (to_target.x / target_dist) * step;
+                    e.position.z += (to_target.z / target_dist) * step;
+                    e.position.y = e.home_pos.y;
+                }
+
                 const hb::math::Vec3 head_pos = bonk_head_world_pos(e);
                 const float head_dist = (ball.position - head_pos).length();
                 if (e.sub_state == 3 && e.state_ticks == 1 && head_dist < 900.0f) {
                     push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
                 }
-                if (e.cooldown_ticks == 0 && head_dist <= (ball.radius + e.radius)) {
+                if (e.cooldown_ticks == 0 && !ball.needs_respawn && head_dist <= (ball.radius + e.radius)) {
                     e.cooldown_ticks = 30;
-                    const bool active_slam =
-                        (e.sub_state == 2) || (e.sub_state == 3 && e.state_ticks <= 8);
-                    apply_radial_knockback(
-                        ball, head_pos, active_slam ? 5.8f : 4.2f, active_slam ? 3.2f : 2.0f, true);
-                    if (active_slam && ball.dizzy_immunity_timer == 0 && !ball.is_shrunk) {
-                        ball.impact_count = std::max(ball.impact_count, 55);
-                    }
-                    push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, head_pos, "Thwomp");
+                    ball.velocity = {};
+                    ball.force_accum = {};
+                    ball.death_pending = true;
+                    ball.needs_respawn = true;
+                    ball.in_tube = true;
+                    ball.shatter_fx_ticks = 45;
+                    ball.shatter_origin = ball.position;
+                    ++ball.broken_total_count;
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
+                    push_event(out_events, GameEvent::Kind::Shatter, "SMASHED!", 0, ball.position, "BallBreak");
                 }
                 break;
             }
