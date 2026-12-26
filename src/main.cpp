@@ -666,12 +666,19 @@ int main(int argc, char** argv) {
         instances.reserve(scratch_dynamic_items.size() + 6);
         for (const auto& item : scratch_dynamic_items) {
             if (const auto* gpu = get_or_load_dynamic_model(item.asset_path)) {
+                const GLuint override_tex =
+                    item.override_texture.empty()
+                        ? 0U
+                        : renderer.get_or_load_texture(item.override_texture);
                 instances.push_back(hb::render::MeshInstance{
                     gpu,
                     item.model_matrix,
                     item.alpha,
                     item.translucent,
                     false,
+                    item.theme_color,
+                    item.use_theme_recolor,
+                    override_tex,
                 });
             }
         }

@@ -58,6 +58,10 @@ struct MeshInstance {
     bool translucent_glass = false;
     /** Marks opaque player actor (e.g. hamster) so blob shadow draws on dynamic platforms beneath it. */
     bool is_player_actor = false;
+    /** Optional per-race theme recoloring (e.g., hinged '!' bridges matching active race palette). */
+    hb::math::Vec3 theme_color{1.0f, 1.0f, 1.0f};
+    bool use_theme_recolor = false;
+    GLuint override_texture_id = 0;
 };
 
 /** Soft contact blob shadow projected onto the surface beneath the player ball. */
@@ -109,6 +113,7 @@ public:
                                             const std::string& out_path,
                                             std::string& error_out) const;
 
+    [[nodiscard]] GLuint get_or_load_texture(const std::string& filename);
     [[nodiscard]] const GlApi& gl_api() const { return gl_; }
     [[nodiscard]] const TextureCache& textures() const { return textures_; }
     [[nodiscard]] TextureCache& textures_mut() { return textures_; }

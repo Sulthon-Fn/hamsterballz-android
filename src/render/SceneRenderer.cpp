@@ -808,6 +808,13 @@ void SceneRenderer::draw_world_wireframe(const DrawBatch& batch,
     gl_.DrawElements(GL_LINES, batch.line_index_count, GL_UNSIGNED_INT, nullptr);
 }
 
+GLuint SceneRenderer::get_or_load_texture(const std::string& filename) {
+    if (!initialized_ || filename.empty()) {
+        return 0;
+    }
+    return textures_.get_or_load(filename);
+}
+
 void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode) const {
     if (inst.model == nullptr || !inst.model->valid()) {
         return;
@@ -821,15 +828,32 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
 
     for (const auto& sub : inst.model->sub_objects) {
         const auto& m = sub.material;
+        float dr = m.diffuse.r;
+        float dg = m.diffuse.g;
+        float db = m.diffuse.b;
+        GLuint tex_id = sub.texture_id;
+        if (inst.use_theme_recolor && !sub.is_decal) {
+            if (m.has_texture && inst.override_texture_id != 0) {
+                tex_id = inst.override_texture_id;
+            } else if (!m.has_texture) {
+                const float mx = std::max({dr, dg, db});
+                const float mn = std::min({dr, dg, db});
+                if (mx - mn > 0.08f) {
+                    dr = std::clamp(inst.theme_color.x * mx, 0.0f, 1.0f);
+                    dg = std::clamp(inst.theme_color.y * mx, 0.0f, 1.0f);
+                    db = std::clamp(inst.theme_color.z * mx, 0.0f, 1.0f);
+                }
+            }
+        }
         gl_.Uniform4f(uniforms_.uMatAmbient, m.ambient.r, m.ambient.g, m.ambient.b, m.ambient.a);
-        gl_.Uniform4f(uniforms_.uMatDiffuse, m.diffuse.r, m.diffuse.g, m.diffuse.b, m.diffuse.a);
+        gl_.Uniform4f(uniforms_.uMatDiffuse, dr, dg, db, m.diffuse.a);
         gl_.Uniform4f(uniforms_.uMatSpecular, m.specular.r, m.specular.g, m.specular.b, m.specular.a);
         gl_.Uniform4f(uniforms_.uMatEmissive, m.emissive.r, m.emissive.g, m.emissive.b, m.emissive.a);
         gl_.Uniform1f(uniforms_.uMatPower, m.power);
         gl_.Uniform1i(uniforms_.uHasTexture, m.has_texture ? 1 : 0);
 
         gl_.ActiveTexture(GL_TEXTURE0);
-        gl_.BindTexture(GL_TEXTURE_2D, sub.texture_id);
+        gl_.BindTexture(GL_TEXTURE_2D, tex_id);
 
         gl_.BindVertexArray(sub.vao);
         if (sub.is_decal) {

@@ -64,6 +64,9 @@ struct DynamicRenderItem {
     hb::math::Mat4 model_matrix = hb::math::Mat4::identity();
     float alpha = 1.0f;
     bool translucent = false;
+    hb::math::Vec3 theme_color{1.0f, 1.0f, 1.0f};
+    bool use_theme_recolor = false;
+    std::string override_texture;
 };
 
 /** Runtime state of a dynamic obstacle, AI ball, hazard, platform, or collectible. */
@@ -85,6 +88,7 @@ struct DynamicEntity {
     float radius = 35.0f;
     float scale = 1.0f;
     float phase = 0.0f;
+    float initial_phase = 0.0f;
     float anim_angle = 0.0f;
     float prev_anim_angle = 0.0f;
     float anim_angle_secondary = 0.0f;
@@ -92,6 +96,7 @@ struct DynamicEntity {
     float ang_vel_primary = 0.0f;
     float ang_vel_secondary = 0.0f;
     float direction_sign = 1.0f;
+    float hinge_open_sign = -1.0f;
 
     hb::math::Vec3 local_floor_center{0.0f, 0.0f, 0.0f};
     hb::math::Vec3 local_bounds_min{-150.0f, -20.0f, -150.0f};
@@ -133,6 +138,9 @@ struct DynamicEntity {
  */
 class DynamicWorld {
 public:
+    static constexpr float kBadBallMeshBaseRadius = 25.0f;   // exact vertex radius of Meshes/8Ball.MESH
+    static constexpr float kHingedBridgeCycleSec = 6.0f;     // full closed->open->closed period
+    static constexpr float kHingedBridgeMaxOpenRad = 1.30f;  // ~74.5 deg upward barrier
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.965f;            // angular damping per tick
@@ -190,6 +198,9 @@ public:
     [[nodiscard]] size_t loaded_collider_count() const noexcept { return prefab_colliders_.size(); }
     [[nodiscard]] bool empty() const noexcept { return entities_.empty(); }
 
+    [[nodiscard]] const hb::math::Vec3& race_theme_color() const noexcept { return race_theme_color_; }
+    [[nodiscard]] const std::string& race_checker_texture() const noexcept { return race_checker_texture_; }
+
     /** Counts entities matching a given kind. */
     [[nodiscard]] size_t count_kind(DynamicEntityKind kind) const noexcept;
 
@@ -211,6 +222,8 @@ private:
     std::vector<DynamicEntity> initial_entities_;
     std::vector<DynamicEntity> entities_;
     std::unordered_map<std::string, std::shared_ptr<hb::physics::CollisionWorld>> prefab_colliders_;
+    hb::math::Vec3 race_theme_color_{0.42f, 0.62f, 0.91f};
+    std::string race_checker_texture_;
 };
 
 }  // namespace hb::game

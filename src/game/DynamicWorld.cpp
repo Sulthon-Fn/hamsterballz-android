@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <unordered_map>
 #include <unordered_set>
 
 namespace hb::game {
@@ -136,10 +137,16 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
         case DynamicEntityKind::Bell:
         case DynamicEntityKind::Tipper:
             return hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle1);
-        case DynamicEntityKind::Bridge:
-            return e.is_spinner_bridge
-                ? hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1)
+        case DynamicEntityKind::Bridge: {
+            if (e.is_spinner_bridge) {
+                return hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1);
+            }
+            const bool is_x_hinge =
+                (e.primary_asset.find("Level10-Bridge") != std::string::npos);
+            return is_x_hinge
+                ? hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1)
                 : hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle1);
+        }
         case DynamicEntityKind::Swirl:
         case DynamicEntityKind::Spinny:
         case DynamicEntityKind::Rotator:
@@ -313,6 +320,7 @@ void DynamicWorld::reset_ball_interactions() {
                 e.sub_state = 0;
                 e.state_ticks = 0;
                 e.cooldown_ticks = 0;
+                e.phase = e.initial_phase;
                 e.anim_angle = 0.0f;
                 e.prev_anim_angle = 0.0f;
                 e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
@@ -507,6 +515,76 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
     clear();
     const std::string stem_upper = to_upper(level_stem);
 
+    // Derive active race theme color & dominant checker texture for per-race dynamic platforms.
+    race_checker_texture_.clear();
+    race_theme_color_ = {0.42f, 0.62f, 0.91f};
+    {
+        std::unordered_map<std::string, size_t> checker_counts;
+        hb::math::Vec3 sat_sum{};
+        size_t sat_n = 0;
+        hb::math::Vec3 all_sum{};
+        size_t all_n = 0;
+        for (const auto& g : world.geoms) {
+            if (g.flags.no_render || g.flags.is_decal) {
+                continue;
+            }
+            const size_t tris = g.indices.size() / 3;
+            if (!g.material.texture_filename.empty()) {
+                if (contains(to_upper(g.material.texture_filename), "CHECKER")) {
+                    checker_counts[g.material.texture_filename] += tris;
+                }
+            } else {
+                const float r = g.material.diffuse.r;
+                const float gr = g.material.diffuse.g;
+                const float b = g.material.diffuse.b;
+                const float mx = std::max({r, gr, b});
+                const float mn = std::min({r, gr, b});
+                all_sum += hb::math::Vec3{r, gr, b};
+                ++all_n;
+                if (mx - mn > 0.08f) {
+                    sat_sum += hb::math::Vec3{r, gr, b};
+                    ++sat_n;
+                }
+            }
+        }
+        size_t best_tris = 0;
+        for (const auto& [tex, cnt] : checker_counts) {
+            if (cnt > best_tris) {
+                best_tris = cnt;
+                race_checker_texture_ = tex;
+            }
+        }
+        if (sat_n > 0) {
+            race_theme_color_ = sat_sum * (1.0f / static_cast<float>(sat_n));
+        } else if (all_n > 0) {
+            race_theme_color_ = all_sum * (1.0f / static_cast<float>(all_n));
+        } else if (stem_upper == "LEVEL1" || stem_upper == "LEVELGLASS") {
+            race_theme_color_ = {0.88f, 0.48f, 0.90f};
+        } else if (stem_upper == "LEVELCASCADE" || stem_upper == "LEVEL6") {
+            race_theme_color_ = {0.92f, 0.48f, 0.10f};
+        } else if (stem_upper == "LEVEL2") {
+            race_theme_color_ = {0.35f, 0.56f, 0.90f};
+        } else if (stem_upper == "LEVEL3") {
+            race_theme_color_ = {0.45f, 0.78f, 0.50f};
+        } else if (stem_upper == "LEVEL4") {
+            race_theme_color_ = {0.95f, 0.84f, 0.15f};
+        } else if (stem_upper == "LEVELUP") {
+            race_theme_color_ = {0.62f, 0.14f, 0.58f};
+        } else if (stem_upper == "LEVELDARK") {
+            race_theme_color_ = {0.95f, 0.92f, 0.10f};
+        } else if (stem_upper == "LEVEL5" || stem_upper == "LEVELIMPOSSIBLE") {
+            race_theme_color_ = {0.82f, 0.12f, 0.12f};
+        } else if (stem_upper == "LEVEL8") {
+            race_theme_color_ = {0.50f, 0.48f, 0.78f};
+        } else if (stem_upper == "LEVEL7") {
+            race_theme_color_ = {0.56f, 0.76f, 0.27f};
+        } else if (stem_upper == "LEVEL9") {
+            race_theme_color_ = {0.14f, 0.62f, 0.94f};
+        } else if (stem_upper == "LEVEL10") {
+            race_theme_color_ = {0.84f, 0.70f, 0.31f};
+        }
+    }
+
     int tarbubble_idx = 0;
     int entity_idx = 0;
 
@@ -547,7 +625,15 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::BadBall;
             e.primary_asset = "Meshes/8Ball.MESH";
             e.radius = hb::physics::BallState::kEightBallRadius;
-            e.scale = e.radius / 25.0f;  // 8Ball.MESH base radius is ~25 units
+            if (auto sz = parse_float_tag(tags, "SIZE")) {
+                e.radius = std::clamp(*sz, 10.0f, 60.0f);
+            }
+            // Exact visual-to-collision parity: 8Ball.MESH vertex radius == 25.0 units.
+            e.scale = e.radius / kBadBallMeshBaseRadius;
+            // CreateBadBall (0x40BCA0): center Y sits at floor refpoint Y + radius (never sunk).
+            e.home_pos.y = rp.position.y + e.radius;
+            e.position = e.home_pos;
+            e.prev_position = e.home_pos;
             if (auto c = parse_float_tag(tags, "CHASE")) {
                 e.param_chase = *c;
             }
@@ -562,14 +648,23 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level4-Drawbridge.MESHWORLD";
             e.radius = 90.0f;
+            e.hinge_open_sign = 1.0f;  // +X deck lifts to +Y under +angle around Z
+            e.phase = 0.0f;
+            e.initial_phase = 0.0f;
         } else if (starts_with(match_name, "BBRIDGE1")) {
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level10-Bridge1.MESHWORLD";
             e.radius = 90.0f;
+            e.hinge_open_sign = 1.0f;  // -Z deck lifts to +Y under +angle around X
+            e.phase = 0.0f;
+            e.initial_phase = 0.0f;
         } else if (starts_with(match_name, "BBRIDGE2")) {
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level10-Bridge2.MESHWORLD";
             e.radius = 90.0f;
+            e.hinge_open_sign = 1.0f;  // -Z deck lifts to +Y under +angle around X
+            e.phase = 0.0f;
+            e.initial_phase = 0.0f;
         } else if (starts_with(match_name, "BRIDGE")) {
             e.kind = DynamicEntityKind::Bridge;
             e.is_spinner_bridge = (stem_upper == "LEVEL5");
@@ -577,6 +672,9 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                                   ? "Levels/Level5-Bridge.MESHWORLD"
                                   : "Levels/Level2-Bridge.MESHWORLD";
             e.radius = 90.0f;
+            e.hinge_open_sign = -1.0f;  // -X deck lifts to +Y under -angle around Z
+            e.phase = 0.0f;
+            e.initial_phase = 0.0f;
             if (contains(upper_name, "NEG")) {
                 e.direction_sign = -1.0f;
             }
@@ -974,35 +1072,23 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::Bridge:
             if (e.is_spinner_bridge) {
                 e.anim_angle += 0.012f * e.direction_sign;
-            } else if (e.sub_state == 0) {
-                e.anim_angle *= 0.90f;
-                if (std::abs(e.anim_angle) < 1e-4f) {
-                    e.anim_angle = 0.0f;
-                }
-            } else if (e.sub_state == 1) {
-                ++e.state_ticks;
-                const float u = std::clamp(static_cast<float>(e.state_ticks) / 70.0f, 0.0f, 1.0f);
-                e.anim_angle = 0.68f * (u * u);
-                if (e.state_ticks >= 70) {
-                    e.sub_state = 2;
-                    e.state_ticks = 0;
-                }
-            } else if (e.sub_state == 2) {
-                ++e.state_ticks;
-                e.anim_angle = 0.68f;
-                if (e.state_ticks >= 120) {
-                    e.sub_state = 3;
-                    e.state_ticks = 0;
-                }
             } else {
-                ++e.state_ticks;
-                const float u = std::clamp(static_cast<float>(e.state_ticks) / 50.0f, 0.0f, 1.0f);
-                e.anim_angle = 0.68f * (1.0f - u);
-                if (e.state_ticks >= 50) {
-                    e.anim_angle = 0.0f;
-                    e.sub_state = 0;
-                    e.state_ticks = 0;
+                // Automatic upward-opening cycle: closed flat -> open UP (+Y) -> hold -> close flat.
+                const float t_mod = std::fmod(std::max(0.0f, e.phase), kHingedBridgeCycleSec);
+                float open_t = 0.0f;
+                if (t_mod < 2.2f) {
+                    open_t = 0.0f;
+                } else if (t_mod < 3.0f) {
+                    const float u = (t_mod - 2.2f) / 0.8f;
+                    open_t = u * u * (3.0f - 2.0f * u);
+                } else if (t_mod < 4.8f) {
+                    open_t = 1.0f;
+                } else {
+                    const float u = (t_mod - 4.8f) / 1.2f;
+                    const float s = u * u * (3.0f - 2.0f * u);
+                    open_t = 1.0f - s;
                 }
+                e.anim_angle = e.hinge_open_sign * kHingedBridgeMaxOpenRad * open_t;
             }
             break;
         case DynamicEntityKind::Trapdoor:
@@ -1177,7 +1263,7 @@ void DynamicWorld::step_fixed(hb::physics::BallState& ball,
 }
 
 void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
-                                                  const hb::physics::CollisionWorld& /*world*/,
+                                                  const hb::physics::CollisionWorld& world,
                                                   int32_t& out_bonus_ticks,
                                                   std::vector<GameEvent>* out_events) {
     out_bonus_ticks = 0;
@@ -1210,8 +1296,34 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
             e.velocity.z *= 0.94f;
             e.velocity.y = 0.0f;
             clamp_vec_finite(e.velocity, 3.6f);
-            e.position += e.velocity;
-            e.position.y = e.home_pos.y;
+            if (!world.solid_triangles().empty()) {
+                const hb::math::Vec3 horiz_disp{e.velocity.x, 0.0f, e.velocity.z};
+                const auto wh = world.sweep_sphere(e.position, horiz_disp, e.radius);
+                if (wh.hit && wh.normal.y < 0.45f) {
+                    const hb::math::Vec3 wn = wh.normal.normalized({1.0f, 0.0f, 0.0f});
+                    if (wh.penetration > 0.0f) {
+                        e.position += wn * (wh.penetration + 0.02f);
+                    } else {
+                        e.position += horiz_disp * std::max(0.0f, wh.toi - 1e-4f);
+                    }
+                    const float vn = e.velocity.dot(wn);
+                    if (vn < 0.0f) {
+                        e.velocity -= wn * (1.4f * vn);
+                    }
+                } else {
+                    e.position.x += e.velocity.x;
+                    e.position.z += e.velocity.z;
+                }
+                const hb::math::Vec3 ray_origin{e.position.x, e.position.y + e.radius, e.position.z};
+                if (const auto floor_hit = world.raycast(ray_origin, {0.0f, -1.0f, 0.0f}, e.radius * 3.5f)) {
+                    e.position.y = floor_hit->point.y + e.radius;
+                } else {
+                    e.position.y = e.home_pos.y;
+                }
+            } else {
+                e.position += e.velocity;
+                e.position.y = e.home_pos.y;
+            }
 
             const float disp_len = e.velocity.length();
             if (disp_len > 1e-4f && e.radius > 1e-3f) {
@@ -1502,25 +1614,6 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
-            case DynamicEntityKind::Bridge: {
-                if (!e.is_spinner_bridge && e.sub_state == 0) {
-                    const hb::math::Quat inv_q{
-                        e.world_rot.w, -e.world_rot.x, -e.world_rot.y, -e.world_rot.z};
-                    const hb::math::Vec3 local_p = inv_q.rotate(ball.position - e.position);
-                    const bool inside_x = local_p.x >= e.local_bounds_min.x - ball.radius &&
-                                          local_p.x <= e.local_bounds_max.x + ball.radius;
-                    const bool inside_z = local_p.z >= e.local_bounds_min.z - ball.radius &&
-                                          local_p.z <= e.local_bounds_max.z + ball.radius;
-                    const bool inside_y = local_p.y >= e.local_bounds_min.y - 12.0f &&
-                                          local_p.y <= e.local_bounds_max.y + ball.radius + 36.0f;
-                    if (inside_x && inside_z && inside_y) {
-                        e.sub_state = 1;
-                        e.state_ticks = 0;
-                        push_event(out_events, GameEvent::Kind::BumperHit, "BRIDGE TIPPING!", 0, e.position, "BridgeSlam");
-                    }
-                }
-                break;
-            }
             case DynamicEntityKind::WaterWheel: {
                 const float r_yz = std::hypot(delta.y, delta.z);
                 if (std::abs(delta.x) <= 185.0f && r_yz >= 40.0f && r_yz <= e.radius + ball.radius) {
@@ -1676,6 +1769,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                     hb::math::Mat4::scale(e.scale),
                 1.0f,
                 false,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
             });
             continue;
         }
@@ -1689,6 +1785,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                 fan_m * hb::math::Mat4::scale(e.scale),
                 1.0f,
                 false,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
             });
             // Spinning fan blades (Fanblades.MESH always lies in YZ plane, spins around local X)
             out_items.push_back(DynamicRenderItem{
@@ -1696,6 +1795,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                 fan_m * hb::math::Mat4::rotate_x(angle) * hb::math::Mat4::scale(e.scale),
                 1.0f,
                 false,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
             });
             continue;
         }
@@ -1707,6 +1809,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                 base_m * hb::math::Mat4::rotate_y(angle) * hb::math::Mat4::scale(e.scale),
                 e.consumed ? 0.85f : 0.78f,
                 !e.consumed,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
             });
             continue;
         }
@@ -1721,12 +1826,22 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             z_offset_m = hb::math::Mat4::translate({axis_bias, 0.0f, 0.0f});
         }
 
-        out_items.push_back(DynamicRenderItem{
+        DynamicRenderItem render_item{
             e.primary_asset,
             base_m * z_offset_m * anim_rot * hb::math::Mat4::scale(e.scale),
             1.0f,
             false,
-        });
+            {1.0f, 1.0f, 1.0f},
+            false,
+            {},
+        };
+        if (e.kind == DynamicEntityKind::Bridge && !e.is_spinner_bridge &&
+            contains(to_upper(e.primary_asset), "LEVEL2-BRIDGE")) {
+            render_item.theme_color = race_theme_color_;
+            render_item.use_theme_recolor = true;
+            render_item.override_texture = race_checker_texture_;
+        }
+        out_items.push_back(std::move(render_item));
     }
 }
 
