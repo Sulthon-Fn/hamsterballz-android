@@ -146,6 +146,10 @@ public:
     static constexpr float kTowerTrapdoorHalfSpan = 47.5f;             // Level4-Trapdoor1/2 half-width along Z
     static constexpr float kTowerTrapdoorFloorOffsetY = 9.5f;          // RefPoint midpoint -> flush floor surface
     static constexpr hb::math::Vec3 kCatapultLaunchLocalVel{0.0f, 14.0f, -8.0f};
+    static constexpr float kLifterCycleSec = 7.0f;           // 1.5s bottom -> 2.0s rise -> 1.5s top -> 2.0s lower
+    static constexpr float kLifterDefaultTravel = 150.0f;    // Rotator_ctor_sound (0x436920): default 0x96 = 150
+    static constexpr float kLevel6LifterTravel = 104.0f;     // Level6-Lifter lower floor (-1421.7) -> upper ledge (-1317.0)
+    static constexpr float kSpeedCylinderLaunchSpeed = 26.5f;  // clears both LevelUp curved ramps cleanly
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.965f;            // angular damping per tick
@@ -218,6 +222,7 @@ public:
     [[nodiscard]] static hb::math::Quat fan_facing_quat(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 fan_forward_dir(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 bonk_head_world_pos(const DynamicEntity& e);
+    [[nodiscard]] static hb::math::Vec3 speed_cylinder_boost_dir(const DynamicEntity& e);
 
 private:
     void step_kinematic_only(DynamicEntity& e);

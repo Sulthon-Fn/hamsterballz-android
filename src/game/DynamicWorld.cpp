@@ -175,7 +175,6 @@ bool is_walkable_meshworld_kind(DynamicEntityKind kind) noexcept {
         case DynamicEntityKind::Trapdoor:
         case DynamicEntityKind::Catapult:
         case DynamicEntityKind::Lifter:
-        case DynamicEntityKind::SpeedCylinder:
         case DynamicEntityKind::TimeButton:
         case DynamicEntityKind::NeonPlatform:
         case DynamicEntityKind::DFloor:
@@ -336,6 +335,14 @@ void DynamicWorld::reset_ball_interactions() {
                 e.world_rot = compute_entity_world_rot(e, -0.05f, e.anim_angle_secondary);
                 e.prev_world_rot = e.world_rot;
                 break;
+            case DynamicEntityKind::Lifter:
+                e.phase = e.initial_phase;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                e.cooldown_ticks = 0;
+                break;
+            case DynamicEntityKind::SpeedCylinder:
             case DynamicEntityKind::WaterWheel:
             case DynamicEntityKind::Swirl:
             case DynamicEntityKind::Tipper:
@@ -498,6 +505,12 @@ hb::math::Vec3 DynamicWorld::fan_forward_dir(const DynamicEntity& e) {
 hb::math::Vec3 DynamicWorld::bonk_head_world_pos(const DynamicEntity& e) {
     // Level5-Bonk.MESHWORLD mallet head is centered around local (0, 0, -195).
     return e.position + e.world_rot.rotate({0.0f, 0.0f, -195.0f});
+}
+
+hb::math::Vec3 DynamicWorld::speed_cylinder_boost_dir(const DynamicEntity& e) {
+    return base_rotation_quat(e.base_rot_rad)
+        .rotate({0.0f, 0.0f, 1.0f})
+        .normalized({0.0f, 0.0f, 1.0f});
 }
 
 void DynamicWorld::clamp_vec_finite(hb::math::Vec3& v, float max_len) {
@@ -752,14 +765,33 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.radius = 58.0f;
         } else if (starts_with(match_name, "LIFTER")) {
             e.kind = DynamicEntityKind::Lifter;
-            e.primary_asset = (stem_upper == "LEVEL6" || stem_upper == "LEVELIMPOSSIBLE")
-                                  ? "Levels/Level6-Lifter.MESHWORLD"
-                                  : "Levels/LevelUp-Lifter.MESHWORLD";
+            e.phase = 0.0f;
+            e.initial_phase = 0.0f;
+            if (stem_upper == "LEVEL6" || stem_upper == "LEVELIMPOSSIBLE") {
+                e.primary_asset = "Levels/Level6-Lifter.MESHWORLD";
+                // Level6-Lifter top sits at local +6.25; drop home_pos.y so bottom is flush with lower floor (-1421.7)
+                // and top returns flush to upper ledge (-1317.0) at rp.y.
+                e.home_pos.y -= kLevel6LifterTravel;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.param_home = kLevel6LifterTravel;
+            } else {
+                e.primary_asset = "Levels/LevelUp-Lifter.MESHWORLD";
+                // CreateUpLevelObjects (0x4117B0) / Rotator_ctor_sound (0x436920): parse travel suffix (default 150).
+                const std::string suffix = match_name.substr(6);
+                char* end = nullptr;
+                const long parsed = suffix.empty() ? 0L : std::strtol(suffix.c_str(), &end, 10);
+                e.param_home = (parsed > 1L && parsed < 2000L)
+                                   ? static_cast<float>(parsed)
+                                   : kLifterDefaultTravel;
+            }
             e.radius = 75.0f;
         } else if (starts_with(match_name, "SPEEDCYLINDER")) {
             e.kind = DynamicEntityKind::SpeedCylinder;
             e.primary_asset = "Levels/LevelUp-SpeedCylinder.MESHWORLD";
-            e.radius = 65.0f;
+            // Convert DirectX LH yaw to OpenGL RH so SPEEDCYLINDER01 (rotY=+90) launches along -X matching T:ARROW01.
+            e.base_rot_rad.y = -rp.rotation.y * hb::math::kDegToRad;
+            e.radius = 75.0f;
         } else if (starts_with(match_name, "TIMEBUTTON")) {
             e.kind = DynamicEntityKind::TimeButton;
             e.primary_asset = "Levels/LevelUp-Button.MESHWORLD";
@@ -988,7 +1020,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         }
         case DynamicEntityKind::SpeedCylinder:
-            e.anim_angle += 0.14f;
+            e.anim_angle += 0.24f;
             break;
         case DynamicEntityKind::Secret:
         case DynamicEntityKind::SecretUnlock:
@@ -1004,9 +1036,27 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::TarBubble:
             e.scale = 0.14f + 0.14f * (0.5f + 0.5f * std::sin(e.phase * 3.2f));
             break;
-        case DynamicEntityKind::Lifter:
-            e.position.y = e.home_pos.y + std::sin(e.phase * 1.2f) * 90.0f;
+        case DynamicEntityKind::Lifter: {
+            // Smooth bottom-to-top elevator cycle [home_pos.y, home_pos.y + travel]:
+            // [0.0..1.5s) dwell flush at bottom -> [1.5..3.5s) smooth rise ->
+            // [3.5..5.0s) dwell flush at top -> [5.0..7.0s) smooth lower.
+            const float travel = (e.param_home > 1.0f) ? e.param_home : kLifterDefaultTravel;
+            const float t_mod = std::fmod(std::max(0.0f, e.phase), kLifterCycleSec);
+            float u = 0.0f;
+            if (t_mod < 1.5f) {
+                u = 0.0f;
+            } else if (t_mod < 3.5f) {
+                const float s = (t_mod - 1.5f) / 2.0f;
+                u = s * s * (3.0f - 2.0f * s);
+            } else if (t_mod < 5.0f) {
+                u = 1.0f;
+            } else {
+                const float s = (t_mod - 5.0f) / 2.0f;
+                u = 1.0f - (s * s * (3.0f - 2.0f * s));
+            }
+            e.position.y = e.home_pos.y + travel * u;
             break;
+        }
         case DynamicEntityKind::WaterWheel:
             e.anim_angle -= 0.010f * e.direction_sign;  // ~57 deg/s around X (DizzyBoard_Update)
             break;
@@ -1456,19 +1506,28 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 break;
             }
             case DynamicEntityKind::SpeedCylinder: {
-                if (dist <= 85.0f) {
-                    const hb::math::Vec3 boost_dir =
-                        hb::math::Mat4::rotate_y(e.base_rot_rad.y)
-                            .transform_point({0.0f, 0.0f, 1.0f})
-                            .normalized({0.0f, 0.0f, 1.0f});
-                    ball.velocity += boost_dir * 0.35f;
-                    const float cap = ball.max_speed * 1.8f;
-                    const float spd = ball.velocity.length();
-                    if (spd > cap && spd > 1e-4f) {
-                        ball.velocity *= (cap / spd);
+                const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
+                const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+                const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
+                const hb::math::Vec3 local_p = inv_base_q.rotate(ball.position - e.position) * inv_scale;
+                if (local_p.x >= -12.0f && local_p.x <= 157.0f &&
+                    local_p.y >= -28.0f && local_p.y <= 58.0f &&
+                    local_p.z >= -20.0f && local_p.z <= 48.0f) {
+                    const hb::math::Vec3 boost_dir = speed_cylinder_boost_dir(e);
+                    const float cur_along = ball.velocity.dot(boost_dir);
+                    if (cur_along < kSpeedCylinderLaunchSpeed) {
+                        ball.velocity += boost_dir * (kSpeedCylinderLaunchSpeed - cur_along);
                     }
+                    // Keep ball hugging the curved ramp floor instead of popping airborne off the entry lip.
+                    if (ball.velocity.y > 0.5f) {
+                        ball.velocity.y = 0.5f;
+                    }
+                    // Brief no-control window protects the 180-deg overhead loop-back from accidental forward braking;
+                    // dizzy immunity covers the full high-speed arc and upper-deck touchdown.
+                    ball.no_control_timer = std::max(ball.no_control_timer, 110);
+                    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 260);
                     if (e.cooldown_ticks == 0) {
-                        e.cooldown_ticks = 45;
+                        e.cooldown_ticks = 60;
                         push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position, "SpeedCylinder");
                     }
                 }

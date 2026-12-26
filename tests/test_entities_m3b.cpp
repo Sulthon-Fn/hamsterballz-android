@@ -1670,6 +1670,246 @@ void test_race5_catapult_and_90deg_trapdoor() {
 #endif
 }
 
+void test_race6_lifter_and_speed_cylinder() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Synthetic Lifter tests (LevelUp LIFTER + LIFTER225, and Level6 LIFTER)
+    {
+        auto deck_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-75.0f, 0.0f, -75.0f}, {75.0f, 0.0f, 75.0f}, {75.0f, 0.0f, -75.0f}));
+        tris.push_back(make_tri({-75.0f, 0.0f, -75.0f}, {-75.0f, 0.0f, 75.0f}, {75.0f, 0.0f, 75.0f}));
+        deck_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("LIFTER", 0.0f, -100.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("LIFTER225", 400.0f, -100.0f, 0.0f));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelUp");
+        dw.register_prefab_collider("Levels/LevelUp-Lifter.MESHWORLD", deck_cw);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Lifter) == 2);
+        EXPECT_TRUE(std::abs(dw.entities()[0].position.y - (-100.0f)) < 1e-3f);
+        EXPECT_TRUE(std::abs(dw.entities()[1].position.y - (-100.0f)) < 1e-3f);
+
+        float min_y0 = 1e9f, max_y0 = -1e9f;
+        float min_y1 = 1e9f, max_y1 = -1e9f;
+        for (int t = 0; t < 700; ++t) {
+            dw.step_idle();
+            min_y0 = std::min(min_y0, dw.entities()[0].position.y);
+            max_y0 = std::max(max_y0, dw.entities()[0].position.y);
+            min_y1 = std::min(min_y1, dw.entities()[1].position.y);
+            max_y1 = std::max(max_y1, dw.entities()[1].position.y);
+        }
+        EXPECT_TRUE(min_y0 >= -100.01f);
+        EXPECT_TRUE(std::abs(max_y0 - 50.0f) < 0.5f);
+        EXPECT_TRUE(min_y1 >= -100.01f);
+        EXPECT_TRUE(std::abs(max_y1 - 125.0f) < 0.5f);
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(std::abs(dw.entities()[0].position.y - (-100.0f)) < 1e-3f);
+        EXPECT_TRUE(std::abs(dw.entities()[1].position.y - (-100.0f)) < 1e-3f);
+
+        // Ride a ball smoothly from bottom (-100) to top (+50 -> ball center ~+76)
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, -74.0f, 0.0f});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        float max_ball_y = ball.position.y;
+        for (int t = 0; t < 420; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            max_ball_y = std::max(max_ball_y, ball.position.y);
+        }
+        EXPECT_TRUE(max_ball_y >= 74.0f);
+        EXPECT_TRUE(ball.on_ground);
+
+        // Verify Level6 LIFTER travels [rp.y - kLevel6LifterTravel, rp.y]
+        hb::core::MeshWorld mw6;
+        mw6.ref_points.push_back(make_ref("LIFTER", 0.0f, -1322.93f, 0.0f));
+        hb::game::DynamicWorld dw6;
+        dw6.build_from_meshworld(mw6, "Level6");
+        const float l6_min_expected = -1322.93f - hb::game::DynamicWorld::kLevel6LifterTravel;
+        EXPECT_TRUE(std::abs(dw6.entities()[0].position.y - l6_min_expected) < 1e-2f);
+        float l6_min = 1e9f, l6_max = -1e9f;
+        for (int t = 0; t < 700; ++t) {
+            dw6.step_idle();
+            l6_min = std::min(l6_min, dw6.entities()[0].position.y);
+            l6_max = std::max(l6_max, dw6.entities()[0].position.y);
+        }
+        EXPECT_TRUE(l6_min >= l6_min_expected - 0.05f);
+        EXPECT_TRUE(l6_max <= -1322.93f + 0.05f && l6_max >= -1323.5f);
+    }
+
+    // 2. Synthetic SpeedCylinder orientation, full-width trigger, overspeed preservation & cooldown
+    {
+        auto floor_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {500.0f, 0.0f, 1500.0f}, {500.0f, 0.0f, -500.0f}));
+        tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 1500.0f}, {500.0f, 0.0f, 1500.0f}));
+        floor_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld mw;
+        hb::core::RefPoint rp0 = make_ref("SPEEDCYLINDER", 0.0f, 0.0f, 0.0f);
+        hb::core::RefPoint rp1 = make_ref("SPEEDCYLINDER01", 0.0f, 0.0f, 500.0f);
+        rp1.rotation = {0.0f, 90.0f, 0.0f};
+        mw.ref_points.push_back(rp0);
+        mw.ref_points.push_back(rp1);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelUp");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::SpeedCylinder) == 2);
+
+        const auto d0 = hb::game::DynamicWorld::speed_cylinder_boost_dir(dw.entities()[0]);
+        const auto d1 = hb::game::DynamicWorld::speed_cylinder_boost_dir(dw.entities()[1]);
+        EXPECT_TRUE(d0.dot({0.0f, 0.0f, 1.0f}) > 0.999f);
+        EXPECT_TRUE(d1.dot({-1.0f, 0.0f, 0.0f}) > 0.999f);
+
+        const float ang_before = dw.entities()[0].anim_angle;
+        dw.step_idle();
+        EXPECT_TRUE(dw.entities()[0].anim_angle > ang_before);
+
+        // Place ball near midpoint of 145-unit cylinder width (72.5, 10, 0)
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        int32_t bonus = 0;
+        std::vector<hb::game::GameEvent> evs;
+        dw.step_fixed(ball, *floor_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z >= 25.0f);
+        int sfx_count = 0;
+        for (const auto& ev : evs) {
+            if (ev.kind == hb::game::GameEvent::Kind::SpeedPad && ev.sfx_hint == "SpeedCylinder") {
+                ++sfx_count;
+            }
+        }
+        EXPECT_TRUE(sfx_count == 1);
+
+        // Verify overspeed decays naturally over 10 ticks (not hard-clamped to max_speed=5.0) & no SFX spam
+        for (int t = 0; t < 10; ++t) {
+            evs.clear();
+            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, 1.0f}, 0.12f);
+            dw.step_fixed(ball, *floor_cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.kind == hb::game::GameEvent::Kind::SpeedPad) {
+                    ++sfx_count;
+                }
+            }
+        }
+        EXPECT_TRUE(ball.velocity.z > 18.0f);
+        EXPECT_TRUE(sfx_count == 1);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (!fs::exists(levels_dir / "LevelUp.MESHWORLD")) {
+        return;
+    }
+
+    const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "LevelUp.MESHWORLD").string());
+    EXPECT_TRUE(wres.ok);
+    hb::physics::CollisionWorld cw;
+    cw.build_from_meshworld(wres.world);
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(wres.world, "LevelUp");
+    dw.load_prefab_colliders(levels_dir.string());
+
+    // 3. Real LevelUp Lifters: verify flush start, travel range, and full ride on Lifter #1
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Lifter) == 3);
+    const hb::game::DynamicEntity* lifter1 = nullptr;
+    const hb::game::DynamicEntity* lifter225 = nullptr;
+    for (const auto& e : dw.entities()) {
+        if (e.kind == hb::game::DynamicEntityKind::Lifter) {
+            if (std::abs(e.home_pos.x - (-646.10f)) < 1.0f) lifter1 = &e;
+            if (std::abs(e.home_pos.x - (-2545.11f)) < 1.0f) lifter225 = &e;
+        }
+    }
+    EXPECT_TRUE(lifter1 != nullptr && lifter225 != nullptr);
+    EXPECT_TRUE(std::abs(lifter1->position.y - (-3936.60f)) < 0.2f);
+    EXPECT_TRUE(std::abs(lifter225->position.y - (-2938.93f)) < 0.2f);
+
+    hb::physics::BallState lb;
+    hb::physics::BallPhysics::reset(lb, {lifter1->home_pos.x, lifter1->home_pos.y + 26.0f, lifter1->home_pos.z});
+    int32_t bonus = 0;
+    std::vector<hb::physics::DynamicColliderInstance> cols;
+    float max_lb_y = lb.position.y;
+    for (int t = 0; t < 420; ++t) {
+        cols.clear();
+        dw.step_kinematics_pre_physics();
+        dw.collect_colliders(cols);
+        hb::physics::BallPhysics::step_fixed(lb, cw, nullptr, cols);
+        dw.step_interactions_post_physics(lb, cw, bonus, nullptr);
+        max_lb_y = std::max(max_lb_y, lb.position.y);
+    }
+    EXPECT_TRUE(max_lb_y >= -3762.0f);
+    EXPECT_TRUE(!lb.death_pending && !lb.needs_respawn);
+    EXPECT_TRUE(std::abs(lifter225->position.y - (-2713.93f)) < 0.5f);
+
+    // 4. Real LevelUp SpeedCylinder #1 (+Z 180-deg overhead loop-back -> upper deck y=-2912.9)
+    {
+        dw.reset();
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {-1795.2f, -3335.0f, 1140.0f});
+        int sfx = 0;
+        float max_y = b.position.y;
+        for (int t = 0; t < 340; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            if (sfx == 0) {
+                hb::physics::BallPhysics::apply_force_v2(b, {0.0f, 0.0f, 1.0f}, 0.12f);
+            }
+            hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(b, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.kind == hb::game::GameEvent::Kind::SpeedPad && ev.sfx_hint == "SpeedCylinder") {
+                    ++sfx;
+                }
+            }
+            max_y = std::max(max_y, b.position.y);
+        }
+        EXPECT_TRUE(sfx == 1);
+        EXPECT_TRUE(max_y > -2600.0f);
+        EXPECT_TRUE(!b.death_pending && !b.needs_respawn);
+        EXPECT_TRUE(b.on_ground && std::abs(b.position.y - (-2912.9f)) < 10.0f);
+    }
+
+    // 5. Real LevelUp SpeedCylinder01 #2 (-X steep curved ramp -> upper deck y>-2090)
+    {
+        dw.reset();
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {-2700.0f, -2687.0f, 1803.8f});
+        int sfx = 0;
+        for (int t = 0; t < 340; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(b, {-1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(b, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.kind == hb::game::GameEvent::Kind::SpeedPad && ev.sfx_hint == "SpeedCylinder") {
+                    ++sfx;
+                }
+            }
+        }
+        EXPECT_TRUE(sfx == 1);
+        EXPECT_TRUE(!b.death_pending && !b.needs_respawn);
+        EXPECT_TRUE(b.on_ground && b.position.y > -2090.0f && b.position.x < -3650.0f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1691,6 +1931,7 @@ int main() {
     test_batch4_obstacles_and_fan_alignment();
     test_allrace_badball_and_upward_bridge();
     test_race5_catapult_and_90deg_trapdoor();
+    test_race6_lifter_and_speed_cylinder();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
