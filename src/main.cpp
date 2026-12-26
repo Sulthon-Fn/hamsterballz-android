@@ -679,6 +679,7 @@ int main(int argc, char** argv) {
                     item.theme_color,
                     item.use_theme_recolor,
                     override_tex,
+                    item.wave_params,
                 });
             }
         }

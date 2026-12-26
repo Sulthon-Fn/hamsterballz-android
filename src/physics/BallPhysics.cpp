@@ -1004,9 +1004,9 @@ void BallPhysics::step_fixed(BallState& ball,
             }
         }
 
-        // Dynamic platform carry: gentle tangential carry (once per tick) & rising-surface lift
+        // Dynamic platform carry: gentle tangential carry (once per tick, disabled on Wobbly/Wavy) & rising-surface lift
         if (hit.is_dynamic && is_floor_like) {
-            if (!applied_dynamic_carry) {
+            if (!applied_dynamic_carry && hit.apply_tangential_carry) {
                 const hb::math::Vec3 surf_tan = hit.surface_velocity - n * hit.surface_velocity.dot(n);
                 if (surf_tan.length_sq() > 1e-6f) {
                     const hb::math::Vec3 vel_tan = ball.velocity - n * ball.velocity.dot(n);
@@ -1137,7 +1137,7 @@ void BallPhysics::step_fixed(BallState& ball,
         bool fell_out = false;
         switch (ball.gravity_plane) {
             case GravityPlane::StandardY:
-                fell_out = (ball.position.y < bounds.min.y - 250.0f);
+                fell_out = (ball.position.y < world.dead_border_y());
                 break;
             case GravityPlane::TiltedX:
                 fell_out = (ball.position.x < bounds.min.x - 250.0f);

@@ -26,15 +26,31 @@ layout(location = 2) in vec2 aUV;
 
 uniform mat4 uViewProj;
 uniform mat4 uModel;
+uniform vec4 uWaveParams;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec2 vUV;
 
 void main() {
-    vec4 worldPos = uModel * vec4(aPos, 1.0);
+    vec3 localPos = aPos;
+    vec3 localNormal = aNormal;
+    if (uWaveParams.x > 0.0) {
+        float u = clamp((uWaveParams.z - localPos.z) * uWaveParams.w, 0.0, 1.0);
+        float env = sin(3.14159265 * u);
+        float arg = u * 12.56637061 - uWaveParams.y * 3.2;
+        localPos.y += uWaveParams.x * env * sin(arg);
+        float ddy_du = uWaveParams.x * (3.14159265 * cos(3.14159265 * u) * sin(arg) +
+                                        12.56637061 * env * cos(arg));
+        float ddy_dz = ddy_du * (-uWaveParams.w);
+        if (abs(localNormal.y) > 0.5) {
+            float sy = (localNormal.y >= 0.0) ? 1.0 : -1.0;
+            localNormal = normalize(vec3(0.0, sy, -sy * ddy_dz));
+        }
+    }
+    vec4 worldPos = uModel * vec4(localPos, 1.0);
     vWorldPos = worldPos.xyz;
-    vNormal = mat3(uModel) * aNormal;
+    vNormal = mat3(uModel) * localNormal;
     vUV = aUV;
     gl_Position = uViewProj * worldPos;
 }
@@ -347,6 +363,7 @@ bool SceneRenderer::compile_program(std::string& error_out) {
     uniforms_.uShaderMode = gl_.GetUniformLocation(program_, "uShaderMode");
     uniforms_.uWireColor = gl_.GetUniformLocation(program_, "uWireColor");
     uniforms_.uFogColor = gl_.GetUniformLocation(program_, "uFogColor");
+    uniforms_.uWaveParams = gl_.GetUniformLocation(program_, "uWaveParams");
     uniforms_.uTex = gl_.GetUniformLocation(program_, "uTex");
     return true;
 }
@@ -478,6 +495,7 @@ void SceneRenderer::draw_blob_shadow(const BlobShadow& shadow) const {
     gl_.PolygonOffset(-3.0f, -3.0f);
 
     gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, model.m.data());
+    gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
     gl_.Uniform1i(uniforms_.uShaderMode, 4);
     gl_.Uniform1f(uniforms_.uAlphaMult, shadow.opacity);
 
@@ -821,6 +839,9 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
     }
 
     gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, inst.model_matrix.m.data());
+    gl_.Uniform4f(uniforms_.uWaveParams,
+                  inst.wave_params[0], inst.wave_params[1],
+                  inst.wave_params[2], inst.wave_params[3]);
     gl_.Uniform1f(uniforms_.uAlphaMult, inst.alpha_multiplier);
     gl_.Uniform1f(uniforms_.uGlassFresnel, inst.translucent_glass ? 1.0f : 0.0f);
     gl_.Uniform1i(uniforms_.uAlphaTest, 0);
@@ -910,6 +931,7 @@ void SceneRenderer::render(const CameraView& camera,
     gl_.UseProgram(program_);
     gl_.UniformMatrix4fv(uniforms_.uViewProj, 1, GL_FALSE, camera.view_proj.m.data());
     gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, identity.m.data());
+    gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
     gl_.Uniform3f(uniforms_.uCameraPos, camera.camera_pos.x, camera.camera_pos.y, camera.camera_pos.z);
     gl_.Uniform3f(uniforms_.uLightDir, light_dir_.x, light_dir_.y, light_dir_.z);
     gl_.Uniform3f(uniforms_.uLightColor, light_color_.r, light_color_.g, light_color_.b);
@@ -996,6 +1018,7 @@ void SceneRenderer::render(const CameraView& camera,
     if (draw_filled && world_vao_ != 0) {
         gl_.BindVertexArray(world_vao_);
         gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, identity.m.data());
+        gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
         gl_.Enable(GL_BLEND);
         gl_.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         gl_.DepthMask(GL_FALSE);
@@ -1035,6 +1058,7 @@ void SceneRenderer::render(const CameraView& camera,
          settings.show_triggers)) {
         gl_.BindVertexArray(world_vao_);
         gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, identity.m.data());
+        gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
         gl_.Enable(GL_BLEND);
         gl_.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         gl_.LineWidth(1.0f);

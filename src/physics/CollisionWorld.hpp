@@ -89,6 +89,7 @@ struct SweepHit {
     bool param_once = false;
     hb::math::Vec3 surface_velocity{0.0f, 0.0f, 0.0f};
     bool is_dynamic = false;
+    bool apply_tangential_carry = true;
 };
 
 /** Instance of a movable/rotating prefab CollisionWorld transformed into world space. */
@@ -101,6 +102,7 @@ struct DynamicColliderInstance {
     float scale = 1.0f;
     float bound_radius = 0.0f;
     bool solid = true;
+    bool apply_tangential_carry = true;
 };
 
 struct RaycastHit {
@@ -238,6 +240,8 @@ public:
     }
     [[nodiscard]] const std::vector<Safespot>& safespots() const { return safespots_; }
     [[nodiscard]] const hb::math::AABB& world_bounds() const { return world_bounds_; }
+    [[nodiscard]] float min_valid_floor_y() const noexcept { return min_valid_floor_y_; }
+    [[nodiscard]] float dead_border_y() const noexcept { return dead_border_y_; }
     [[nodiscard]] float bounding_radius() const noexcept { return bounding_radius_; }
     [[nodiscard]] size_t octree_node_count() const { return nodes_.size(); }
     [[nodiscard]] const std::string& geom_name(uint32_t geom_index) const;
@@ -271,6 +275,8 @@ private:
     std::vector<Safespot> safespots_;
     std::vector<Safespot> named_ref_points_;
     hb::math::AABB world_bounds_{};
+    float min_valid_floor_y_ = 0.0f;
+    float dead_border_y_ = -1e6f;
     float bounding_radius_ = 0.0f;
     mutable std::vector<uint32_t> scratch_candidates_;
     mutable std::vector<uint32_t> visited_stamp_;

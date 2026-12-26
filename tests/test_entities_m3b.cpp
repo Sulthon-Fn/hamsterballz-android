@@ -2520,6 +2520,288 @@ void test_race10_spinny_pipe_entry_and_branch_traversal() {
 #endif
 }
 
+void test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border() {
+    auto add_quad = [](hb::core::MeshWorld& mw, const std::string& name, bool no_render,
+                       hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c, hb::math::Vec3 d) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        auto push_v = [&](const hb::math::Vec3& p) {
+            hb::core::MeshVertex v{};
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            mw.vertices.push_back(v);
+        };
+        push_v(a);
+        push_v(b);
+        push_v(c);
+        push_v(d);
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.no_render = no_render;
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. Synthetic single-axis locks & tilt caps
+    {
+        auto slab_cw = std::make_shared<hb::physics::CollisionWorld>();
+        hb::core::MeshWorld slab_mw;
+        add_quad(slab_mw, "N:SQUAREWOBBLY", false,
+                 {-250.0f, 0.0f, -250.0f}, {-250.0f, 0.0f, 250.0f},
+                 {250.0f, 0.0f, 250.0f}, {250.0f, 0.0f, -250.0f});
+        slab_cw->build_from_meshworld(slab_mw);
+
+        hb::core::MeshWorld host;
+        host.ref_points.push_back(make_ref("WOBBLY1", 0.0f, 0.0f, 0.0f));
+        host.ref_points.push_back(make_ref("WOBBLY2", 1000.0f, 0.0f, 0.0f));
+        host.ref_points.push_back(make_ref("WOBBLY3", 2000.0f, 0.0f, 0.0f, 25.0f, 0.0f, 0.0f));
+        host.ref_points.push_back(make_ref("WOBBLY4", 3000.0f, 0.0f, 0.0f, 0.0f, 0.0f, 15.0f));
+        host.ref_points.push_back(make_ref("WOBBLY5", 4000.0f, 0.0f, 0.0f, 0.0f, 0.0f, 15.0f));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(host, "Level7");
+        for (int i = 1; i <= 5; ++i) {
+            dw.register_prefab_collider("Levels/Level7-Wobbly" + std::to_string(i) + ".MESHWORLD", slab_cw);
+        }
+        hb::physics::CollisionWorld empty_cw;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+
+        // WOBBLY3/4/5 base_rot_rad cleared to zero
+        for (size_t i = 2; i <= 4; ++i) {
+            EXPECT_TRUE(dw.entities()[i].base_rot_rad.length_sq() < 1e-8f);
+        }
+
+        // Push ball off-center in both X and Z on each wobbly and verify axis lock + clamp
+        for (size_t i = 0; i < 5; ++i) {
+            dw.reset();
+            hb::physics::BallState ball;
+            const auto& ent = dw.entities()[i];
+            hb::physics::BallPhysics::reset(ball, ent.position + hb::math::Vec3{150.0f, 26.5f, 150.0f});
+            for (int t = 0; t < 160; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                hb::physics::BallPhysics::step_fixed(ball, empty_cw, nullptr, cols);
+                dw.step_interactions_post_physics(ball, empty_cw, bonus, nullptr);
+            }
+            const auto& e = dw.entities()[i];
+            if (i == 0) {  // WOBBLY1: 2-axis capped at +/-0.14
+                EXPECT_TRUE(std::abs(e.anim_angle) <= 0.14f + 1e-4f);
+                EXPECT_TRUE(std::abs(e.anim_angle_secondary) <= 0.14f + 1e-4f);
+            } else if (i == 2) {  // WOBBLY3: Z-only (X locked to 0)
+                EXPECT_TRUE(e.anim_angle == 0.0f);
+                EXPECT_TRUE(e.anim_angle_secondary < -0.02f);
+                EXPECT_TRUE(e.anim_angle_secondary >= e.wobbly_min_tilt_z - 1e-4f &&
+                            e.anim_angle_secondary <= e.wobbly_max_tilt_z + 1e-4f);
+            } else {  // WOBBLY2/4/5: X-only (Z locked to 0)
+                EXPECT_TRUE(e.anim_angle_secondary == 0.0f);
+                EXPECT_TRUE(e.anim_angle > 0.0f || e.wobbly_max_tilt_x <= 0.05f);
+                EXPECT_TRUE(e.anim_angle >= e.wobbly_min_tilt_x - 1e-4f &&
+                            e.anim_angle <= e.wobbly_max_tilt_x + 1e-4f);
+            }
+        }
+
+        // 2. Responsive speed on WOBBLY1 (no extra tangential carry drag)
+        dw.reset();
+        hb::physics::BallState fast_ball;
+        hb::physics::BallPhysics::reset(fast_ball, {-150.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 110; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(fast_ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(fast_ball, empty_cw, nullptr, cols);
+            dw.step_interactions_post_physics(fast_ball, empty_cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(fast_ball.velocity.x >= 1.8f);
+        EXPECT_TRUE(fast_ball.position.x > -40.0f);
+        for (int t = 0; t < 75; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(fast_ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(fast_ball, empty_cw, nullptr, cols);
+            dw.step_interactions_post_physics(fast_ball, empty_cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(fast_ball.velocity.length() >= 3.0f);
+        EXPECT_TRUE(fast_ball.position.x > 80.0f);
+    }
+
+    // 3. Synthetic waving cloth bridge (WAVY1): pinned ends, dynamic mid-span wave, ball rides surface
+    {
+        hb::core::MeshWorld wavy_mw;
+        constexpr int kSlices = 28;
+        for (int s = 0; s < kSlices; ++s) {
+            const float z0 = -700.0f * (static_cast<float>(s) / static_cast<float>(kSlices));
+            const float z1 = -700.0f * (static_cast<float>(s + 1) / static_cast<float>(kSlices));
+            add_quad(wavy_mw, "N:WAVY", false,
+                     {-75.0f, 0.0f, z0}, {75.0f, 0.0f, z0},
+                     {75.0f, 0.0f, z1}, {-75.0f, 0.0f, z1});
+        }
+        auto wavy_cw = std::make_shared<hb::physics::CollisionWorld>();
+        wavy_cw->build_from_meshworld(wavy_mw);
+
+        hb::core::MeshWorld host;
+        host.ref_points.push_back(make_ref("WAVY1", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(host, "Level7");
+        dw.register_prefab_collider("Levels/Level7-Wavy1.MESHWORLD", wavy_cw);
+
+        EXPECT_TRUE(std::abs(hb::game::DynamicWorld::eval_wavy_offset_y(0.0f, 1.23f)) < 1e-4f);
+        EXPECT_TRUE(std::abs(hb::game::DynamicWorld::eval_wavy_offset_y(-700.0f, 1.23f)) < 1e-4f);
+
+        hb::physics::CollisionWorld empty_cw;
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 30.0f, -260.0f});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        float min_by = 1e9f;
+        float max_by = -1e9f;
+        for (int t = 0; t < 240; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, empty_cw, bonus, nullptr);
+            if (t > 20) {
+                min_by = std::min(min_by, ball.position.y);
+                max_by = std::max(max_by, ball.position.y);
+            }
+        }
+        EXPECT_TRUE(max_by - min_by > 20.0f);
+        EXPECT_TRUE(ball.position.y > -40.0f && !ball.needs_respawn);
+    }
+
+    // 4. Prefab-embedded E:LIMIT must never trigger false OUT! while world dead_border_y triggers shatter
+    {
+        hb::core::MeshWorld pref_mw;
+        add_quad(pref_mw, "N:SQUAREWOBBLY", false,
+                 {-200.0f, 0.0f, -200.0f}, {-200.0f, 0.0f, 200.0f},
+                 {200.0f, 0.0f, 200.0f}, {200.0f, 0.0f, -200.0f});
+        add_quad(pref_mw, "E:LIMIT", true,
+                 {-200.0f, 26.0f, -200.0f}, {-200.0f, 26.0f, 200.0f},
+                 {200.0f, 26.0f, 200.0f}, {200.0f, 26.0f, -200.0f});
+        auto pref_cw = std::make_shared<hb::physics::CollisionWorld>();
+        pref_cw->build_from_meshworld(pref_mw);
+
+        hb::core::MeshWorld static_mw;
+        add_quad(static_mw, "FLOOR", false,
+                 {-500.0f, -100.0f, -500.0f}, {-500.0f, -100.0f, 500.0f},
+                 {500.0f, -100.0f, 500.0f}, {500.0f, -100.0f, -500.0f});
+        hb::physics::CollisionWorld static_cw;
+        static_cw.build_from_meshworld(static_mw);
+
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        cols.push_back(hb::physics::DynamicColliderInstance{
+            pref_cw.get(), {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f},
+            hb::math::Quat::identity(), hb::math::Quat::identity(),
+            1.0f, pref_cw->bounding_radius(), true, false,
+        });
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        hb::physics::BallPhysics::step_fixed(ball, static_cw, nullptr, cols);
+        EXPECT_TRUE(!ball.death_pending && !ball.needs_respawn);
+
+        ball.position = {0.0f, static_cw.dead_border_y() - 50.0f, 0.0f};
+        ball.prev_position = ball.position;
+        hb::physics::BallPhysics::step_fixed(ball, static_cw, nullptr, cols);
+        EXPECT_TRUE(ball.death_pending && ball.needs_respawn);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (!fs::exists(levels_dir / "Level7.MESHWORLD") ||
+        !fs::exists(levels_dir / "Level7-Wavy1.MESHWORLD")) {
+        return;
+    }
+
+    const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level7.MESHWORLD").string());
+    EXPECT_TRUE(wres.ok);
+    hb::physics::CollisionWorld cw;
+    cw.build_from_meshworld(wres.world);
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(wres.world, "Level7");
+    dw.load_prefab_colliders(levels_dir.string());
+
+    // 5. Real Level7 alignment & single-axis metadata verification
+    size_t w4_checked = 0, w3_checked = 0, w2_checked = 0, w5_checked = 0, w7_checked = 0;
+    for (const auto& e : dw.entities()) {
+        if (e.kind == hb::game::DynamicEntityKind::Wobbly) {
+            EXPECT_TRUE(e.base_rot_rad.length_sq() < 1e-8f);
+            if (e.primary_asset.find("Wobbly2") != std::string::npos) {
+                EXPECT_TRUE(e.wobbly_min_tilt_z == 0.0f && e.wobbly_max_tilt_z == 0.0f);
+                ++w2_checked;
+            } else if (e.primary_asset.find("Wobbly3") != std::string::npos) {
+                EXPECT_TRUE(e.wobbly_min_tilt_x == 0.0f && e.wobbly_max_tilt_x == 0.0f);
+                ++w3_checked;
+            } else if (e.primary_asset.find("Wobbly4") != std::string::npos) {
+                EXPECT_TRUE(e.wobbly_min_tilt_z == 0.0f && e.wobbly_max_tilt_z == 0.0f);
+                // Top front edge sits flush with GO! static floor (y=-1729.6, x in [812.9, 1062.9])
+                const float top_y = e.position.y + e.local_bounds_max.y;
+                EXPECT_TRUE(std::abs(top_y - (-1729.6f)) < 1.5f);
+                EXPECT_TRUE(std::abs(e.position.x - 937.9f) < 1.0f);
+                ++w4_checked;
+            } else if (e.primary_asset.find("Wobbly5") != std::string::npos) {
+                EXPECT_TRUE(e.wobbly_min_tilt_z == 0.0f && e.wobbly_max_tilt_z == 0.0f);
+                ++w5_checked;
+            } else if (e.primary_asset.find("Wobbly7") != std::string::npos) {
+                EXPECT_TRUE(e.wobbly_min_tilt_x == 0.0f && e.wobbly_max_tilt_x == 0.0f);
+                ++w7_checked;
+            }
+        }
+    }
+    EXPECT_TRUE(w2_checked == 2 && w3_checked == 1 && w4_checked == 1 && w5_checked == 1 && w7_checked == 1);
+
+    // 6. Real Level7 WAVY1 cloth bridge carries rolling ball from z=-1450 to z=-780
+    {
+        dw.reset();
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {687.9f, -744.2f + 28.0f, -1440.0f});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        for (int t = 0; t < 260; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, 1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.position.z > -820.0f);
+        EXPECT_TRUE(ball.position.y > -820.0f && !ball.death_pending && !ball.needs_respawn);
+    }
+
+    // 7. Real Level7 dead border lowered safely below lowest track floors & N:GOAL
+    {
+        EXPECT_TRUE(cw.dead_border_y() < -4500.0f);
+        const hb::math::Vec3 safe_spots[] = {
+            {1817.9f, -3876.9f + 26.5f, -2113.4f},  // WOBBLY6 lower deck
+            {2314.6f, -4030.5f + 26.5f, -2620.3f},  // SAFESPOT(B)
+            {2800.0f, -4031.0f + 26.5f, -2620.6f},  // WOBBLY7
+            {3350.0f, -4055.5f + 26.5f, -2650.0f},  // N:GOAL
+        };
+        for (const auto& sp : safe_spots) {
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, sp);
+            hb::physics::BallPhysics::step_fixed(b, cw);
+            EXPECT_TRUE(!b.death_pending && !b.needs_respawn);
+        }
+        // Crossing lowered bottom E:LIMIT plane (~-4505.5 under N:GOAL, g[136]) triggers OUT!
+        hb::physics::BallState fallen_limit;
+        hb::physics::BallPhysics::reset(fallen_limit, {3350.0f, -4505.5f, -2650.0f});
+        hb::physics::BallPhysics::step_fixed(fallen_limit, cw);
+        EXPECT_TRUE(fallen_limit.death_pending);
+        // Falling below global dead_border_y triggers OUT!
+        hb::physics::BallState fallen_void;
+        hb::physics::BallPhysics::reset(fallen_void, {2314.6f, cw.dead_border_y() - 50.0f, -2620.3f});
+        hb::physics::BallPhysics::step_fixed(fallen_void, cw);
+        EXPECT_TRUE(fallen_void.death_pending && fallen_void.needs_respawn);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2545,6 +2827,7 @@ int main() {
     test_race7_neon_platform_lift_flush_and_exit();
     test_race8_bonk_chase_instant_kill_and_static_bridge();
     test_race10_spinny_pipe_entry_and_branch_traversal();
+    test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

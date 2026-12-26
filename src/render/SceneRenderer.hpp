@@ -6,6 +6,7 @@
 #include "render/GlApi.hpp"
 #include "render/TextureCache.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -62,6 +63,7 @@ struct MeshInstance {
     hb::math::Vec3 theme_color{1.0f, 1.0f, 1.0f};
     bool use_theme_recolor = false;
     GLuint override_texture_id = 0;
+    std::array<float, 4> wave_params{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 /** Soft contact blob shadow projected onto the surface beneath the player ball. */
@@ -157,6 +159,7 @@ private:
         GLint uShaderMode = -1;
         GLint uWireColor = -1;
         GLint uFogColor = -1;
+        GLint uWaveParams = -1;
         GLint uTex = -1;
     };
 

@@ -6,6 +6,7 @@
 #include "physics/BallPhysics.hpp"
 #include "physics/CollisionWorld.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -67,6 +68,7 @@ struct DynamicRenderItem {
     hb::math::Vec3 theme_color{1.0f, 1.0f, 1.0f};
     bool use_theme_recolor = false;
     std::string override_texture;
+    std::array<float, 4> wave_params{0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 /** Runtime state of a dynamic obstacle, AI ball, hazard, platform, or collectible. */
@@ -88,6 +90,7 @@ struct DynamicEntity {
     float radius = 35.0f;
     float scale = 1.0f;
     float phase = 0.0f;
+    float prev_phase = 0.0f;
     float initial_phase = 0.0f;
     float anim_angle = 0.0f;
     float prev_anim_angle = 0.0f;
@@ -97,6 +100,10 @@ struct DynamicEntity {
     float ang_vel_secondary = 0.0f;
     float direction_sign = 1.0f;
     float hinge_open_sign = -1.0f;
+    float wobbly_min_tilt_x = -0.14f;
+    float wobbly_max_tilt_x = 0.14f;
+    float wobbly_min_tilt_z = -0.14f;
+    float wobbly_max_tilt_z = 0.14f;
 
     hb::math::Vec3 local_floor_center{0.0f, 0.0f, 0.0f};
     hb::math::Vec3 local_bounds_min{-150.0f, -20.0f, -150.0f};
@@ -158,9 +165,13 @@ public:
     static constexpr float kBonkSlamChaseSpeed = 0.6f;         // slowed tracking during active slam telegraph/impact
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
-    static constexpr float kWobblyAngDamp = 0.965f;            // angular damping per tick
-    static constexpr float kWobblyTorqueGain = 0.00024f;       // torque gain from player lever arm
-    static constexpr float kWobblyMaxTiltRad = 0.34f;          // max tilt (~19.5 deg)
+    static constexpr float kWobblyAngDamp = 0.960f;            // angular damping per tick
+    static constexpr float kWobblyTorqueGain = 0.00034f;       // torque gain from player lever arm
+    static constexpr float kWobblyMaxTiltRad = 0.14f;          // default safe cap (~8.0 deg) for connecting '!' wobblies
+    static constexpr float kWobblySlopeAccel = 0.065f;         // responsive downhill tilt acceleration on wobblies
+    static constexpr float kWavyAmplitude = 26.0f;             // cloth wave crest amplitude (world units)
+    static constexpr float kWavySpatialFreq = 4.0f * hb::math::kPi;  // 2 full travelling ripples along bridge
+    static constexpr float kWavyTemporalFreq = 3.2f;           // wave propagation speed (rad/s)
 
     void clear();
 
@@ -229,15 +240,22 @@ public:
     [[nodiscard]] static hb::math::Vec3 fan_forward_dir(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 bonk_head_world_pos(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 speed_cylinder_boost_dir(const DynamicEntity& e);
+    [[nodiscard]] static float eval_wavy_offset_y(float local_z,
+                                                  float phase,
+                                                  float min_z = -700.0f,
+                                                  float max_z = 0.0f) noexcept;
 
 private:
     void step_kinematic_only(DynamicEntity& e);
     void refresh_entity_local_bounds();
+    void rebuild_wavy_collider(size_t entity_idx);
+    void rebuild_all_wavy_colliders();
     static void clamp_vec_finite(hb::math::Vec3& v, float max_len);
 
     std::vector<DynamicEntity> initial_entities_;
     std::vector<DynamicEntity> entities_;
     std::unordered_map<std::string, std::shared_ptr<hb::physics::CollisionWorld>> prefab_colliders_;
+    std::unordered_map<size_t, std::shared_ptr<hb::physics::CollisionWorld>> wavy_colliders_;
     hb::math::Vec3 race_theme_color_{0.42f, 0.62f, 0.91f};
     std::string race_checker_texture_;
 };

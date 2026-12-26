@@ -590,6 +590,8 @@ void CollisionWorld::clear() {
     safespots_.clear();
     named_ref_points_.clear();
     world_bounds_ = {};
+    min_valid_floor_y_ = 0.0f;
+    dead_border_y_ = -1e6f;
     bounding_radius_ = 0.0f;
     visited_stamp_.clear();
     current_stamp_ = 0;
@@ -684,6 +686,41 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
     }
 
     rebuild_octree();
+
+    // Compute reliable lower dead border from SAFESPOTs & N:GOAL (not just static world_bounds_.min.y),
+    // and push bottom-tier E:LIMIT planes safely below the lowest valid track deck (fixes Race 11 OUT!).
+    bool has_ref_floor = false;
+    float min_ref_y = std::numeric_limits<float>::max();
+    for (const auto& sp : safespots_) {
+        has_ref_floor = true;
+        min_ref_y = std::min(min_ref_y, sp.position.y);
+    }
+    for (const auto& tri : trigger_triangles_) {
+        if (tri.trigger == TriggerKind::Goal) {
+            has_ref_floor = true;
+            min_ref_y = std::min(min_ref_y, tri.bounds.min.y);
+        }
+    }
+
+    if (has_ref_floor) {
+        min_valid_floor_y_ = min_ref_y;
+        dead_border_y_ = std::min(world_bounds_.min.y, min_valid_floor_y_) - 450.0f;
+        const float target_bottom_limit_y = min_valid_floor_y_ - 450.0f;
+        for (auto& tri : trigger_triangles_) {
+            if (tri.trigger == TriggerKind::Limit && tri.param_time == 0 &&
+                tri.bounds.min.y <= min_valid_floor_y_ + 220.0f &&
+                tri.bounds.max.y > target_bottom_limit_y) {
+                const float delta_y = target_bottom_limit_y - tri.bounds.max.y;
+                tri.v0.y += delta_y;
+                tri.v1.y += delta_y;
+                tri.v2.y += delta_y;
+                tri.bounds = hb::math::AABB::from_triangle(tri.v0, tri.v1, tri.v2);
+            }
+        }
+    } else {
+        min_valid_floor_y_ = world_bounds_.min.y;
+        dead_border_y_ = world_bounds_.min.y - 450.0f;
+    }
 }
 
 void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangles,
@@ -740,6 +777,8 @@ void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangl
         }
     }
     rebuild_octree();
+    min_valid_floor_y_ = world_bounds_.min.y;
+    dead_border_y_ = world_bounds_.min.y - 450.0f;
 }
 
 void CollisionWorld::rebuild_octree() {
@@ -1001,6 +1040,7 @@ SweepHit CollisionWorld::sweep_sphere_with_dynamics(
             best.contact_point = surf_curr;
             best.surface_velocity = surf_vel;
             best.is_dynamic = true;
+            best.apply_tangential_carry = d.apply_tangential_carry;
         }
     }
 
@@ -1186,6 +1226,11 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers_with_dynamics(
         const hb::math::Vec3 p_local = inv_r.rotate(center - d.curr_position) * inv_scale;
         auto local_ovs = d.local_world->query_triggers(p_local, radius * inv_scale);
         for (auto& ov : local_ovs) {
+            // Prefab-embedded E:LIMIT planes (e.g. Level7-Wobbly2/3/6) sit close beneath upper decks
+            // and cut across lower ramps; never fire fatal OUT! from inside a dynamic prefab.
+            if (ov.kind == TriggerKind::Limit) {
+                continue;
+            }
             ov.contact_point = d.curr_position + d.curr_rotation.rotate(ov.contact_point * d.scale);
             ov.normal = d.curr_rotation.rotate(ov.normal).normalized({0.0f, 1.0f, 0.0f});
             ov.plane_normal = d.curr_rotation.rotate(ov.plane_normal).normalized({0.0f, 1.0f, 0.0f});

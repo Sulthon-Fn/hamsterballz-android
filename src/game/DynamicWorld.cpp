@@ -273,10 +273,12 @@ void DynamicWorld::clear() {
     initial_entities_.clear();
     entities_.clear();
     prefab_colliders_.clear();
+    wavy_colliders_.clear();
 }
 
 void DynamicWorld::reset() {
     entities_ = initial_entities_;
+    rebuild_all_wavy_colliders();
 }
 
 void DynamicWorld::reset_ball_interactions() {
@@ -313,6 +315,17 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_anim_angle_secondary = 0.0f;
                 e.ang_vel_primary = 0.0f;
                 e.ang_vel_secondary = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, 0.0f);
+                e.prev_world_rot = e.world_rot;
+                break;
+            case DynamicEntityKind::Wavy:
+                e.phase = e.initial_phase;
+                e.prev_phase = e.initial_phase;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
                 e.world_rot = compute_entity_world_rot(e, 0.0f, 0.0f);
                 e.prev_world_rot = e.world_rot;
                 break;
@@ -357,6 +370,7 @@ void DynamicWorld::reset_ball_interactions() {
                 break;
         }
     }
+    rebuild_all_wavy_colliders();
 }
 
 void DynamicWorld::register_prefab_collider(const std::string& asset_path,
@@ -364,6 +378,7 @@ void DynamicWorld::register_prefab_collider(const std::string& asset_path,
     if (!asset_path.empty() && collider != nullptr) {
         prefab_colliders_[to_lower(asset_path)] = std::move(collider);
         refresh_entity_local_bounds();
+        rebuild_all_wavy_colliders();
     }
 }
 
@@ -444,6 +459,53 @@ void DynamicWorld::load_prefab_colliders(const std::string& levels_dir) {
         }
     }
     refresh_entity_local_bounds();
+    rebuild_all_wavy_colliders();
+}
+
+float DynamicWorld::eval_wavy_offset_y(float local_z,
+                                       float phase,
+                                       float min_z,
+                                       float max_z) noexcept {
+    const float len = std::max(1.0f, max_z - min_z);
+    const float u = std::clamp((max_z - local_z) / len, 0.0f, 1.0f);
+    const float env = std::sin(hb::math::kPi * u);
+    return kWavyAmplitude * env * std::sin(u * kWavySpatialFreq - phase * kWavyTemporalFreq);
+}
+
+void DynamicWorld::rebuild_wavy_collider(size_t entity_idx) {
+    if (entity_idx >= entities_.size()) {
+        return;
+    }
+    const DynamicEntity& e = entities_[entity_idx];
+    if (e.kind != DynamicEntityKind::Wavy) {
+        return;
+    }
+    const auto it = prefab_colliders_.find(to_lower(e.primary_asset));
+    if (it == prefab_colliders_.end() || it->second == nullptr) {
+        return;
+    }
+    const float min_z = e.has_local_bounds ? e.local_bounds_min.z : -700.0f;
+    const float max_z = e.has_local_bounds ? e.local_bounds_max.z : 0.0f;
+    std::vector<hb::physics::CollisionTriangle> deformed = it->second->solid_triangles();
+    for (auto& tri : deformed) {
+        tri.v0.y += eval_wavy_offset_y(tri.v0.z, e.phase, min_z, max_z);
+        tri.v1.y += eval_wavy_offset_y(tri.v1.z, e.phase, min_z, max_z);
+        tri.v2.y += eval_wavy_offset_y(tri.v2.z, e.phase, min_z, max_z);
+    }
+    auto& cw = wavy_colliders_[entity_idx];
+    if (!cw) {
+        cw = std::make_shared<hb::physics::CollisionWorld>();
+    }
+    cw->build_from_triangles(std::move(deformed));
+}
+
+void DynamicWorld::rebuild_all_wavy_colliders() {
+    wavy_colliders_.clear();
+    for (size_t i = 0; i < entities_.size(); ++i) {
+        if (entities_[i].kind == DynamicEntityKind::Wavy) {
+            rebuild_wavy_collider(i);
+        }
+    }
 }
 
 size_t DynamicWorld::count_kind(DynamicEntityKind kind) const noexcept {
@@ -865,10 +927,66 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             const int idx = std::clamp(parse_trailing_digit(match_name, "WOBBLY", 1), 1, 8);
             e.primary_asset = "Levels/Level7-Wobbly" + std::to_string(idx) + ".MESHWORLD";
             e.radius = 90.0f;
+            // Level7 RefPoint rotations on WOBBLY3/4/5 are initial rest poses that offset elevated
+            // decks sideways off their pillars; keep base_rot_rad zero so decks sit flush on supports.
+            e.base_rot_rad = {0.0f, 0.0f, 0.0f};
+            switch (idx) {
+                case 1:  // 600x600 warning '!' square near start: 2-axis capped for smooth lip transitions
+                    e.wobbly_min_tilt_x = -0.14f;
+                    e.wobbly_max_tilt_x = 0.14f;
+                    e.wobbly_min_tilt_z = -0.14f;
+                    e.wobbly_max_tilt_z = 0.14f;
+                    break;
+                case 2:  // Long Z-aligned platforms (#1 & #2): single-axis X only (diag NE-SW)
+                    e.wobbly_min_tilt_x = -0.13f;
+                    e.wobbly_max_tilt_x = 0.13f;
+                    e.wobbly_min_tilt_z = 0.0f;
+                    e.wobbly_max_tilt_z = 0.0f;
+                    break;
+                case 3:  // Stepped X-aligned platform after red arrow: single-axis Z only (diag NW-SE)
+                    e.wobbly_min_tilt_x = 0.0f;
+                    e.wobbly_max_tilt_x = 0.0f;
+                    e.wobbly_min_tilt_z = -0.22f;
+                    e.wobbly_max_tilt_z = 0.10f;
+                    break;
+                case 4:  // First block left of GO! arrow: single-axis X only (diag NE-SW)
+                    e.wobbly_min_tilt_x = -0.262f;
+                    e.wobbly_max_tilt_x = 0.02f;
+                    e.wobbly_min_tilt_z = 0.0f;
+                    e.wobbly_max_tilt_z = 0.0f;
+                    break;
+                case 5:  // Second block after GO! arrow: single-axis X only (diag NE-SW)
+                    e.wobbly_min_tilt_x = -0.262f;
+                    e.wobbly_max_tilt_x = 0.16f;
+                    e.wobbly_min_tilt_z = 0.0f;
+                    e.wobbly_max_tilt_z = 0.0f;
+                    break;
+                case 6:  // Lower warning '!' stepped platform: 2-axis tight cap for smooth transitions
+                    e.wobbly_min_tilt_x = -0.10f;
+                    e.wobbly_max_tilt_x = 0.10f;
+                    e.wobbly_min_tilt_z = -0.10f;
+                    e.wobbly_max_tilt_z = 0.10f;
+                    break;
+                case 7:  // Final curved X-aligned bridge: single-axis Z only (diag NW-SE)
+                    e.wobbly_min_tilt_x = 0.0f;
+                    e.wobbly_max_tilt_x = 0.0f;
+                    e.wobbly_min_tilt_z = -0.10f;
+                    e.wobbly_max_tilt_z = 0.10f;
+                    break;
+                default:
+                    e.wobbly_min_tilt_x = -kWobblyMaxTiltRad;
+                    e.wobbly_max_tilt_x = kWobblyMaxTiltRad;
+                    e.wobbly_min_tilt_z = -kWobblyMaxTiltRad;
+                    e.wobbly_max_tilt_z = kWobblyMaxTiltRad;
+                    break;
+            }
         } else if (starts_with(match_name, "WAVY")) {
             e.kind = DynamicEntityKind::Wavy;
             e.primary_asset = "Levels/Level7-Wavy1.MESHWORLD";
             e.radius = 90.0f;
+            e.phase = 0.0f;
+            e.prev_phase = 0.0f;
+            e.initial_phase = 0.0f;
         } else if (starts_with(match_name, "DFLOOR")) {
             e.kind = DynamicEntityKind::DFloor;
             const int idx = std::clamp(parse_trailing_digit(match_name, "DFLOOR", 1), 1, 4);
@@ -1032,6 +1150,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
     if (e.action_ticks > 0) {
         --e.action_ticks;
     }
+    e.prev_phase = e.phase;
     e.phase += kDt;
 
     switch (e.kind) {
@@ -1225,40 +1344,54 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle = e.hinge_open_sign * kTrapdoorMaxOpenRad * open_t;
             break;
         }
-        case DynamicEntityKind::Wobbly:
-            // Reactive physics-driven tilt: damped restoring spring toward level (0, 0).
-            e.ang_vel_primary += -kWobblySpringK * e.anim_angle;
-            e.ang_vel_secondary += -kWobblySpringK * e.anim_angle_secondary;
-            e.ang_vel_primary *= kWobblyAngDamp;
-            e.ang_vel_secondary *= kWobblyAngDamp;
-            e.anim_angle += e.ang_vel_primary;
-            e.anim_angle_secondary += e.ang_vel_secondary;
-            if (e.anim_angle > kWobblyMaxTiltRad) {
-                e.anim_angle = kWobblyMaxTiltRad;
-                if (e.ang_vel_primary > 0.0f) e.ang_vel_primary = 0.0f;
-            } else if (e.anim_angle < -kWobblyMaxTiltRad) {
-                e.anim_angle = -kWobblyMaxTiltRad;
-                if (e.ang_vel_primary < 0.0f) e.ang_vel_primary = 0.0f;
-            }
-            if (e.anim_angle_secondary > kWobblyMaxTiltRad) {
-                e.anim_angle_secondary = kWobblyMaxTiltRad;
-                if (e.ang_vel_secondary > 0.0f) e.ang_vel_secondary = 0.0f;
-            } else if (e.anim_angle_secondary < -kWobblyMaxTiltRad) {
-                e.anim_angle_secondary = -kWobblyMaxTiltRad;
-                if (e.ang_vel_secondary < 0.0f) e.ang_vel_secondary = 0.0f;
-            }
-            if (std::abs(e.anim_angle) < 1e-5f && std::abs(e.ang_vel_primary) < 1e-5f) {
+        case DynamicEntityKind::Wobbly: {
+            // Reactive physics-driven tilt: damped restoring spring with per-subtype single-axis locks & caps.
+            const bool allow_x = (e.wobbly_max_tilt_x > e.wobbly_min_tilt_x + 1e-6f);
+            const bool allow_z = (e.wobbly_max_tilt_z > e.wobbly_min_tilt_z + 1e-6f);
+            if (allow_x) {
+                e.ang_vel_primary += -kWobblySpringK * e.anim_angle;
+                e.ang_vel_primary *= kWobblyAngDamp;
+                e.anim_angle += e.ang_vel_primary;
+                if (e.anim_angle > e.wobbly_max_tilt_x) {
+                    e.anim_angle = e.wobbly_max_tilt_x;
+                    if (e.ang_vel_primary > 0.0f) e.ang_vel_primary = 0.0f;
+                } else if (e.anim_angle < e.wobbly_min_tilt_x) {
+                    e.anim_angle = e.wobbly_min_tilt_x;
+                    if (e.ang_vel_primary < 0.0f) e.ang_vel_primary = 0.0f;
+                }
+                if (std::abs(e.anim_angle) < 1e-5f && std::abs(e.ang_vel_primary) < 1e-5f) {
+                    e.anim_angle = 0.0f;
+                    e.ang_vel_primary = 0.0f;
+                }
+            } else {
                 e.anim_angle = 0.0f;
                 e.ang_vel_primary = 0.0f;
             }
-            if (std::abs(e.anim_angle_secondary) < 1e-5f && std::abs(e.ang_vel_secondary) < 1e-5f) {
+            if (allow_z) {
+                e.ang_vel_secondary += -kWobblySpringK * e.anim_angle_secondary;
+                e.ang_vel_secondary *= kWobblyAngDamp;
+                e.anim_angle_secondary += e.ang_vel_secondary;
+                if (e.anim_angle_secondary > e.wobbly_max_tilt_z) {
+                    e.anim_angle_secondary = e.wobbly_max_tilt_z;
+                    if (e.ang_vel_secondary > 0.0f) e.ang_vel_secondary = 0.0f;
+                } else if (e.anim_angle_secondary < e.wobbly_min_tilt_z) {
+                    e.anim_angle_secondary = e.wobbly_min_tilt_z;
+                    if (e.ang_vel_secondary < 0.0f) e.ang_vel_secondary = 0.0f;
+                }
+                if (std::abs(e.anim_angle_secondary) < 1e-5f && std::abs(e.ang_vel_secondary) < 1e-5f) {
+                    e.anim_angle_secondary = 0.0f;
+                    e.ang_vel_secondary = 0.0f;
+                }
+            } else {
                 e.anim_angle_secondary = 0.0f;
                 e.ang_vel_secondary = 0.0f;
             }
             break;
+        }
         case DynamicEntityKind::Wavy:
-            e.position.y = e.home_pos.y + std::sin(e.phase * 1.8f) * 14.0f;
-            e.anim_angle = std::cos(e.phase * 1.8f) * 0.10f;
+            // Cloth wave deformation keeps ends pinned (no rigid-body bobbing or tilting).
+            e.position = e.home_pos;
+            e.anim_angle = 0.0f;
             break;
         case DynamicEntityKind::BlockDawg:
             if (e.path_points.size() >= 2) {
@@ -1329,16 +1462,21 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
 }
 
 void DynamicWorld::step_idle() {
-    for (auto& e : entities_) {
+    for (size_t i = 0; i < entities_.size(); ++i) {
+        auto& e = entities_[i];
         if (!e.active) {
             continue;
         }
         step_kinematic_only(e);
+        if (e.kind == DynamicEntityKind::Wavy) {
+            rebuild_wavy_collider(i);
+        }
     }
 }
 
 void DynamicWorld::step_kinematics_pre_physics() {
-    for (auto& e : entities_) {
+    for (size_t i = 0; i < entities_.size(); ++i) {
+        auto& e = entities_[i];
         if (!e.active) {
             continue;
         }
@@ -1348,38 +1486,56 @@ void DynamicWorld::step_kinematics_pre_physics() {
             if (e.cooldown_ticks > 0) {
                 --e.cooldown_ticks;
             }
+            e.prev_phase = e.phase;
             e.phase += kDt;
             continue;
         }
         step_kinematic_only(e);
+        if (e.kind == DynamicEntityKind::Wavy) {
+            rebuild_wavy_collider(i);
+        }
     }
 }
 
 void DynamicWorld::collect_colliders(
     std::vector<hb::physics::DynamicColliderInstance>& out_colliders) const {
-    if (prefab_colliders_.empty()) {
+    if (prefab_colliders_.empty() && wavy_colliders_.empty()) {
         return;
     }
-    for (const auto& e : entities_) {
+    for (size_t i = 0; i < entities_.size(); ++i) {
+        const auto& e = entities_[i];
         if (!e.active || !e.is_walkable_collider) {
             continue;
         }
         if (e.consumed && e.kind == DynamicEntityKind::TimeButton) {
             continue;
         }
-        const auto it = prefab_colliders_.find(to_lower(e.primary_asset));
-        if (it == prefab_colliders_.end() || it->second == nullptr) {
-            continue;
+        const hb::physics::CollisionWorld* cw_ptr = nullptr;
+        if (e.kind == DynamicEntityKind::Wavy) {
+            const auto wit = wavy_colliders_.find(i);
+            if (wit != wavy_colliders_.end() && wit->second != nullptr) {
+                cw_ptr = wit->second.get();
+            }
         }
+        if (cw_ptr == nullptr) {
+            const auto it = prefab_colliders_.find(to_lower(e.primary_asset));
+            if (it == prefab_colliders_.end() || it->second == nullptr) {
+                continue;
+            }
+            cw_ptr = it->second.get();
+        }
+        const bool enable_carry =
+            (e.kind != DynamicEntityKind::Wobbly && e.kind != DynamicEntityKind::Wavy);
         out_colliders.push_back(hb::physics::DynamicColliderInstance{
-            it->second.get(),
+            cw_ptr,
             e.prev_position,
             e.position,
             e.prev_world_rot,
             e.world_rot,
             e.scale,
-            it->second->bounding_radius() * e.scale,
+            cw_ptr->bounding_radius() * e.scale,
             true,
+            enable_carry,
         });
     }
 }
@@ -1846,16 +2002,69 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     const bool inside_y = local_p.y >= e.local_bounds_min.y - 12.0f &&
                                           local_p.y <= e.local_bounds_max.y + ball.radius + 36.0f;
                     if (inside_x && inside_z && inside_y) {
-                        const float half_x =
-                            std::max(120.0f, (e.local_bounds_max.x - e.local_bounds_min.x) * 0.5f);
-                        const float half_z =
-                            std::max(120.0f, (e.local_bounds_max.z - e.local_bounds_min.z) * 0.5f);
-                        const float norm_x =
-                            std::clamp((local_p.x - e.local_floor_center.x) / half_x, -1.0f, 1.0f);
-                        const float norm_z =
-                            std::clamp((local_p.z - e.local_floor_center.z) / half_z, -1.0f, 1.0f);
-                        e.ang_vel_primary += kWobblyTorqueGain * norm_z;     // +Z lever tilts +Z edge down
-                        e.ang_vel_secondary -= kWobblyTorqueGain * norm_x;   // +X lever tilts +X edge down
+                        const bool allow_x = (e.wobbly_max_tilt_x > e.wobbly_min_tilt_x + 1e-6f);
+                        const bool allow_z = (e.wobbly_max_tilt_z > e.wobbly_min_tilt_z + 1e-6f);
+                        // Lever arm relative to true pivot (0, 0, 0)
+                        const float span_x = std::max(
+                            120.0f, std::max(std::abs(e.local_bounds_min.x), std::abs(e.local_bounds_max.x)));
+                        const float span_z = std::max(
+                            120.0f, std::max(std::abs(e.local_bounds_min.z), std::abs(e.local_bounds_max.z)));
+                        const float norm_x = std::clamp(local_p.x / span_x, -1.0f, 1.0f);
+                        const float norm_z = std::clamp(local_p.z / span_z, -1.0f, 1.0f);
+                        if (allow_x) {
+                            e.ang_vel_primary += kWobblyTorqueGain * norm_z;     // +Z lever tilts +Z edge down
+                        }
+                        if (allow_z) {
+                            e.ang_vel_secondary -= kWobblyTorqueGain * norm_x;   // +X lever tilts +X edge down
+                        }
+                        if (ball.on_ground) {
+                            // Responsive downhill acceleration matching active wobbly tilt (don't fight uphill crossing)
+                            const hb::math::Vec3 wobbly_up = e.world_rot.rotate({0.0f, 1.0f, 0.0f});
+                            const float along_downhill = ball.velocity.x * wobbly_up.x + ball.velocity.z * wobbly_up.z;
+                            if (along_downhill >= -0.05f) {
+                                const float prev_horiz_sq =
+                                    ball.velocity.x * ball.velocity.x + ball.velocity.z * ball.velocity.z;
+                                ball.velocity.x += wobbly_up.x * kWobblySlopeAccel;
+                                ball.velocity.z += wobbly_up.z * kWobblySlopeAccel;
+                                const float max_tilt_speed = hb::physics::BallState::kDefaultMaxSpeed * 1.6f;
+                                const float new_horiz_sq =
+                                    ball.velocity.x * ball.velocity.x + ball.velocity.z * ball.velocity.z;
+                                if (new_horiz_sq > max_tilt_speed * max_tilt_speed && new_horiz_sq > prev_horiz_sq) {
+                                    const float cap = std::max(std::sqrt(prev_horiz_sq), max_tilt_speed);
+                                    const float scale = cap / std::sqrt(new_horiz_sq);
+                                    ball.velocity.x *= scale;
+                                    ball.velocity.z *= scale;
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::Wavy: {
+                if (ball_interactable) {
+                    const float min_x = e.has_local_bounds ? e.local_bounds_min.x : -75.0f;
+                    const float max_x = e.has_local_bounds ? e.local_bounds_max.x : 75.0f;
+                    const float min_z = e.has_local_bounds ? e.local_bounds_min.z : -700.0f;
+                    const float max_z = e.has_local_bounds ? e.local_bounds_max.z : 0.0f;
+                    const float top_y = e.has_local_bounds ? e.local_bounds_max.y : 0.0f;
+                    const hb::math::Vec3 local_p = ball.position - e.position;
+                    if (local_p.x >= min_x - ball.radius && local_p.x <= max_x + ball.radius &&
+                        local_p.z >= min_z - ball.radius && local_p.z <= max_z + ball.radius) {
+                        const float curr_dy = eval_wavy_offset_y(local_p.z, e.phase, min_z, max_z);
+                        const float prev_dy = eval_wavy_offset_y(local_p.z, e.prev_phase, min_z, max_z);
+                        const float surface_top_y = e.position.y + top_y + curr_dy;
+                        if (ball.position.y >= surface_top_y - ball.radius * 0.5f &&
+                            ball.position.y <= surface_top_y + ball.radius + 8.0f) {
+                            if (ball.position.y < surface_top_y + ball.radius) {
+                                ball.position.y = surface_top_y + ball.radius;
+                                ball.on_ground = true;
+                            }
+                            const float wave_vy = curr_dy - prev_dy;
+                            if (wave_vy > 0.0f && ball.velocity.y < wave_vy) {
+                                ball.velocity.y = wave_vy;
+                            }
+                        }
                     }
                 }
                 break;
@@ -2108,6 +2317,13 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             render_item.theme_color = race_theme_color_;
             render_item.use_theme_recolor = true;
             render_item.override_texture = race_checker_texture_;
+        }
+        if (e.kind == DynamicEntityKind::Wavy) {
+            const float interp_phase = e.prev_phase + (e.phase - e.prev_phase) * t;
+            const float min_z = e.has_local_bounds ? e.local_bounds_min.z : -700.0f;
+            const float max_z = e.has_local_bounds ? e.local_bounds_max.z : 0.0f;
+            const float inv_len = 1.0f / std::max(1.0f, max_z - min_z);
+            render_item.wave_params = {kWavyAmplitude, interp_phase, max_z, inv_len};
         }
         out_items.push_back(std::move(render_item));
     }
