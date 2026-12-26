@@ -1121,6 +1121,7 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers(const hb::math::Vec3&
                 ov.geom_name = geom_name(tri.geom_index);
                 ov.contact_point = cp;
                 ov.normal = diff.normalized(tri.normal);
+                ov.plane_normal = tri.normal;
                 ov.param_time = tri.param_time;
                 ov.param_vec = tri.param_vec;
                 ov.param_tag = tri.param_tag;
@@ -1159,6 +1160,7 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers_with_dynamics(
         for (auto& ov : local_ovs) {
             ov.contact_point = d.curr_position + d.curr_rotation.rotate(ov.contact_point * d.scale);
             ov.normal = d.curr_rotation.rotate(ov.normal).normalized({0.0f, 1.0f, 0.0f});
+            ov.plane_normal = d.curr_rotation.rotate(ov.plane_normal).normalized({0.0f, 1.0f, 0.0f});
             overlaps.push_back(std::move(ov));
         }
     }
@@ -1217,10 +1219,10 @@ std::optional<hb::math::Vec3> CollisionWorld::find_closest_safespot(
         if (gravity_plane == 0 && (has_x || has_z)) {
             return false;
         }
-        if (gravity_plane == 1 && has_z) {
+        if (gravity_plane == 1 && !has_x) {
             return false;
         }
-        if (gravity_plane == 2 && has_x) {
+        if (gravity_plane == 2 && !has_z) {
             return false;
         }
 

@@ -117,6 +117,7 @@ struct TriggerOverlap {
     std::string geom_name;
     hb::math::Vec3 contact_point{};
     hb::math::Vec3 normal{0.0f, 1.0f, 0.0f};
+    hb::math::Vec3 plane_normal{0.0f, 1.0f, 0.0f};
     int32_t param_time = 0;
     hb::math::Vec3 param_vec{};
     std::string param_tag;

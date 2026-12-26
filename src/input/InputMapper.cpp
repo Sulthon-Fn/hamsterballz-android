@@ -675,21 +675,27 @@ WorldForceInput InputMapper::project_to_world_force(const InputState2D& state,
     }
 
     const hb::math::Vec3 up = gravity_up.normalized({0.0f, 1.0f, 0.0f});
+    // Left-handed screen-up axis so vertical gravity walls (TiltedX / PlaneZ) keep W pointing UP.
+    const hb::math::Vec3 cam_up = cam_forward.cross(cam_right);
 
-    // Project camera right & forward onto the movement plane perpendicular to gravity_up.
+    // Project camera right onto the movement plane perpendicular to gravity_up and construct
+    // an orthonormal screen-aligned basis (right_plane, fwd_plane).
     hb::math::Vec3 right_plane = cam_right - up * cam_right.dot(up);
-    hb::math::Vec3 fwd_plane = cam_forward - up * cam_forward.dot(up);
-
-    if (fwd_plane.length_sq() <= 1e-6f) {
-        // Camera looking straight down along gravity_up: derive forward from right x up.
-        fwd_plane = right_plane.cross(up);
+    hb::math::Vec3 fwd_plane{};
+    if (right_plane.length_sq() > 1e-6f) {
+        right_plane = right_plane.normalized({1.0f, 0.0f, 0.0f});
+        fwd_plane = right_plane.cross(up).normalized({0.0f, 0.0f, 1.0f});
+        if (cam_up.length_sq() > 1e-6f && fwd_plane.dot(cam_up) < -1e-4f) {
+            fwd_plane = -fwd_plane;
+        }
+    } else {
+        fwd_plane = cam_up - up * cam_up.dot(up);
+        if (fwd_plane.length_sq() <= 1e-6f) {
+            fwd_plane = cam_forward - up * cam_forward.dot(up);
+        }
+        fwd_plane = fwd_plane.normalized({0.0f, 0.0f, 1.0f});
+        right_plane = up.cross(fwd_plane).normalized({1.0f, 0.0f, 0.0f});
     }
-    if (right_plane.length_sq() <= 1e-6f) {
-        right_plane = up.cross(fwd_plane);
-    }
-
-    right_plane = right_plane.normalized({1.0f, 0.0f, 0.0f});
-    fwd_plane = fwd_plane.normalized({0.0f, 0.0f, 1.0f});
 
     // Screen-up is move_y = -1 -> move along +fwd_plane; screen-right is move_x = +1 -> +right_plane.
     const hb::math::Vec3 raw_dir = right_plane * state.move_x - fwd_plane * state.move_y;

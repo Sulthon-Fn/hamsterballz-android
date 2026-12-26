@@ -61,7 +61,8 @@ public:
     /** Updates camera target & eye position (call once per fixed physics tick or render frame). */
     void update(const hb::math::Vec3& ball_display_pos,
                 float dt_seconds,
-                const hb::math::Vec3& ball_velocity = {});
+                const hb::math::Vec3& ball_velocity = {},
+                const hb::math::Vec3& gravity_up = {0.0f, 1.0f, 0.0f});
 
     /** Evaluates the CameraLocus cubic spline at parameter t in [0, N-1]. */
     [[nodiscard]] hb::math::Vec3 evaluate_locus_spline(float t) const;
@@ -86,7 +87,9 @@ public:
     [[nodiscard]] FollowMode mode() const { return mode_; }
 
 private:
-    void advance_locus_param(const hb::math::Vec3& target_pos, bool global_init);
+    void advance_locus_param(const hb::math::Vec3& target_pos,
+                             bool global_init,
+                             bool use_3d_dist = false);
     void recompute_eye();
 
     FollowMode mode_ = FollowMode::RaceFollow;

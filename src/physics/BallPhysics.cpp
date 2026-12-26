@@ -193,8 +193,9 @@ void BallPhysics::grow(BallState& ball) {
 void BallPhysics::apply_dizzy_trajectory(BallState& ball,
                                          std::vector<PhysicsEvent>* out_events) {
     // Ball_ApplyTrajectory (0x00403750, SPEC_M2.md §1.7)
-    ball.velocity *= 0.5f;
-    ball.velocity.y *= 1.25f;
+    const hb::math::Vec3 up = ball.up_dir();
+    const float v_up = ball.velocity.dot(up);
+    ball.velocity = (ball.velocity - up * v_up) * 0.5f + up * (v_up * 0.625f);
     ball.impact_count = 100;
     ball.death_pending = true;
     ball.bounce_count = 0;
@@ -239,18 +240,32 @@ void BallPhysics::trigger_shatter(BallState& ball,
 bool BallPhysics::respawn_at_safespot(BallState& ball,
                                       const CollisionWorld& world,
                                       std::vector<PhysicsEvent>* out_events) {
+    if (ball.has_last_valid_safespot &&
+        ball.last_valid_gravity_plane != ball.gravity_plane &&
+        ball.safespot_filter == ball.last_valid_safespot_filter) {
+        ball.gravity_plane = ball.last_valid_gravity_plane;
+    }
     const hb::math::Vec3 query_pos = ball.has_lgp ? ball.last_grounded_pos : ball.position;
     auto spot = world.find_closest_safespot(
         query_pos, ball.radius, ball.safespot_filter, static_cast<int32_t>(ball.gravity_plane));
-    if (ball.has_last_valid_safespot && ball.safespot_filter == ball.last_valid_safespot_filter) {
+    if (ball.has_last_valid_safespot &&
+        ball.safespot_filter == ball.last_valid_safespot_filter &&
+        ball.last_valid_gravity_plane == ball.gravity_plane) {
         const hb::math::Vec3 up = ball.up_dir();
         if (!spot.has_value() ||
             spot->dot(up) < ball.last_valid_safespot.dot(up) - 120.0f) {
             spot = ball.last_valid_safespot;
         }
     }
+    if (!spot.has_value() && ball.has_last_valid_safespot) {
+        ball.gravity_plane = ball.last_valid_gravity_plane;
+        spot = ball.last_valid_safespot;
+    }
     if (!spot.has_value()) {
-        spot = world.find_spawn_position(ball.radius, ball.gravity_dir());
+        spot = world.find_spawn_position(ball.radius, {0.0f, -1.0f, 0.0f});
+        if (spot.has_value()) {
+            ball.gravity_plane = GravityPlane::StandardY;
+        }
     }
     if (!spot.has_value()) {
         return false;
@@ -264,6 +279,7 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.last_valid_safespot = *spot;
     ball.has_last_valid_safespot = true;
     ball.last_valid_safespot_filter = ball.safespot_filter;
+    ball.last_valid_gravity_plane = ball.gravity_plane;
     ball.velocity = {};
     ball.force_accum = {};
     ball.on_ground = true;
@@ -281,6 +297,7 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.low_gravity_ticks = 0;
     ball.launch_cooldown = 0;
     ball.zoop_cooldown = 0;
+    ball.gravity_shift_cooldown = 15;
     ball.is_shrunk = false;
     ball.radius = BallState::kNormalRadius;
     ball.max_speed = BallState::kDefaultMaxSpeed;
@@ -326,6 +343,7 @@ void BallPhysics::process_triggers(BallState& ball,
     const auto overlaps = dynamic_colliders.empty()
         ? world.query_triggers(ball.position, ball.radius)
         : world.query_triggers_with_dynamics(ball.position, ball.radius, dynamic_colliders);
+    bool gravity_shifted_this_tick = false;
     for (const auto& ov : overlaps) {
         // Skip already-consumed E:ACTION<ONCE>TRUE</ONCE> triggers without spamming events.
         if (ov.kind == TriggerKind::Action && ov.param_once &&
@@ -366,9 +384,32 @@ void BallPhysics::process_triggers(BallState& ball,
                 continue;
             }
         }
-        if (ov.kind == TriggerKind::Gravity &&
-            static_cast<int32_t>(ball.gravity_plane) == std::clamp(ov.param_time, 0, 2)) {
-            continue;
+        if (ov.kind == TriggerKind::Gravity) {
+            if (ball.gravity_shift_cooldown > 0 || gravity_shifted_this_tick) {
+                continue;
+            }
+            const GravityPlane target_plane =
+                static_cast<GravityPlane>(std::clamp(ov.param_time, 0, 2));
+            if (ball.gravity_plane == target_plane) {
+                continue;
+            }
+            bool paired = false;
+            for (const auto& other : overlaps) {
+                if (other.kind == TriggerKind::Gravity &&
+                    other.geom_index != ov.geom_index &&
+                    other.plane_normal.dot(ov.plane_normal) < -0.5f) {
+                    paired = true;
+                    break;
+                }
+            }
+            if (paired) {
+                const hb::math::Vec3 disp = ball.position - ball.prev_position;
+                const hb::math::Vec3 move_ref =
+                    (ball.velocity.length_sq() > 1e-6f) ? ball.velocity : disp;
+                if (move_ref.dot(ov.plane_normal) >= -0.02f) {
+                    continue;
+                }
+            }
         }
 
         if (out_events != nullptr) {
@@ -493,6 +534,8 @@ void BallPhysics::process_triggers(BallState& ball,
             case TriggerKind::Gravity:
                 ball.gravity_plane = static_cast<GravityPlane>(std::clamp(ov.param_time, 0, 2));
                 ball.ground_normal = ball.up_dir();
+                ball.gravity_shift_cooldown = 15;
+                gravity_shifted_this_tick = true;
                 break;
 
             case TriggerKind::HelpInertia:
@@ -702,6 +745,9 @@ void BallPhysics::step_fixed(BallState& ball,
     }
     if (ball.zoop_cooldown > 0) {
         --ball.zoop_cooldown;
+    }
+    if (ball.gravity_shift_cooldown > 0) {
+        --ball.gravity_shift_cooldown;
     }
     if (ball.water_timer > 0) {
         --ball.water_timer;
@@ -1081,7 +1127,9 @@ void BallPhysics::step_fixed(BallState& ball,
         if (auto sp = world.find_closest_safespot(
                 ball.position, ball.radius, ball.safespot_filter,
                 static_cast<int32_t>(ball.gravity_plane))) {
-            const bool same_zone = (ball.safespot_filter == ball.last_valid_safespot_filter);
+            const bool same_zone =
+                (ball.safespot_filter == ball.last_valid_safespot_filter &&
+                 ball.gravity_plane == ball.last_valid_gravity_plane);
             const bool huge_drop_without_switch =
                 ball.has_last_valid_safespot && same_zone &&
                 (sp->dot(up) < ball.last_valid_safespot.dot(up) - 180.0f) &&
@@ -1090,6 +1138,7 @@ void BallPhysics::step_fixed(BallState& ball,
                 ball.last_valid_safespot = *sp;
                 ball.has_last_valid_safespot = true;
                 ball.last_valid_safespot_filter = ball.safespot_filter;
+                ball.last_valid_gravity_plane = ball.gravity_plane;
             }
         }
     }

@@ -594,6 +594,222 @@ void test_synthetic_arena_simulation() {
                 "Synthetic stun and circling stars clear after 150 fixed ticks");
 }
 
+std::string locate_level6() {
+    const char* candidates[] = {
+        "assets/Levels/Level6.MESHWORLD",
+        "../assets/Levels/Level6.MESHWORLD",
+        "../../assets/Levels/Level6.MESHWORLD",
+        "originals/installed/extracted/Levels/Level6.MESHWORLD",
+        "../originals/installed/extracted/Levels/Level6.MESHWORLD",
+    };
+    for (const char* p : candidates) {
+        if (std::filesystem::exists(p)) {
+            return p;
+        }
+    }
+    return {};
+}
+
+void add_test_quad(std::vector<hb::physics::CollisionTriangle>& tris,
+                   const hb::math::Vec3& v0,
+                   const hb::math::Vec3& v1,
+                   const hb::math::Vec3& v2,
+                   const hb::math::Vec3& v3,
+                   uint32_t geom_index,
+                   bool trigger_only) {
+    hb::physics::CollisionTriangle t0;
+    t0.v0 = v0;
+    t0.v1 = v1;
+    t0.v2 = v2;
+    t0.geom_index = geom_index;
+    t0.is_trigger_only = trigger_only;
+    tris.push_back(t0);
+
+    hb::physics::CollisionTriangle t1;
+    t1.v0 = v0;
+    t1.v1 = v2;
+    t1.v2 = v3;
+    t1.geom_index = geom_index;
+    t1.is_trigger_only = trigger_only;
+    tris.push_back(t1);
+}
+
+void test_dynamic_gravity_shift() {
+    std::cout << "\n=== Test 3: Dynamic Gravity Shift & Gravity-Relative Physics ===\n";
+
+    std::vector<hb::physics::CollisionTriangle> tris;
+    std::vector<std::string> names = {
+        "FLOOR_Y",                         // 0
+        "WALL_X",                          // 1
+        "WALL_Z",                          // 2
+        "E:GRAVITY<TYPE>X</TYPE>",         // 3 (normal +X)
+        "E:GRAVITY<TYPE>NORMAL</TYPE>",    // 4 (normal -X)
+        "E:GRAVITY<TYPE>Z</TYPE>01",       // 5 (normal -Z)
+        "E:GRAVITY<TYPE>NORMAL</TYPE>01",  // 6 (normal +Z)
+    };
+
+    // StandardY floor at y = 0, normal +Y
+    add_test_quad(tris, {-400, 0, -400}, {-400, 0, 400}, {400, 0, 400}, {400, 0, -400}, 0, false);
+    // Vertical X-wall at x = -200, normal +X (floor for TiltedX gravity (-1, 0, 0))
+    add_test_quad(tris, {-200, -400, -400}, {-200, 400, -400}, {-200, 400, 400}, {-200, -400, 400}, 1, false);
+    // Vertical Z-wall at z = 200, normal -Z (floor for PlaneZ gravity (0, 0, +1))
+    add_test_quad(tris, {-400, -400, 200}, {-400, 400, 200}, {400, 400, 200}, {400, -400, 200}, 2, false);
+
+    // Paired back-to-back X <-> NORMAL trigger plane at x = 0
+    // Moving -X crosses E:GRAVITY<TYPE>X</TYPE> (normal +X) into TiltedX.
+    add_test_quad(tris, {0, -200, -200}, {0, 200, -200}, {0, 200, 200}, {0, -200, 200}, 3, true);
+    add_test_quad(tris, {0, -200, -200}, {0, -200, 200}, {0, 200, 200}, {0, 200, -200}, 4, true);
+
+    // Paired back-to-back Z <-> NORMAL trigger plane at z = 0
+    // Moving +Z crosses E:GRAVITY<TYPE>Z</TYPE>01 (normal -Z) into PlaneZ.
+    add_test_quad(tris, {-200, -200, 0}, {-200, 200, 0}, {200, 200, 0}, {200, -200, 0}, 5, true);
+    add_test_quad(tris, {-200, -200, 0}, {200, -200, 0}, {200, 200, 0}, {-200, 200, 0}, 6, true);
+
+    std::vector<hb::physics::Safespot> safespots = {
+        {"SAFESPOT", {100.0f, 0.0f, 0.0f}},
+        {"SAFESPOT[X]", {-200.0f, 100.0f, 0.0f}},
+        {"SAFESPOT[Z]", {0.0f, 100.0f, 200.0f}},
+    };
+
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(std::move(tris), std::move(safespots), std::move(names));
+
+    // 1. Cross paired X <-> NORMAL plane moving -X -> shifts cleanly to TiltedX and grounds on X-wall
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {40.0f, 26.5f, 0.0f});
+    // Avoid shatter from the synthetic 174-unit 90-degree drop (real Level6 transitions on a curved ramp).
+    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 200);
+    ball.velocity = {-4.0f, 0.0f, 0.0f};
+    ball.gravity_plane = hb::physics::GravityPlane::StandardY;
+    for (int i = 0; i < 120; ++i) {
+        hb::physics::BallPhysics::step_fixed(ball, world);
+    }
+    expect_true(ball.gravity_plane == hb::physics::GravityPlane::TiltedX,
+                "Paired E:GRAVITY X/NORMAL shifts cleanly to TiltedX without overwriting");
+    const hb::math::Vec3 gx = ball.gravity_dir();
+    expect_true(std::abs(gx.x + 1.0f) < 1e-4f && std::abs(gx.y) < 1e-4f && std::abs(gx.z) < 1e-4f,
+                "TiltedX gravity_dir == (-1, 0, 0)");
+    expect_true(ball.on_ground && !ball.needs_respawn &&
+                    std::abs(ball.position.x - (-200.0f + ball.radius)) < 2.0f,
+                "Ball accelerates in -X and grounds on vertical X-wall");
+
+    // 2. Verify InputMapper::project_to_world_force with FollowCamera (135 deg) on TiltedX and PlaneZ
+    hb::camera::FollowCamera cam;
+    cam.set_orbit(hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad);
+    cam.snap_to(ball.position);
+
+    hb::input::InputState2D in_w;
+    in_w.move_y = -1.0f;
+    in_w.analog_strength = 1.0f;
+    in_w.force_scale = 0.12f;
+    in_w.source = hb::input::InputSourceKind::Keyboard;
+
+    hb::input::InputState2D in_d;
+    in_d.move_x = 1.0f;
+    in_d.analog_strength = 1.0f;
+    in_d.force_scale = 0.12f;
+    in_d.source = hb::input::InputSourceKind::Keyboard;
+
+    const auto wf_wx = hb::input::InputMapper::project_to_world_force(
+        in_w, cam.right_vector(), cam.forward_vector(), {1.0f, 0.0f, 0.0f});
+    const auto wf_dx = hb::input::InputMapper::project_to_world_force(
+        in_d, cam.right_vector(), cam.forward_vector(), {1.0f, 0.0f, 0.0f});
+    expect_true(wf_wx.direction.y > 0.95f && std::abs(wf_wx.direction.x) < 1e-4f,
+                "On TiltedX, W drives upward (+Y) on the vertical wall");
+    expect_true(wf_dx.direction.z > 0.95f && std::abs(wf_dx.direction.x) < 1e-4f,
+                "On TiltedX, D drives along +Z on the vertical wall");
+
+    const auto wf_wz = hb::input::InputMapper::project_to_world_force(
+        in_w, cam.right_vector(), cam.forward_vector(), {0.0f, 0.0f, -1.0f});
+    const auto wf_dz = hb::input::InputMapper::project_to_world_force(
+        in_d, cam.right_vector(), cam.forward_vector(), {0.0f, 0.0f, -1.0f});
+    expect_true(wf_wz.direction.y > 0.95f && std::abs(wf_wz.direction.z) < 1e-4f,
+                "On PlaneZ, W drives upward (+Y) on the vertical wall");
+    expect_true(wf_dz.direction.x > 0.95f && std::abs(wf_dz.direction.z) < 1e-4f,
+                "On PlaneZ, D drives along +X on the vertical wall");
+
+    // Drive ball upward on the vertical X-wall with W input
+    const float y_before_climb = ball.position.y;
+    for (int i = 0; i < 60; ++i) {
+        hb::physics::BallPhysics::apply_force_v2(ball, wf_wx.direction, wf_wx.magnitude);
+        hb::physics::BallPhysics::step_fixed(ball, world);
+    }
+    expect_true(ball.on_ground && ball.position.y > y_before_climb + 40.0f,
+                "Ball stays grounded on vertical X-wall and climbs +Y under W input");
+
+    // 3. Respawn while on TiltedX selects SAFESPOT[X] and preserves TiltedX; reset() restores StandardY
+    const bool rx_ok = hb::physics::BallPhysics::respawn_at_safespot(ball, world);
+    expect_true(rx_ok && ball.gravity_plane == hb::physics::GravityPlane::TiltedX &&
+                    std::abs(ball.position.x - (-200.0f + ball.radius)) < 2.0f &&
+                    std::abs(ball.position.y - 100.0f) < 2.0f,
+                "Respawn on TiltedX picks SAFESPOT[X] and preserves TiltedX gravity");
+
+    hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -40.0f});
+    expect_true(ball.gravity_plane == hb::physics::GravityPlane::StandardY &&
+                    ball.gravity_dir().y < -0.99f,
+                "BallPhysics::reset restores StandardY gravity (0, -1, 0)");
+
+    // 4. Cross paired Z <-> NORMAL plane moving +Z -> shifts cleanly to PlaneZ and grounds on Z-wall
+    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 200);
+    ball.velocity = {0.0f, 0.0f, 4.0f};
+    for (int i = 0; i < 120; ++i) {
+        hb::physics::BallPhysics::step_fixed(ball, world);
+    }
+    expect_true(ball.gravity_plane == hb::physics::GravityPlane::PlaneZ,
+                "Paired E:GRAVITY Z/NORMAL shifts cleanly to PlaneZ without overwriting");
+    const hb::math::Vec3 gz = ball.gravity_dir();
+    expect_true(std::abs(gz.z - 1.0f) < 1e-4f && std::abs(gz.x) < 1e-4f && std::abs(gz.y) < 1e-4f,
+                "PlaneZ gravity_dir == (0, 0, +1)");
+    expect_true(ball.on_ground && std::abs(ball.position.z - (200.0f - ball.radius)) < 2.0f,
+                "Ball accelerates in +Z and grounds on vertical Z-wall");
+}
+
+void test_level6_gravity_shifts(const std::string& level6_path) {
+    std::cout << "\n=== Test 4: Real Level6.MESHWORLD (Odd Race) Gravity Shifts ===\n";
+    const auto load_res = hb::core::MeshWorldLoader::load_from_file(level6_path);
+    expect_true(load_res.ok, "Loaded Level6.MESHWORLD");
+    if (!load_res.ok) {
+        return;
+    }
+
+    hb::physics::CollisionWorld world;
+    world.build_from_meshworld(load_res.world);
+
+    // Pair #1 (gi=33/34): E:GRAVITY<TYPE>X</TYPE> / NORMAL around (-1193.6, -393.0, -1640.1), n_X = (0.708, -0.706, 0)
+    {
+        const hb::math::Vec3 c1{-1193.6f, -393.0f, -1640.1f};
+        const hb::math::Vec3 n1{0.708f, -0.706f, 0.0f};
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, c1 + n1 * 45.0f);
+        ball.velocity = -n1 * 4.0f;
+        for (int i = 0; i < 40; ++i) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        expect_true(ball.gravity_plane == hb::physics::GravityPlane::TiltedX,
+                    "Level6 Pair #1 shifts cleanly to TiltedX and stays TiltedX");
+        hb::physics::BallPhysics::reset(ball, c1 + n1 * 45.0f);
+        expect_true(ball.gravity_plane == hb::physics::GravityPlane::StandardY,
+                    "Level6 reset restores StandardY after TiltedX");
+    }
+
+    // Pair #6 (gi=183/184): E:GRAVITY<TYPE>Z</TYPE>01 / NORMAL01 around (-327.4, -792.5, -1726.4), n_Z = (0, -0.852, -0.524)
+    {
+        const hb::math::Vec3 c6{-327.4f, -792.5f, -1726.4f};
+        const hb::math::Vec3 n6{0.0f, -0.852f, -0.524f};
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, c6 + n6 * 45.0f);
+        ball.velocity = -n6 * 4.0f;
+        for (int i = 0; i < 40; ++i) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        expect_true(ball.gravity_plane == hb::physics::GravityPlane::PlaneZ,
+                    "Level6 Pair #6 shifts cleanly to PlaneZ and stays PlaneZ");
+        hb::physics::BallPhysics::reset(ball, c6 + n6 * 45.0f);
+        expect_true(ball.gravity_plane == hb::physics::GravityPlane::StandardY,
+                    "Level6 reset restores StandardY after PlaneZ");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -610,6 +826,7 @@ int main(int argc, char** argv) {
 
     test_input_mapper_and_camera();
     test_synthetic_arena_simulation();
+    test_dynamic_gravity_shift();
 
     if (synthetic_only) {
         std::cout << "\n[SKIP] --synthetic-only specified; skipping external LevelCascade test.\n";
@@ -632,6 +849,14 @@ int main(int argc, char** argv) {
         } else if (explicit_path.empty()) {
             std::cout << "\n[SKIP] LevelCascade.MESHWORLD not present (CI/asset-free mode); "
                          "synthetic physics suite passed.\n";
+        }
+
+        const std::string level6_path = locate_level6();
+        if (!level6_path.empty()) {
+            std::cout << "\nUsing Level6: " << level6_path << "\n";
+            test_level6_gravity_shifts(level6_path);
+        } else {
+            std::cout << "\n[SKIP] Level6.MESHWORLD not present; skipping real-asset gravity test.\n";
         }
     }
 

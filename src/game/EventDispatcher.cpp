@@ -69,7 +69,7 @@ void EventDispatcher::translate(const std::vector<hb::physics::PhysicsEvent>& ph
                         out_events.push_back(GameEvent{GameEvent::Kind::JumpPad, "PIPE JUMP!", 0, pe.position, 1.0f, ""});
                         break;
                     case hb::physics::TriggerKind::Gravity:
-                        out_events.push_back(GameEvent{GameEvent::Kind::SpeedPad, "GRAVITY SHIFT!", 0, pe.position, 1.0f, ""});
+                        out_events.push_back(GameEvent{GameEvent::Kind::SpeedPad, "GRAVITY SHIFT!", 0, pe.position, 1.0f, "Whoosh"});
                         break;
                     case hb::physics::TriggerKind::Trajectory:
                         out_events.push_back(GameEvent{

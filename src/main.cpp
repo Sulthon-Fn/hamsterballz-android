@@ -824,7 +824,7 @@ int main(int argc, char** argv) {
                     s, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
             }
             race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, nullptr, &dynamic_world);
-            follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
+            follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
         }
 
         const float aspect = static_cast<float>(opts.width) / static_cast<float>(opts.height);
@@ -1356,19 +1356,18 @@ int main(int argc, char** argv) {
                 const float up = (keys[SDL_SCANCODE_E] ? 1.0f : 0.0f) - (keys[SDL_SCANCODE_Q] ? 1.0f : 0.0f);
                 free_cam.move(fwd, right, up, frame_dt, keys[SDL_SCANCODE_LSHIFT]);
             } else {
-                const auto wf = hb::input::InputMapper::project_to_world_force(
-                    in_2d, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
-
                 const float clamped_dt = std::clamp(frame_dt, 0.0f, 0.25f);
                 physics_accum += clamped_dt;
                 int steps = 0;
                 std::vector<hb::game::GameEvent> step_events;
                 while (physics_accum >= hb::physics::BallState::kFixedDt &&
                        steps < hb::physics::BallState::kMaxSubstepsPerFrame) {
+                    const auto wf = hb::input::InputMapper::project_to_world_force(
+                        in_2d, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
                     step_events.clear();
                     race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, &step_events, &dynamic_world);
                     audio_engine.process_game_events(step_events);
-                    follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity);
+                    follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
                     physics_accum -= hb::physics::BallState::kFixedDt;
                     ++steps;
                 }

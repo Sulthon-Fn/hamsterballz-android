@@ -106,6 +106,7 @@ struct BallState {
     hb::math::Vec3 last_valid_safespot{0.0f, 0.0f, 0.0f};
     bool has_last_valid_safespot = false;
     std::string last_valid_safespot_filter;
+    GravityPlane last_valid_gravity_plane = GravityPlane::StandardY;
 
     bool sweat_flag = false;            // Ball+0x260 (grip-climbing on steep slopes)
     bool sweat_flash_active = false;    // ToggleTimer.active (+0x268)
@@ -134,6 +135,7 @@ struct BallState {
     int32_t pipebonk_cooldown = 0;      // E:PIPEBONK 10-tick cooldown
     int32_t launch_cooldown = 0;        // E:LAUNCH cannon cooldown (Master Race)
     int32_t zoop_cooldown = 0;          // E:ZOOP cooldown (Neon Race)
+    int32_t gravity_shift_cooldown = 0; // E:GRAVITY transition debounce
     int32_t tarpit_timer = 0;           // ticks trapped in N:TARPIT before shatter
     int32_t death_pending_ticks = 0;    // safety counter for E:LIMIT / E:SAFESWITCH fall
     int32_t airborne_ticks = 0;

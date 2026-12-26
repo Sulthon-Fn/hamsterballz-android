@@ -133,12 +133,24 @@ hb::math::Vec3 FollowCamera::evaluate_locus_spline(float t) const {
     };
 }
 
-void FollowCamera::advance_locus_param(const hb::math::Vec3& target_pos, bool global_init) {
+void FollowCamera::advance_locus_param(const hb::math::Vec3& target_pos,
+                                       bool global_init,
+                                       bool use_3d_dist) {
     if (!has_camera_locus()) {
         return;
     }
 
     const float max_t = static_cast<float>(locus_points_.size() - 1);
+
+    auto dist_sq = [&](const hb::math::Vec3& pt) -> float {
+        const float dx = pt.x - target_pos.x;
+        const float dz = pt.z - target_pos.z;
+        if (use_3d_dist) {
+            const float dy = pt.y - target_pos.y;
+            return dx * dx + dy * dy + dz * dz;
+        }
+        return dx * dx + dz * dz;
+    };
 
     if (global_init) {
         // Coarse global search across the entire spline on first frame (Gear_AdvanceAlongPath init)
@@ -148,9 +160,7 @@ void FollowCamera::advance_locus_param(const hb::math::Vec3& target_pos, bool gl
         for (int i = 0; i <= samples; ++i) {
             const float cand_t = (max_t * static_cast<float>(i)) / static_cast<float>(samples);
             const hb::math::Vec3 pt = evaluate_locus_spline(cand_t);
-            const float dx = pt.x - target_pos.x;
-            const float dz = pt.z - target_pos.z;
-            const float d2 = dx * dx + dz * dz;
+            const float d2 = dist_sq(pt);
             if (d2 < best_d2) {
                 best_d2 = d2;
                 best_t = cand_t;
@@ -165,13 +175,11 @@ void FollowCamera::advance_locus_param(const hb::math::Vec3& target_pos, bool gl
     for (int it = 0; it < iters; ++it) {
         const hb::math::Vec3 cur_pt = evaluate_locus_spline(locus_param_);
         float best_t = locus_param_;
-        float best_d2 = (cur_pt.x - target_pos.x) * (cur_pt.x - target_pos.x) +
-                        (cur_pt.z - target_pos.z) * (cur_pt.z - target_pos.z);
+        float best_d2 = dist_sq(cur_pt);
         for (float off : kOffsets) {
             const float cand_t = std::clamp(locus_param_ + off, 0.0f, max_t);
             const hb::math::Vec3 pt = evaluate_locus_spline(cand_t);
-            const float d2 = (pt.x - target_pos.x) * (pt.x - target_pos.x) +
-                             (pt.z - target_pos.z) * (pt.z - target_pos.z);
+            const float d2 = dist_sq(pt);
             if (d2 < best_d2) {
                 best_d2 = d2;
                 best_t = cand_t;
@@ -186,7 +194,8 @@ void FollowCamera::advance_locus_param(const hb::math::Vec3& target_pos, bool gl
 
 void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
                           float dt_seconds,
-                          const hb::math::Vec3& ball_velocity) {
+                          const hb::math::Vec3& ball_velocity,
+                          const hb::math::Vec3& gravity_up) {
     if (mode_ == FollowMode::ArenaFixed) {
         recompute_eye();
         return;
@@ -211,9 +220,11 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
         base_target_ = ball_display_pos + lag * (kMaxLagDistance / lag_dist);
     }
 
-    // 2. Light velocity look-ahead on XZ plane
-    const hb::math::Vec3 vel_xz{ball_velocity.x, 0.0f, ball_velocity.z};
-    hb::math::Vec3 desired_la = vel_xz * kLookAheadScale;
+    // 2. Light velocity look-ahead on the active gravity plane
+    const hb::math::Vec3 up = gravity_up.normalized({0.0f, 1.0f, 0.0f});
+    const bool tilted = (up.y < 0.9f);
+    const hb::math::Vec3 vel_plane = ball_velocity - up * ball_velocity.dot(up);
+    hb::math::Vec3 desired_la = vel_plane * kLookAheadScale;
     const float la_dist = desired_la.length();
     if (la_dist > kMaxLookAhead) {
         desired_la = desired_la * (kMaxLookAhead / la_dist);
@@ -224,11 +235,17 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
     // 3. Gentle, capped CameraLocus spline bias (relaxed when turning/moving fast)
     hb::math::Vec3 desired_offset{};
     if (has_camera_locus()) {
-        advance_locus_param(ball_display_pos, !locus_initialized_);
+        advance_locus_param(ball_display_pos, !locus_initialized_, tilted);
         locus_initialized_ = true;
 
         const hb::math::Vec3 rail_pt = evaluate_locus_spline(locus_param_);
-        hb::math::Vec3 to_rail{rail_pt.x - ball_display_pos.x, 0.0f, rail_pt.z - ball_display_pos.z};
+        hb::math::Vec3 to_rail{};
+        if (tilted) {
+            const hb::math::Vec3 delta = rail_pt - ball_display_pos;
+            to_rail = delta - up * delta.dot(up);
+        } else {
+            to_rail = {rail_pt.x - ball_display_pos.x, 0.0f, rail_pt.z - ball_display_pos.z};
+        }
         const float dist = to_rail.length();
         if (dist > kPathMaxOffset) {
             to_rail = to_rail * (kPathMaxOffset / dist);
@@ -238,8 +255,8 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
         if (bias_dist > kMaxRailBias) {
             desired_offset = desired_offset * (kMaxRailBias / bias_dist);
         }
-        const float speed_xz = vel_xz.length();
-        const float turn_relax = 1.0f / (1.0f + speed_xz * 0.25f);
+        const float speed_plane = vel_plane.length();
+        const float turn_relax = 1.0f / (1.0f + speed_plane * 0.25f);
         desired_offset *= turn_relax;
     }
 
