@@ -138,10 +138,10 @@ void test_input_mapper_and_camera() {
     expect_true(std::abs(wf.direction.y) < 1e-4f && wf.direction.z > 0.99f && wf.magnitude > 0.05f,
                 "InputMapper projects screen-up onto horizontal XZ plane");
 
-    // RaceData.xml <CAM> lookup
+    // Authentic Hamsterball.exe orbital camera angle (Board_ctor +0x29BC = 135 deg)
     expect_true(std::abs(hb::camera::FollowCamera::lookup_race_cam_angle("LevelCascade.MESHWORLD") -
-                         0.64f) < 1e-4f,
-                "FollowCamera <CAM> lookup matches LevelCascade = 0.64 rad");
+                         hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad) < 1e-4f,
+                "FollowCamera orbit lookup matches authentic 135 deg (3*pi/4 rad)");
 }
 
 void test_level_cascade_simulation(const std::string& level_path) {

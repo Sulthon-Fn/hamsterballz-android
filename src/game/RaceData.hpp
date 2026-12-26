@@ -38,6 +38,12 @@ struct RaceDefinition {
     float gold_sec = 15.0f;
     float silver_sec = 25.0f;
     float bronze_sec = 40.0f;
+    /**
+     * Raw <CAM> float parsed from RaceData.xml. In Hamsterball.exe (LoadRaceData 0x0040A120 /
+     * Level_InitScene 0x0040B090) this is stored at board+0x299C ("CamStart") as the initial
+     * CameraLocus spline parameter t, NOT the orbital camera yaw angle (which is fixed at
+     * 135 deg in Board_ctor +0x29BC — see FollowCamera::kDefaultRaceOrbitAngleRad).
+     */
     float cam_angle_rad = 0.0f;
 
     /** Time pool converted to fixed 100 Hz ticks (100 ticks = 1.0 s). */

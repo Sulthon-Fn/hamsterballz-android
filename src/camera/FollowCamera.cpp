@@ -28,43 +28,14 @@ float catmull_rom(float p0, float p1, float p2, float p3, float u) {
 }  // namespace
 
 float FollowCamera::lookup_race_cam_angle(const std::string& level_filename) {
+    // Board_ctor (0x00419030) initializes board+0x29BC to 135.0 deg (0x43070000) for ALL races.
+    // Note: RaceData.xml <CAM> is stored at board+0x299C ("CamStart") for the initial CameraLocus
+    // spline parameter (Level_InitScene 0x0040B090), NOT the orbital camera yaw angle.
     const std::string low = to_lower(level_filename);
-    // Exact values verified from originals/installed/extracted/RaceData.xml (SPEC_M2.md §4.3)
-    if (low.find("level1") != std::string::npos || low.find("beginner") != std::string::npos ||
-        low.find("warmup") != std::string::npos) {
-        return 2.57f;
+    if (low.find("arena") != std::string::npos) {
+        return kArenaOrbitAngleRad;
     }
-    if (low.find("cascade") != std::string::npos || low.find("level2") != std::string::npos) {
-        return 0.64f;
-    }
-    if (low.find("intermediate") != std::string::npos || low.find("level3") != std::string::npos) {
-        return 0.0f;
-    }
-    if (low.find("dizzy") != std::string::npos) {
-        return 0.88f;
-    }
-    if (low.find("tower") != std::string::npos || low.find("level4") != std::string::npos) {
-        return 0.03f;
-    }
-    if (low.find("uprace") != std::string::npos || low.find("levelup") != std::string::npos) {
-        return 0.33f;
-    }
-    if (low.find("odd") != std::string::npos || low.find("level6") != std::string::npos) {
-        return 1.28f;
-    }
-    if (low.find("toob") != std::string::npos) {
-        return 0.13f;
-    }
-    if (low.find("glass") != std::string::npos) {
-        return 0.71f;
-    }
-    if (low.find("sky") != std::string::npos) {
-        return 0.44f;
-    }
-    if (low.find("impossible") != std::string::npos) {
-        return 0.50f;
-    }
-    return 0.64f;
+    return kDefaultRaceOrbitAngleRad;
 }
 
 void FollowCamera::configure_for_world(const hb::core::MeshWorld& world,
@@ -87,7 +58,7 @@ void FollowCamera::configure_for_world(const hb::core::MeshWorld& world,
     for (const auto& rp : world.ref_points) {
         if (to_lower(rp.name).find("cameralookat") != std::string::npos) {
             mode_ = FollowMode::ArenaFixed;
-            orbit_angle_ = 45.0f * hb::math::kDegToRad;
+            orbit_angle_ = kArenaOrbitAngleRad;
             orbit_dist_ = kArenaOrbitDist;
             target_ = hb::math::Vec3(rp.position);
             recompute_eye();
@@ -294,10 +265,10 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
 }
 
 void FollowCamera::recompute_eye() {
-    // Scene_SetCamera (0x00419FA0) Mode 5: orbit_dir = normalize(cos(angle), 0.9, sin(angle))
+    // Scene_SetCamera (0x00419FA0) Mode 5: orbit_dir = normalize(sin(angle), 0.9, cos(angle))
     const hb::math::Vec3 orbit_dir =
-        hb::math::Vec3{std::cos(orbit_angle_), tilt_y_, std::sin(orbit_angle_)}.normalized(
-            {0.0f, 0.7071f, 0.7071f});
+        hb::math::Vec3{std::sin(orbit_angle_), tilt_y_, std::cos(orbit_angle_)}.normalized(
+            {0.7071f, 0.7071f, -0.7071f});
     eye_ = target_ + orbit_dir * orbit_dist_;
 }
 

@@ -50,7 +50,7 @@ struct AppOptions {
     int height = 720;
     bool use_free_camera = false;
     bool override_orbit_angle = false;
-    float orbit_angle = 0.64f;
+    float orbit_angle = hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad;
     bool override_orbit_dist = false;
     float orbit_dist = 420.0f;
     int sim_ticks = 60;
@@ -606,8 +606,6 @@ int main(int argc, char** argv) {
             const float ang = opts.override_orbit_angle ? opts.orbit_angle : follow_cam.orbit_angle();
             const float dist = opts.override_orbit_dist ? opts.orbit_dist : follow_cam.orbit_distance();
             follow_cam.set_orbit(ang, dist);
-        } else {
-            follow_cam.set_orbit(race.cam_angle_rad, follow_cam.orbit_distance());
         }
         follow_cam.snap_to(ball.display_pos);
         free_cam.look_at(follow_cam.eye(), follow_cam.target());

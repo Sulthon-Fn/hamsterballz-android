@@ -17,14 +17,17 @@ enum class FollowMode : uint8_t {
  * Hamsterball High-Isometric FollowCamera (Scene_SetCamera 0x00419FA0, SPEC_M2.md §4).
  *
  * Features:
- * - High isometric orbital placement: orbit_dir = normalize(cos(angle), 0.9, sin(angle))
- * - Per-race <CAM> angles from RaceData.xml (e.g. LevelCascade = 0.64 rad)
+ * - High isometric orbital placement: orbit_dir = normalize(sin(angle), 0.9, cos(angle))
+ * - Authentic default race orbit angle: 135 deg (3*pi/4 rad, Board_ctor 0x00419030 +0x29BC)
+ * - Arena orbit angle: 45 deg (CameraLookAt 0x00413280)
  * - CameraLocus cubic spline path rail (Spline_EvalCubic + 8-sample gradient descent,
  *   0.95 damping, 700-unit max offset clamp)
  * - Camera shake & instant snap on spawn/respawn
  */
 class FollowCamera {
 public:
+    static constexpr float kDefaultRaceOrbitAngleRad = 135.0f * hb::math::kDegToRad;  // Board_ctor +0x29BC (0x43070000)
+    static constexpr float kArenaOrbitAngleRad = 45.0f * hb::math::kDegToRad;         // CameraLookAt (0x42340000)
     static constexpr float kDefaultTiltY = 0.9f;           // Scene_SetCamera (0x419FA0)
     static constexpr float kRaceOrbitDist = 480.0f;        // Typical race follow distance
     static constexpr float kArenaOrbitDist = 800.0f;       // CameraLookAt (0x413280)
@@ -63,7 +66,7 @@ public:
     /** Evaluates the CameraLocus cubic spline at parameter t in [0, N-1]. */
     [[nodiscard]] hb::math::Vec3 evaluate_locus_spline(float t) const;
 
-    /** Looks up RaceData.xml <CAM> angle (in radians) from level filename (e.g. "LevelCascade"). */
+    /** Returns authentic orbital camera angle (radians): 135 deg for races, 45 deg for arenas. */
     [[nodiscard]] static float lookup_race_cam_angle(const std::string& level_filename);
 
     [[nodiscard]] hb::math::Mat4 view_matrix() const;
@@ -87,7 +90,7 @@ private:
     void recompute_eye();
 
     FollowMode mode_ = FollowMode::RaceFollow;
-    float orbit_angle_ = 0.64f;
+    float orbit_angle_ = kDefaultRaceOrbitAngleRad;
     float orbit_dist_ = kRaceOrbitDist;
     float tilt_y_ = kDefaultTiltY;
 

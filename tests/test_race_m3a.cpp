@@ -419,8 +419,8 @@ void test_orientation_and_follow_camera() {
                     std::string("Sphere roll aligns physically with motion along ") + names[i]);
     }
 
-    // 2. Pressing 'D' (move_x = +1) relative to FollowCamera on Level1 (2.57 rad) and Cascade (0.64 rad)
-    const float angles[2] = {2.57f, 0.64f};
+    // 2. Pressing 'D' (move_x = +1) relative to FollowCamera on authentic 135 deg and alternate angles
+    const float angles[3] = {hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad, 2.57f, 0.64f};
     for (float ang : angles) {
         hb::camera::FollowCamera cam;
         cam.set_orbit(ang, hb::camera::FollowCamera::kRaceOrbitDist);
@@ -443,6 +443,72 @@ void test_orientation_and_follow_camera() {
         expect_true(align > 0.95f,
                     "Pressing 'D' keeps hamster facing forward (orbit=" + std::to_string(ang) +
                         ", dot=" + std::to_string(align) + ")");
+    }
+
+    // 2b. Batch 1 verification: authentic 135 deg orbit & input sync for Race 4 (Dizzy) & Race 6 (Up)
+    {
+        const auto catalog = hb::game::RaceCatalog::built_in_defaults();
+        const hb::math::Vec3 expected_fwd_xz = hb::math::Vec3{-0.70710678f, 0.0f, 0.70710678f};
+        const hb::math::Vec3 expected_right = hb::math::Vec3{0.70710678f, 0.0f, 0.70710678f};
+        const char* targets[2] = {"DIZZYRACE", "UPRACE"};
+        for (const char* tag : targets) {
+            const auto* race = catalog.find_by_tag(tag);
+            expect_true(race != nullptr, std::string("RaceData catalog contains ") + tag);
+            if (race == nullptr) {
+                continue;
+            }
+            hb::core::MeshWorld empty_mw;
+            hb::camera::FollowCamera cam;
+            cam.configure_for_world(empty_mw, race->level_file);
+            cam.snap_to({0.0f, 0.0f, 0.0f});
+
+            const float ang_diff =
+                std::abs(cam.orbit_angle() - hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad);
+            expect_true(ang_diff < 1e-4f,
+                        std::string(tag) + " uses authentic 135 deg orbit (not <CAM> CamStart)");
+
+            const hb::math::Vec3 fwd_xz =
+                hb::math::Vec3{cam.forward_vector().x, 0.0f, cam.forward_vector().z}.normalized();
+            const hb::math::Vec3 right = cam.right_vector();
+            expect_true(fwd_xz.dot(expected_fwd_xz) > 0.999f,
+                        std::string(tag) + " forward XZ aligns with (-0.7071, 0, +0.7071)");
+            expect_true(right.dot(expected_right) > 0.999f,
+                        std::string(tag) + " right vector aligns with (+0.7071, 0, +0.7071)");
+            expect_true(std::abs(cam.forward_vector().dot(right)) < 1e-4f,
+                        std::string(tag) + " forward and right vectors are orthogonal");
+
+            // Keyboard W/D and virtual analog (0,-1)/(+1,0) must match cam forward/right
+            hb::input::InputMapper kb;
+            kb.set_keyboard_directions(true, false, false, false);  // W
+            const auto kb_w = hb::input::InputMapper::project_to_world_force(
+                kb.sample(), right, cam.forward_vector(), {0.0f, 1.0f, 0.0f});
+            kb.set_keyboard_directions(false, false, false, true);  // D
+            const auto kb_d = hb::input::InputMapper::project_to_world_force(
+                kb.sample(), right, cam.forward_vector(), {0.0f, 1.0f, 0.0f});
+
+            hb::input::InputState2D analog_w;
+            analog_w.move_x = 0.0f;
+            analog_w.move_y = -1.0f;
+            analog_w.analog_strength = 1.0f;
+            analog_w.source = hb::input::InputSourceKind::VirtualAnalog;
+            const auto touch_w = hb::input::InputMapper::project_to_world_force(
+                analog_w, right, cam.forward_vector(), {0.0f, 1.0f, 0.0f});
+
+            hb::input::InputState2D analog_d;
+            analog_d.move_x = 1.0f;
+            analog_d.move_y = 0.0f;
+            analog_d.analog_strength = 1.0f;
+            analog_d.source = hb::input::InputSourceKind::VirtualAnalog;
+            const auto touch_d = hb::input::InputMapper::project_to_world_force(
+                analog_d, right, cam.forward_vector(), {0.0f, 1.0f, 0.0f});
+
+            expect_true(kb_w.direction.dot(fwd_xz) > 0.999f &&
+                            touch_w.direction.dot(fwd_xz) > 0.999f,
+                        std::string(tag) + " W and analog-up map to camera forward XZ");
+            expect_true(kb_d.direction.dot(right) > 0.999f &&
+                            touch_d.direction.dot(right) > 0.999f,
+                        std::string(tag) + " D and analog-right map to camera right");
+        }
     }
 
     // 3. High-speed descent airborne bounce must NOT collapse cam_follow_factor
