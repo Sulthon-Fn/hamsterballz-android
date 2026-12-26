@@ -120,6 +120,7 @@ void TextureCache::detect_anisotropy() {
         return;
     }
     GLfloat max_val = 1.0f;
+    while (gl_->GetError() != GL_NO_ERROR) {}
     gl_->GetFloatv(kGlMaxTextureMaxAnisotropyExt, &max_val);
     if (gl_->GetError() != GL_NO_ERROR) {
         max_anisotropy_ = 1.0f;

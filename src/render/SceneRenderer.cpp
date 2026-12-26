@@ -34,7 +34,7 @@ out vec2 vUV;
 void main() {
     vec4 worldPos = uModel * vec4(aPos, 1.0);
     vWorldPos = worldPos.xyz;
-    vNormal = normalize(mat3(uModel) * aNormal);
+    vNormal = mat3(uModel) * aNormal;
     vUV = aUV;
     gl_Position = uViewProj * worldPos;
 }
@@ -79,12 +79,16 @@ void main() {
         if (r2 >= 1.0) {
             discard;
         }
-        float falloff = exp(-r2 * 3.8) * (1.0 - r2);
-        FragColor = vec4(0.03, 0.04, 0.07, clamp(falloff * uAlphaMult, 0.0, 0.78));
+        float r = sqrt(r2);
+        float core = exp(-r2 * 2.2) * (1.0 - r2);
+        float penumbra = smoothstep(1.0, 0.25, r);
+        float falloff = mix(core, penumbra, 0.45);
+        FragColor = vec4(0.02, 0.03, 0.05, clamp(falloff * uAlphaMult, 0.0, 0.82));
         return;
     }
 
-    vec3 N = normalize(vNormal);
+    float nLen2 = dot(vNormal, vNormal);
+    vec3 N = (nLen2 > 1e-8) ? (vNormal * inversesqrt(nLen2)) : vec3(0.0, 1.0, 0.0);
     if (uShaderMode == 1) {
         FragColor = vec4(N * 0.5 + 0.5, 1.0);
         return;
@@ -106,8 +110,12 @@ void main() {
     }
 
     vec3 L = normalize(uLightDir);
-    vec3 V = normalize(uCameraPos - vWorldPos);
-    vec3 H = normalize(L + V);
+    vec3 vRaw = uCameraPos - vWorldPos;
+    float vLen2 = dot(vRaw, vRaw);
+    vec3 V = (vLen2 > 1e-8) ? (vRaw * inversesqrt(vLen2)) : vec3(0.0, 1.0, 0.0);
+    vec3 hRaw = L + V;
+    float hLen2 = dot(hRaw, hRaw);
+    vec3 H = (hLen2 > 1e-8) ? (hRaw * inversesqrt(hLen2)) : N;
     float ndotl = max(dot(N, L), 0.0);
 
     // Subtle opposite rim/fill light so shadowed track faces keep clear 3D form.
@@ -442,7 +450,11 @@ void SceneRenderer::draw_blob_shadow(const BlobShadow& shadow) const {
         : hb::math::Vec3{1.0f, 0.0f, 0.0f};
     const hb::math::Vec3 tangent = ref.cross(up).normalized({1.0f, 0.0f, 0.0f});
     const hb::math::Vec3 bitangent = up.cross(tangent).normalized({0.0f, 0.0f, 1.0f});
-    const hb::math::Vec3 pos = shadow.position + up * 0.65f;
+    const hb::math::Vec3 anti_light = -light_dir_;
+    const hb::math::Vec3 light_proj = (anti_light - up * anti_light.dot(up));
+    const hb::math::Vec3 shadow_shift =
+        (light_proj.length_sq() > 1e-4f) ? (light_proj.normalized() * 4.5f) : hb::math::Vec3{};
+    const hb::math::Vec3 pos = shadow.position + shadow_shift + up * 0.65f;
 
     hb::math::Mat4 model = hb::math::Mat4::identity();
     model.at(0, 0) = tangent.x * shadow.radius;
@@ -919,12 +931,7 @@ void SceneRenderer::render(const CameraView& camera,
         gl_.DepthMask(GL_TRUE);
     }
 
-    // Pass 2.5: Soft raycasted blob shadow beneath the player ball
-    if (draw_filled && shadow != nullptr && shadow->valid && settings.mode == RenderMode::TexturedLit) {
-        draw_blob_shadow(*shadow);
-    }
-
-    // Pass 3: Opaque .MESH actors (e.g. Hamster-Waiting.MESH inside the ball)
+    // Pass 3a: Opaque dynamic world entities (platforms, bridges, gears, etc.)
     if (draw_filled) {
         gl_.Disable(GL_BLEND);
         gl_.DepthMask(GL_TRUE);
@@ -934,7 +941,28 @@ void SceneRenderer::render(const CameraView& camera,
             gl_.CullFace(GL_BACK);
         }
         for (const auto& inst : instances) {
-            if (!inst.translucent_glass && inst.alpha_multiplier >= 0.99f) {
+            if (!inst.translucent_glass && inst.alpha_multiplier >= 0.99f && !inst.is_player_actor) {
+                draw_mesh_instance(inst, fill_shader_mode);
+            }
+        }
+    }
+
+    // Pass 3.5: Soft raycasted blob shadow beneath the player ball (draws onto static & dynamic floors)
+    if (draw_filled && shadow != nullptr && shadow->valid && settings.mode == RenderMode::TexturedLit) {
+        draw_blob_shadow(*shadow);
+    }
+
+    // Pass 3b: Opaque player actor meshes (e.g. Hamster-Waiting.MESH inside the ball)
+    if (draw_filled) {
+        gl_.Disable(GL_BLEND);
+        gl_.DepthMask(GL_TRUE);
+        if (settings.backface_culling) {
+            gl_.Enable(GL_CULL_FACE);
+            gl_.FrontFace(front_face);
+            gl_.CullFace(GL_BACK);
+        }
+        for (const auto& inst : instances) {
+            if (!inst.translucent_glass && inst.alpha_multiplier >= 0.99f && inst.is_player_actor) {
                 draw_mesh_instance(inst, fill_shader_mode);
             }
         }

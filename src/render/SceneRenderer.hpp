@@ -56,6 +56,8 @@ struct MeshInstance {
     float alpha_multiplier = 1.0f;
     /** Enables translucent glass pass (depth write OFF, back-then-front faces, subtle Fresnel rim). */
     bool translucent_glass = false;
+    /** Marks opaque player actor (e.g. hamster) so blob shadow draws on dynamic platforms beneath it. */
+    bool is_player_actor = false;
 };
 
 /** Soft contact blob shadow projected onto the surface beneath the player ball. */

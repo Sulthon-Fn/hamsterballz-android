@@ -388,7 +388,7 @@ int main(int argc, char** argv) {
 #else
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_OPENGL | (offscreen_mode ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
-    SDL_Window* window = SDL_CreateWindow("Hamsterball Native Port (M3A)",
+    SDL_Window* window = SDL_CreateWindow("Hamsterball Native Port",
                                           opts.width, opts.height, win_flags);
 #endif
     if (window == nullptr) {
@@ -673,6 +673,7 @@ int main(int argc, char** argv) {
                     item.model_matrix,
                     item.alpha,
                     item.translucent,
+                    false,
                 });
             }
         }
@@ -709,6 +710,7 @@ int main(int argc, char** argv) {
                 ball.hamster_model_matrix(interp_alpha),
                 ball.alpha,
                 false,
+                true,
             });
         }
         if ((ball.impact_count > 0 || ball.show_stars) && gpu_dizzy_halo.valid()) {
@@ -717,6 +719,7 @@ int main(int argc, char** argv) {
                 ball.dizzy_halo_model_matrix(interp_alpha),
                 0.92f * std::max(ball.alpha, 0.35f),
                 true,
+                false,
             });
         }
         if (ball.shatter_fx_ticks > 0) {
@@ -727,6 +730,7 @@ int main(int argc, char** argv) {
                     ball.shatter_half_model_matrix(0),
                     sh_alpha,
                     true,
+                    false,
                 });
             }
             if (gpu_sphere_break2.valid()) {
@@ -735,6 +739,7 @@ int main(int argc, char** argv) {
                     ball.shatter_half_model_matrix(1),
                     sh_alpha,
                     true,
+                    false,
                 });
             }
         }
@@ -744,6 +749,7 @@ int main(int argc, char** argv) {
                 ball.sphere_model_matrix(interp_alpha),
                 0.42f * ball.alpha,
                 true,
+                false,
             });
         }
         if (ball.in_tarpit && gpu_sphere_tar.valid()) {
@@ -752,6 +758,7 @@ int main(int argc, char** argv) {
                 ball.sphere_model_matrix(interp_alpha),
                 0.85f * ball.alpha,
                 true,
+                false,
             });
         }
         if (gpu_rb_glare.valid()) {
@@ -760,6 +767,7 @@ int main(int argc, char** argv) {
                 ball.sphere_model_matrix(interp_alpha),
                 0.22f * ball.alpha,
                 true,
+                false,
             });
         }
         return instances;
@@ -789,8 +797,8 @@ int main(int argc, char** argv) {
         sh.valid = true;
         sh.position = hit->point;
         sh.normal = hit->normal;
-        sh.radius = ball.radius * (1.08f + (1.0f - fade) * 0.55f);
-        sh.opacity = 0.58f * fade * ball.alpha;
+        sh.radius = ball.radius * (1.48f + (1.0f - fade) * 0.45f);
+        sh.opacity = 0.74f * fade * ball.alpha;
         return sh;
     };
 
@@ -1083,7 +1091,7 @@ int main(int argc, char** argv) {
                         handle_menu_action(hb::game::MenuAction::StartSelectedRace);
                         continue;
                     }
-                    if (ev.key.scancode == SDL_SCANCODE_ESCAPE) {
+                    if (ev.key.scancode == SDL_SCANCODE_ESCAPE || ev.key.scancode == SDL_SCANCODE_AC_BACK) {
                         running = false;
                         break;
                     }
