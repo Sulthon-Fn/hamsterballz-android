@@ -233,6 +233,67 @@ bool is_ignored_marker(std::string_view upper_name) {
     return false;
 }
 
+std::optional<float> find_static_floor_y_in_meshworld(const hb::core::MeshWorld& world,
+                                                      float x,
+                                                      float y_hint,
+                                                      float z) {
+    bool found = false;
+    float best_y = -1e9f;
+    constexpr float kEps = 1e-3f;
+    for (const auto& g : world.geoms) {
+        if (g.flags.no_render || g.flags.no_collide || g.flags.is_decal) {
+            continue;
+        }
+        const auto& idx = g.indices;
+        for (size_t i = 0; i + 2 < idx.size(); i += 3) {
+            const auto& v0 = world.vertices[idx[i]];
+            const auto& v1 = world.vertices[idx[i + 1]];
+            const auto& v2 = world.vertices[idx[i + 2]];
+
+            // Geometric normal (match CollisionWorld winding convention)
+            const float e1x = v1.x - v0.x, e1y = v1.y - v0.y, e1z = v1.z - v0.z;
+            const float e2x = v2.x - v0.x, e2y = v2.y - v0.y, e2z = v2.z - v0.z;
+            const float nx = e1y * e2z - e1z * e2y;
+            const float ny = e1z * e2x - e1x * e2z;
+            const float nz = e1x * e2y - e1y * e2x;
+            const float nlen_sq = nx * nx + ny * ny + nz * nz;
+            if (nlen_sq < 1e-8f) {
+                continue;
+            }
+            if (std::abs(ny) <= 0.5f * std::sqrt(nlen_sq)) {
+                continue;
+            }
+
+            // 2D barycentric check in XZ plane
+            const float d00 = (v1.x - v0.x) * (v1.x - v0.x) + (v1.z - v0.z) * (v1.z - v0.z);
+            const float d01 = (v1.x - v0.x) * (v2.x - v0.x) + (v1.z - v0.z) * (v2.z - v0.z);
+            const float d11 = (v2.x - v0.x) * (v2.x - v0.x) + (v2.z - v0.z) * (v2.z - v0.z);
+            const float denom = d00 * d11 - d01 * d01;
+            if (std::abs(denom) < 1e-6f) {
+                continue;
+            }
+            const float dx = x - v0.x;
+            const float dz = z - v0.z;
+            const float d20 = dx * (v1.x - v0.x) + dz * (v1.z - v0.z);
+            const float d21 = dx * (v2.x - v0.x) + dz * (v2.z - v0.z);
+            const float inv_denom = 1.0f / denom;
+            const float v = (d11 * d20 - d01 * d21) * inv_denom;
+            const float w = (d00 * d21 - d01 * d20) * inv_denom;
+            const float u = 1.0f - v - w;
+            if (u >= -kEps && v >= -kEps && w >= -kEps) {
+                const float tri_y = u * v0.y + v * v1.y + w * v2.y;
+                if (tri_y >= y_hint - 120.0f && tri_y <= y_hint + 120.0f) {
+                    if (!found || tri_y > best_y) {
+                        found = true;
+                        best_y = tri_y;
+                    }
+                }
+            }
+        }
+    }
+    return found ? std::optional<float>(best_y) : std::nullopt;
+}
+
 void push_event(std::vector<GameEvent>* out_events,
                 GameEvent::Kind kind,
                 std::string message,
@@ -274,10 +335,121 @@ void DynamicWorld::clear() {
     entities_.clear();
     prefab_colliders_.clear();
     wavy_colliders_.clear();
+    reset_pokey_scheduler();
+}
+
+void DynamicWorld::set_pokey_seed(uint32_t seed) noexcept {
+    pokey_rng_seed_ = (seed != 0u) ? seed : 0x51A79EEDu;
+    pokey_rng_state_ = pokey_rng_seed_;
+}
+
+uint32_t DynamicWorld::next_pokey_rand() noexcept {
+    uint32_t x = (pokey_rng_state_ != 0u) ? pokey_rng_state_ : 0x51A79EEDu;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    pokey_rng_state_ = x;
+    return x;
+}
+
+void DynamicWorld::reset_pokey_scheduler() noexcept {
+    pokey_rng_state_ = (pokey_rng_seed_ != 0u) ? pokey_rng_seed_ : 0x51A79EEDu;
+    pokey_cycle_ticks_ = 0;
+    pokey_wave_count_ = 0;
+    pokey_wave_sfx_pending_ = false;
+}
+
+void DynamicWorld::advance_pop_cylinder_wave() {
+    std::vector<size_t> pop_indices;
+    for (size_t i = 0; i < entities_.size(); ++i) {
+        if (entities_[i].active && entities_[i].kind == DynamicEntityKind::PopCylinder) {
+            pop_indices.push_back(i);
+        }
+    }
+    if (pop_indices.empty()) {
+        return;
+    }
+
+    if (pokey_wave_count_ == 0 || pokey_cycle_ticks_ >= kPopCylinderCycleTicks) {
+        pokey_cycle_ticks_ = 0;
+        ++pokey_wave_count_;
+
+        const size_t n = pop_indices.size();
+        const size_t min_k = (n >= 16)
+                                 ? kPopCylinderMinActive
+                                 : std::max<size_t>(1, n / 4);
+        const size_t max_k = (n >= 16)
+                                 ? std::min(kPopCylinderMaxActive, n)
+                                 : std::max<size_t>(min_k, (3 * n) / 4);
+        const size_t span = (max_k >= min_k) ? (max_k - min_k + 1) : 1;
+        const size_t k = min_k + (static_cast<size_t>(next_pokey_rand()) % span);
+
+        std::vector<size_t> order(n);
+        for (size_t i = 0; i < n; ++i) {
+            order[i] = i;
+        }
+        for (size_t i = 0; i < k && i < n; ++i) {
+            const size_t j = i + (static_cast<size_t>(next_pokey_rand()) % (n - i));
+            std::swap(order[i], order[j]);
+        }
+
+        std::vector<bool> next_sel(n, false);
+        for (size_t i = 0; i < k && i < n; ++i) {
+            next_sel[order[i]] = true;
+        }
+
+        // Ensure every wave after the first flips at least one tube so old retract & new extend simultaneously.
+        if (pokey_wave_count_ > 1 && n >= 2) {
+            bool any_diff = false;
+            size_t first_sel = n;
+            size_t first_unsel = n;
+            for (size_t j = 0; j < n; ++j) {
+                const bool cur_sel = entities_[pop_indices[j]].pop_selected;
+                if (next_sel[j] != cur_sel) {
+                    any_diff = true;
+                    break;
+                }
+                if (next_sel[j] && first_sel == n) {
+                    first_sel = j;
+                }
+                if (!next_sel[j] && first_unsel == n) {
+                    first_unsel = j;
+                }
+            }
+            if (!any_diff && first_sel < n && first_unsel < n) {
+                next_sel[first_sel] = false;
+                next_sel[first_unsel] = true;
+            }
+        }
+
+        bool any_moving = false;
+        for (size_t j = 0; j < n; ++j) {
+            DynamicEntity& e = entities_[pop_indices[j]];
+            const bool want_up = next_sel[j];
+            const float new_target = want_up ? e.pop_extended_y : e.pop_retracted_y;
+            e.pop_selected = want_up;
+            if (std::abs(e.position.y - new_target) > 0.05f) {
+                e.pop_start_y = e.position.y;
+                e.pop_target_y = new_target;
+                e.pop_anim_ticks = 0;
+                any_moving = true;
+            } else {
+                e.pop_start_y = new_target;
+                e.pop_target_y = new_target;
+                e.pop_anim_ticks = kPopCylinderTransitionTicks;
+            }
+        }
+        if (any_moving) {
+            pokey_wave_sfx_pending_ = true;
+        }
+    }
+
+    ++pokey_cycle_ticks_;
 }
 
 void DynamicWorld::reset() {
     entities_ = initial_entities_;
+    reset_pokey_scheduler();
     rebuild_all_wavy_colliders();
 }
 
@@ -360,6 +532,16 @@ void DynamicWorld::reset_ball_interactions() {
                 e.velocity = {};
                 e.cooldown_ticks = 0;
                 break;
+            case DynamicEntityKind::PopCylinder:
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                e.pop_start_y = e.pop_retracted_y;
+                e.pop_target_y = e.pop_retracted_y;
+                e.pop_anim_ticks = kPopCylinderTransitionTicks;
+                e.pop_selected = false;
+                e.cooldown_ticks = 0;
+                break;
             case DynamicEntityKind::SpeedCylinder:
             case DynamicEntityKind::WaterWheel:
             case DynamicEntityKind::Swirl:
@@ -370,6 +552,7 @@ void DynamicWorld::reset_ball_interactions() {
                 break;
         }
     }
+    reset_pokey_scheduler();
     rebuild_all_wavy_colliders();
 }
 
@@ -1010,7 +1193,21 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "POPCYLINDER")) {
             e.kind = DynamicEntityKind::PopCylinder;
             e.primary_asset = "Levels/Level9-PopCylinder1.MESHWORLD";
-            e.radius = 45.0f;
+            e.radius = kPopCylinderMeshRadius;
+            e.aux_start = e.home_pos;
+            const auto floor_opt =
+                find_static_floor_y_in_meshworld(world, rp.position.x, rp.position.y, rp.position.z);
+            const float floor_y = floor_opt.has_value() ? *floor_opt : (rp.position.y + 4.8f);
+            e.pop_floor_resolved = floor_opt.has_value();
+            e.pop_retracted_y = floor_y - kPopCylinderMeshHeight + kPopCylinderFlushBias;
+            e.pop_extended_y = e.pop_retracted_y + kPopCylinderStrokeHeight;
+            e.home_pos.y = e.pop_retracted_y;
+            e.position.y = e.pop_retracted_y;
+            e.prev_position.y = e.pop_retracted_y;
+            e.pop_start_y = e.pop_retracted_y;
+            e.pop_target_y = e.pop_retracted_y;
+            e.pop_anim_ticks = kPopCylinderTransitionTicks;
+            e.pop_selected = false;
         } else if (starts_with(match_name, "PILLAR")) {
             e.kind = DynamicEntityKind::SkyPillar;
             e.primary_asset = "Meshes/SkyPillar.MESH";
@@ -1137,6 +1334,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
     }
 
     entities_ = initial_entities_;
+    reset_pokey_scheduler();
 }
 
 void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
@@ -1281,8 +1479,20 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             }
             break;
         case DynamicEntityKind::PopCylinder: {
-            const float wave = std::sin(e.phase * 2.4f);
-            e.position.y = e.home_pos.y + std::max(0.0f, wave) * 48.0f;
+            if (e.pop_anim_ticks < kPopCylinderTransitionTicks) {
+                ++e.pop_anim_ticks;
+                const float u = static_cast<float>(e.pop_anim_ticks) /
+                                static_cast<float>(kPopCylinderTransitionTicks);
+                const float s = (u < 0.5f)
+                                    ? (4.0f * u * u * u)
+                                    : (1.0f - 0.5f * std::pow(2.0f - 2.0f * u, 3.0f));
+                e.position.y = e.pop_start_y + (e.pop_target_y - e.pop_start_y) * s;
+                if (e.pop_anim_ticks >= kPopCylinderTransitionTicks) {
+                    e.position.y = e.pop_target_y;
+                }
+            } else {
+                e.position.y = e.pop_target_y;
+            }
             break;
         }
         case DynamicEntityKind::Gear:
@@ -1475,6 +1685,7 @@ void DynamicWorld::step_idle() {
 }
 
 void DynamicWorld::step_kinematics_pre_physics() {
+    advance_pop_cylinder_wave();
     for (size_t i = 0; i < entities_.size(); ++i) {
         auto& e = entities_[i];
         if (!e.active) {
@@ -1508,6 +1719,10 @@ void DynamicWorld::collect_colliders(
             continue;
         }
         if (e.consumed && e.kind == DynamicEntityKind::TimeButton) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::PopCylinder &&
+            e.pop_floor_resolved && e.position.y <= e.pop_retracted_y + 0.5f) {
             continue;
         }
         const hb::physics::CollisionWorld* cw_ptr = nullptr;
@@ -1555,9 +1770,70 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
     out_bonus_ticks = 0;
     const bool ball_interactable = !ball.needs_respawn && !ball.goal_reached;
 
-    for (auto& e : entities_) {
+    if (pokey_wave_sfx_pending_) {
+        pokey_wave_sfx_pending_ = false;
+        hb::math::Vec3 sum{0.0f, 0.0f, 0.0f};
+        size_t pop_cnt = 0;
+        for (const auto& pe : entities_) {
+            if (pe.active && pe.kind == DynamicEntityKind::PopCylinder) {
+                sum += pe.position;
+                ++pop_cnt;
+            }
+        }
+        if (pop_cnt > 0) {
+            const hb::math::Vec3 centroid = sum * (1.0f / static_cast<float>(pop_cnt));
+            if ((ball.position - centroid).length() <= 1400.0f) {
+                if (out_events != nullptr) {
+                    out_events->push_back(GameEvent{
+                        GameEvent::Kind::BumperHit, "", 0, centroid, 0.70f, "popup"});
+                }
+            }
+        }
+    }
+
+    for (size_t ent_idx = 0; ent_idx < entities_.size(); ++ent_idx) {
+        auto& e = entities_[ent_idx];
         if (!e.active) {
             continue;
+        }
+
+        if (e.kind == DynamicEntityKind::PopCylinder && !e.pop_floor_resolved &&
+            !world.solid_triangles().empty()) {
+            const auto hit = world.raycast(
+                {e.position.x, e.aux_start.y + 120.0f, e.position.z},
+                {0.0f, -1.0f, 0.0f}, 240.0f);
+            if (hit.has_value() && hit->normal.y > 0.5f) {
+                const float mesh_top = e.has_local_bounds ? e.local_bounds_max.y : kPopCylinderMeshHeight;
+                const float new_ret = hit->point.y - mesh_top + kPopCylinderFlushBias;
+                const float new_ext = new_ret + kPopCylinderStrokeHeight;
+                const float old_span = e.pop_extended_y - e.pop_retracted_y;
+                const float t = (old_span > 1e-4f)
+                                    ? std::clamp((e.position.y - e.pop_retracted_y) / old_span, 0.0f, 1.0f)
+                                    : 0.0f;
+                const float t_start = (old_span > 1e-4f)
+                                          ? std::clamp((e.pop_start_y - e.pop_retracted_y) / old_span, 0.0f, 1.0f)
+                                          : 0.0f;
+                e.pop_retracted_y = new_ret;
+                e.pop_extended_y = new_ext;
+                e.home_pos.y = new_ret;
+                e.pop_start_y = new_ret + (new_ext - new_ret) * t_start;
+                e.pop_target_y = e.pop_selected ? new_ext : new_ret;
+                e.position.y = new_ret + (new_ext - new_ret) * t;
+                e.prev_position.y = e.position.y;
+                e.pop_floor_resolved = true;
+                if (ent_idx < initial_entities_.size() &&
+                    initial_entities_[ent_idx].kind == DynamicEntityKind::PopCylinder) {
+                    auto& ie = initial_entities_[ent_idx];
+                    ie.pop_retracted_y = new_ret;
+                    ie.pop_extended_y = new_ext;
+                    ie.home_pos.y = new_ret;
+                    ie.position.y = new_ret;
+                    ie.prev_position.y = new_ret;
+                    ie.pop_start_y = new_ret;
+                    ie.pop_target_y = new_ret;
+                    ie.pop_floor_resolved = true;
+                }
+            }
         }
 
         if (e.kind == DynamicEntityKind::BadBall) {
@@ -2199,6 +2475,46 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     const float t_mod = std::fmod(std::max(0.0f, e.phase), kTrapdoorCycleSec);
                     if (t_mod < 1.70f) {
                         e.phase += (1.70f - t_mod);
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::PopCylinder: {
+                if (e.position.y > e.pop_retracted_y + 0.5f) {
+                    const float mesh_top =
+                        e.has_local_bounds ? e.local_bounds_max.y : kPopCylinderMeshHeight;
+                    const float top_y = e.position.y + mesh_top;
+                    const float floor_y = e.pop_retracted_y + mesh_top - kPopCylinderFlushBias;
+                    const float dx = ball.position.x - e.position.x;
+                    const float dz = ball.position.z - e.position.z;
+                    const float r_xz = std::hypot(dx, dz);
+                    const float cyl_r = kPopCylinderMeshRadius;
+                    if (r_xz <= cyl_r + ball.radius * 0.45f &&
+                        ball.position.y - ball.radius < top_y &&
+                        ball.position.y >= floor_y - ball.radius) {
+                        ball.position.y = top_y + ball.radius;
+                        ball.velocity.y =
+                            std::max(ball.velocity.y, std::max(0.0f, e.velocity.y) + 1.2f);
+                        ball.on_ground = (e.velocity.y <= 0.1f);
+                        ball.dizzy_immunity_timer = std::max(ball.dizzy_immunity_timer, 25);
+                    } else if (r_xz < cyl_r + ball.radius &&
+                               ball.position.y < top_y + ball.radius * 0.35f &&
+                               ball.position.y + ball.radius > floor_y) {
+                        const float inv_r = (r_xz > 1e-4f) ? (1.0f / r_xz) : 0.0f;
+                        const float nx = (r_xz > 1e-4f) ? (dx * inv_r) : 1.0f;
+                        const float nz = (r_xz > 1e-4f) ? (dz * inv_r) : 0.0f;
+                        const float target_r = cyl_r + ball.radius + 0.05f;
+                        ball.position.x = e.position.x + nx * target_r;
+                        ball.position.z = e.position.z + nz * target_r;
+                        const float vn = ball.velocity.x * nx + ball.velocity.z * nz;
+                        if (vn < 0.0f) {
+                            ball.velocity.x -= 1.5f * vn * nx;
+                            ball.velocity.z -= 1.5f * vn * nz;
+                        }
+                        if (e.cooldown_ticks == 0) {
+                            e.cooldown_ticks = 12;
+                            push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "Bumper");
+                        }
                     }
                 }
                 break;

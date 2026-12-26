@@ -2802,6 +2802,318 @@ void test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border() {
 #endif
 }
 
+void test_race13_pokey_pipes_16_independent_cycle_and_collision() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+    auto count_popup_sfx = [](const std::vector<hb::game::GameEvent>& events) {
+        size_t n = 0;
+        for (const auto& ev : events) {
+            if (ev.sfx_hint == "popup") {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    constexpr float kFloorY = -462.66f;
+    constexpr float kMeshH = hb::game::DynamicWorld::kPopCylinderMeshHeight;
+
+    // 1. CI-safe synthetic 4x4 Pokey Pipes test
+    {
+        hb::physics::CollisionWorld cw;
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-400.0f, kFloorY, -1300.0f}, {-400.0f, kFloorY, -400.0f}, {400.0f, kFloorY, -400.0f}));
+        tris.push_back(make_tri({-400.0f, kFloorY, -1300.0f}, {400.0f, kFloorY, -400.0f}, {400.0f, kFloorY, -1300.0f}));
+        cw.build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld mw;
+        const float xs[4] = {-44.0f, 6.0f, 56.0f, 106.0f};
+        const float zs[4] = {-785.0f, -835.0f, -885.0f, -935.0f};
+        int idx = 1;
+        for (int r = 0; r < 4; ++r) {
+            for (int c = 0; c < 4; ++c) {
+                mw.ref_points.push_back(
+                    make_ref("POPCYLINDER" + std::to_string(idx++), xs[c], -467.47f, zs[r]));
+            }
+        }
+
+        hb::game::DynamicWorld dw;
+        dw.set_pokey_seed(0x13579BDFu);
+        dw.build_from_meshworld(mw, "Level9");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::PopCylinder) == 16);
+
+        // Trigger deferred floor snap against synthetic CollisionWorld, then reset cleanly.
+        hb::physics::BallState far_ball;
+        hb::physics::BallPhysics::reset(far_ball, {2000.0f, 0.0f, 2000.0f});
+        int32_t bonus = 0;
+        dw.step_interactions_post_physics(far_ball, cw, bonus, nullptr);
+        dw.reset();
+
+        // All 16 tubes start retracted flush with floor and stay flush during idle/countdown.
+        for (int t = 0; t < 30; ++t) {
+            dw.step_idle();
+        }
+        for (const auto& e : dw.entities()) {
+            EXPECT_TRUE(e.kind == hb::game::DynamicEntityKind::PopCylinder);
+            EXPECT_TRUE(!e.pop_selected);
+            EXPECT_TRUE(std::abs((e.position.y + kMeshH) - kFloorY) <= 0.15f);
+        }
+
+        // Run 10 consecutive 1.0s waves (1000 ticks @ 100 Hz)
+        hb::physics::BallState near_ball;
+        hb::physics::BallPhysics::reset(near_ball, {30.0f, kFloorY + 26.5f, -860.0f});
+        near_ball.on_ground = true;
+        std::vector<hb::game::GameEvent> wave_events;
+        bool saw_simultaneous_up_and_down = false;
+        size_t max_popup_per_wave = 0;
+        size_t cur_wave_popups = 0;
+
+        for (int tick = 0; tick < 1000; ++tick) {
+            const int phase_tick = tick % hb::game::DynamicWorld::kPopCylinderCycleTicks;
+            if (phase_tick == 0) {
+                if (tick > 0) {
+                    max_popup_per_wave = std::max(max_popup_per_wave, cur_wave_popups);
+                }
+                cur_wave_popups = 0;
+            }
+            wave_events.clear();
+            dw.step_fixed(near_ball, cw, bonus, &wave_events);
+            cur_wave_popups += count_popup_sfx(wave_events);
+
+            if (phase_tick == 0) {
+                size_t sel = 0;
+                for (const auto& e : dw.entities()) {
+                    if (e.pop_selected) {
+                        ++sel;
+                    }
+                }
+                EXPECT_TRUE(sel >= hb::game::DynamicWorld::kPopCylinderMinActive &&
+                            sel <= hb::game::DynamicWorld::kPopCylinderMaxActive);
+            } else if (phase_tick == 12 && tick >= 100) {
+                bool any_rising = false;
+                bool any_lowering = false;
+                for (const auto& e : dw.entities()) {
+                    const bool mid = (e.position.y > e.pop_retracted_y + 1.0f &&
+                                      e.position.y < e.pop_extended_y - 1.0f);
+                    if (mid && e.pop_target_y > e.pop_start_y + 1.0f) {
+                        any_rising = true;
+                    }
+                    if (mid && e.pop_target_y < e.pop_start_y - 1.0f) {
+                        any_lowering = true;
+                    }
+                }
+                if (any_rising && any_lowering) {
+                    saw_simultaneous_up_and_down = true;
+                }
+            } else if (phase_tick == hb::game::DynamicWorld::kPopCylinderTransitionTicks - 1) {
+                float min_y = 1e9f;
+                float max_y = -1e9f;
+                for (const auto& e : dw.entities()) {
+                    EXPECT_TRUE(std::abs(e.position.y - e.pop_target_y) <= 0.01f);
+                    min_y = std::min(min_y, e.position.y);
+                    max_y = std::max(max_y, e.position.y);
+                }
+                EXPECT_TRUE(max_y - min_y > 30.0f);
+            }
+        }
+        max_popup_per_wave = std::max(max_popup_per_wave, cur_wave_popups);
+        EXPECT_TRUE(saw_simultaneous_up_and_down);
+        EXPECT_TRUE(max_popup_per_wave == 1);
+
+        // Collision A: ball rolls freely over retracted tube
+        dw.reset();
+        const auto target_pos = dw.entities()[0].position;
+        hb::physics::BallState b_ret;
+        hb::physics::BallPhysics::reset(b_ret, {target_pos.x - 55.0f, kFloorY + 26.5f, target_pos.z});
+        b_ret.velocity = {3.0f, 0.0f, 0.0f};
+        for (int t = 0; t < 40; ++t) {
+            hb::physics::BallPhysics::step_fixed(b_ret, cw);
+            dw.step_interactions_post_physics(b_ret, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(b_ret.position.x > target_pos.x + 25.0f);
+        EXPECT_TRUE(!b_ret.death_pending && !b_ret.needs_respawn);
+
+        // Collision B: ball rolling into an extended tube is blocked laterally
+        dw.reset();
+        {
+            auto& e0 = dw.entities_mut()[0];
+            e0.pop_selected = true;
+            e0.pop_start_y = e0.pop_extended_y;
+            e0.pop_target_y = e0.pop_extended_y;
+            e0.position.y = e0.pop_extended_y;
+            e0.prev_position.y = e0.pop_extended_y;
+            e0.pop_anim_ticks = hb::game::DynamicWorld::kPopCylinderTransitionTicks;
+        }
+        hb::physics::BallState b_ext;
+        hb::physics::BallPhysics::reset(b_ext, {target_pos.x - 60.0f, kFloorY + 26.5f, target_pos.z});
+        b_ext.velocity = {3.5f, 0.0f, 0.0f};
+        bool reflected = false;
+        for (int t = 0; t < 25; ++t) {
+            hb::physics::BallPhysics::step_fixed(b_ext, cw);
+            dw.step_interactions_post_physics(b_ext, cw, bonus, nullptr);
+            if (b_ext.velocity.x < 0.0f) {
+                reflected = true;
+            }
+            EXPECT_TRUE(b_ext.position.x < target_pos.x);
+        }
+        EXPECT_TRUE(reflected);
+
+        // Collision C: ball sitting on top of a retracted tube is lifted safely when tube rises
+        dw.reset();
+        {
+            auto& e0 = dw.entities_mut()[0];
+            e0.pop_selected = true;
+            e0.pop_start_y = e0.pop_retracted_y;
+            e0.pop_target_y = e0.pop_extended_y;
+            e0.pop_anim_ticks = 0;
+        }
+        hb::physics::BallState b_lift;
+        hb::physics::BallPhysics::reset(b_lift, {target_pos.x, kFloorY + 26.5f, target_pos.z});
+        b_lift.on_ground = true;
+        for (int t = 0; t < 25; ++t) {
+            auto& e0 = dw.entities_mut()[0];
+            e0.prev_position = e0.position;
+            ++e0.pop_anim_ticks;
+            const float u = static_cast<float>(e0.pop_anim_ticks) /
+                            static_cast<float>(hb::game::DynamicWorld::kPopCylinderTransitionTicks);
+            const float s = (u < 0.5f)
+                                ? (4.0f * u * u * u)
+                                : (1.0f - 0.5f * std::pow(2.0f - 2.0f * u, 3.0f));
+            e0.position.y = e0.pop_start_y + (e0.pop_target_y - e0.pop_start_y) * s;
+            e0.velocity = e0.position - e0.prev_position;
+            dw.step_interactions_post_physics(b_lift, cw, bonus, nullptr);
+        }
+        const float expected_top = dw.entities()[0].position.y + kMeshH;
+        EXPECT_TRUE(b_lift.position.y >= expected_top + b_lift.radius - 1.0f);
+        EXPECT_TRUE(!b_lift.death_pending && !b_lift.needs_respawn);
+
+        // Reset & reset_ball_interactions restore all 16 tubes flush with floor
+        dw.reset_ball_interactions();
+        for (const auto& e : dw.entities()) {
+            EXPECT_TRUE(!e.pop_selected);
+            EXPECT_TRUE(std::abs((e.position.y + kMeshH) - kFloorY) <= 0.15f);
+        }
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level9.MESHWORLD (SKY RACE) verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto mw_res =
+            hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level9.MESHWORLD").string());
+        EXPECT_TRUE(mw_res.ok);
+        if (!mw_res.ok) {
+            return;
+        }
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw_res.world);
+
+        hb::game::DynamicWorld dw;
+        dw.set_pokey_seed(0xCAFEBABEu);
+        dw.build_from_meshworld(mw_res.world, "Level9");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::PopCylinder) == 16);
+
+        // Frame 0 alignment: all 16 tubes must already be flush with static floor -462.66
+        size_t first_pop_idx = dw.entities().size();
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            const auto& e = dw.entities()[i];
+            if (e.kind == hb::game::DynamicEntityKind::PopCylinder) {
+                if (first_pop_idx == dw.entities().size()) {
+                    first_pop_idx = i;
+                }
+                const float top_y = e.position.y + kMeshH;
+                EXPECT_TRUE(e.pop_floor_resolved);
+                EXPECT_TRUE(std::abs(top_y - kFloorY) <= 0.15f);
+            }
+        }
+        EXPECT_TRUE(first_pop_idx < dw.entities().size());
+
+        // Run 3 waves (300 ticks) on real Level9.MESHWORLD
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {30.0f, kFloorY + 26.5f, -860.0f});
+        int32_t bonus = 0;
+        bool saw_simultaneous = false;
+        for (int tick = 0; tick < 300; ++tick) {
+            dw.step_fixed(ball, cw, bonus, nullptr);
+            const int pt = tick % hb::game::DynamicWorld::kPopCylinderCycleTicks;
+            if (pt == 0) {
+                size_t sel = 0;
+                for (const auto& e : dw.entities()) {
+                    if (e.kind == hb::game::DynamicEntityKind::PopCylinder && e.pop_selected) {
+                        ++sel;
+                    }
+                }
+                EXPECT_TRUE(sel >= 4 && sel <= 12);
+            } else if (pt == 12 && tick >= 100) {
+                bool up = false;
+                bool down = false;
+                for (const auto& e : dw.entities()) {
+                    if (e.kind != hb::game::DynamicEntityKind::PopCylinder) {
+                        continue;
+                    }
+                    const bool mid = (e.position.y > e.pop_retracted_y + 1.0f &&
+                                      e.position.y < e.pop_extended_y - 1.0f);
+                    if (mid && e.pop_target_y > e.pop_start_y + 1.0f) {
+                        up = true;
+                    }
+                    if (mid && e.pop_target_y < e.pop_start_y - 1.0f) {
+                        down = true;
+                    }
+                }
+                if (up && down) {
+                    saw_simultaneous = true;
+                }
+            }
+        }
+        EXPECT_TRUE(saw_simultaneous);
+
+        // Real Level9 collision check: ball rolls freely over retracted tube & is blocked by extended tube
+        dw.reset();
+        const hb::math::Vec3 p0 = dw.entities()[first_pop_idx].position;
+        hb::physics::BallState b_pass;
+        hb::physics::BallPhysics::reset(b_pass, {p0.x - 50.0f, kFloorY + 26.5f, p0.z});
+        b_pass.velocity = {3.2f, 0.0f, 0.0f};
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        for (int t = 0; t < 35; ++t) {
+            cols.clear();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b_pass, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b_pass, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(b_pass.position.x > p0.x + 25.0f);
+
+        dw.reset();
+        {
+            auto& pe = dw.entities_mut()[first_pop_idx];
+            pe.pop_selected = true;
+            pe.pop_start_y = pe.pop_extended_y;
+            pe.pop_target_y = pe.pop_extended_y;
+            pe.position.y = pe.pop_extended_y;
+            pe.prev_position.y = pe.pop_extended_y;
+            pe.pop_anim_ticks = hb::game::DynamicWorld::kPopCylinderTransitionTicks;
+        }
+        hb::physics::BallState b_block;
+        hb::physics::BallPhysics::reset(b_block, {p0.x - 58.0f, kFloorY + 26.5f, p0.z});
+        b_block.velocity = {3.5f, 0.0f, 0.0f};
+        for (int t = 0; t < 25; ++t) {
+            cols.clear();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b_block, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b_block, cw, bonus, nullptr);
+            EXPECT_TRUE(b_block.position.x < p0.x);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2828,6 +3140,7 @@ int main() {
     test_race8_bonk_chase_instant_kill_and_static_bridge();
     test_race10_spinny_pipe_entry_and_branch_traversal();
     test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border();
+    test_race13_pokey_pipes_16_independent_cycle_and_collision();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

@@ -130,6 +130,14 @@ struct DynamicEntity {
     hb::math::Vec3 aux_dir{0.0f, 0.0f, 1.0f};
     hb::math::Vec3 aux_start{0.0f, 0.0f, 0.0f};
 
+    float pop_retracted_y = 0.0f;
+    float pop_extended_y = 0.0f;
+    float pop_start_y = 0.0f;
+    float pop_target_y = 0.0f;
+    int32_t pop_anim_ticks = 0;
+    bool pop_selected = false;
+    bool pop_floor_resolved = false;
+
     std::vector<hb::math::Vec3> path_points;
     size_t path_index = 0;
     float path_t = 0.0f;
@@ -172,8 +180,19 @@ public:
     static constexpr float kWavyAmplitude = 26.0f;             // cloth wave crest amplitude (world units)
     static constexpr float kWavySpatialFreq = 4.0f * hb::math::kPi;  // 2 full travelling ripples along bridge
     static constexpr float kWavyTemporalFreq = 3.2f;           // wave propagation speed (rad/s)
+    static constexpr float kPopCylinderMeshHeight = 47.0f;     // Level9-PopCylinder1 local max Y
+    static constexpr float kPopCylinderMeshRadius = 23.0f;     // Level9-PopCylinder1 local XZ radius
+    static constexpr float kPopCylinderFlushBias = 0.08f;      // tiny anti-Z-fighting offset above floor
+    static constexpr float kPopCylinderStrokeHeight = 43.0f;   // full vertical travel (~43 units above floor)
+    static constexpr int32_t kPopCylinderCycleTicks = 100;     // 1.00 s wave cadence @ 100 Hz
+    static constexpr int32_t kPopCylinderTransitionTicks = 25; // 250 ms snappy raise/lower @ 100 Hz
+    static constexpr size_t kPopCylinderMinActive = 4;         // minimum active tubes per wave (for 16-tube grid)
+    static constexpr size_t kPopCylinderMaxActive = 12;        // maximum active tubes per wave (for 16-tube grid)
 
     void clear();
+
+    /** Sets the deterministic PRNG seed for Pokey Pipes (PopCylinder) wave selection. */
+    void set_pokey_seed(uint32_t seed) noexcept;
 
     /** Populates dynamic entities from a loaded .MESHWORLD and its stem (e.g. "Level2"). */
     void build_from_meshworld(const hb::core::MeshWorld& world, std::string_view level_stem);
@@ -250,6 +269,9 @@ private:
     void refresh_entity_local_bounds();
     void rebuild_wavy_collider(size_t entity_idx);
     void rebuild_all_wavy_colliders();
+    uint32_t next_pokey_rand() noexcept;
+    void reset_pokey_scheduler() noexcept;
+    void advance_pop_cylinder_wave();
     static void clamp_vec_finite(hb::math::Vec3& v, float max_len);
 
     std::vector<DynamicEntity> initial_entities_;
@@ -258,6 +280,11 @@ private:
     std::unordered_map<size_t, std::shared_ptr<hb::physics::CollisionWorld>> wavy_colliders_;
     hb::math::Vec3 race_theme_color_{0.42f, 0.62f, 0.91f};
     std::string race_checker_texture_;
+    uint32_t pokey_rng_seed_ = 0x51A79EEDu;
+    uint32_t pokey_rng_state_ = 0x51A79EEDu;
+    int32_t pokey_cycle_ticks_ = 0;
+    uint32_t pokey_wave_count_ = 0;
+    bool pokey_wave_sfx_pending_ = false;
 };
 
 }  // namespace hb::game
