@@ -130,6 +130,8 @@ struct BallState {
     int32_t dropin_cooldown = 0;        // E:DROPIN 50-tick cooldown
     int32_t popout_cooldown = 0;        // E:POPOUT 50-tick cooldown
     int32_t pipebonk_cooldown = 0;      // E:PIPEBONK 10-tick cooldown
+    int32_t launch_cooldown = 0;        // E:LAUNCH cannon cooldown (Master Race)
+    int32_t zoop_cooldown = 0;          // E:ZOOP cooldown (Neon Race)
     int32_t tarpit_timer = 0;           // ticks trapped in N:TARPIT before shatter
     int32_t death_pending_ticks = 0;    // safety counter for E:LIMIT / E:SAFESWITCH fall
     int32_t airborne_ticks = 0;

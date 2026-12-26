@@ -277,6 +277,11 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.impact_count = 0;
     ball.no_control_timer = 0;
     ball.low_gravity_ticks = 0;
+    ball.launch_cooldown = 0;
+    ball.zoop_cooldown = 0;
+    ball.is_shrunk = false;
+    ball.radius = BallState::kNormalRadius;
+    ball.max_speed = BallState::kDefaultMaxSpeed;
     ball.gravity_state = BallState::kGravityStateGroundMin;
     ball.gravity_magnitude = BallState::kGravityStateAirMax;
     ball.sweat_flag = false;
@@ -333,7 +338,9 @@ void BallPhysics::process_triggers(BallState& ball,
             ((ov.kind == TriggerKind::DropIn || ov.kind == TriggerKind::PipeRandom) &&
              ball.dropin_cooldown > 0) ||
             (ov.kind == TriggerKind::PopOut && ball.popout_cooldown > 0) ||
-            (ov.kind == TriggerKind::PipeBonk && ball.pipebonk_cooldown > 0)) {
+            (ov.kind == TriggerKind::PipeBonk && ball.pipebonk_cooldown > 0) ||
+            (ov.kind == TriggerKind::Launch && ball.launch_cooldown > 0) ||
+            (ov.kind == TriggerKind::Zoop && ball.zoop_cooldown > 0)) {
             continue;
         }
 
@@ -441,7 +448,26 @@ void BallPhysics::process_triggers(BallState& ball,
 
             case TriggerKind::PopOut:
                 ball.popout_cooldown = 50;
+                if (!ball.is_shrunk && ball.radius < BallState::kNormalRadius) {
+                    ball.radius = BallState::kNormalRadius;
+                }
                 grant_dizzy_immunity(ball, 100);
+                break;
+
+            case TriggerKind::Launch:
+                ball.launch_cooldown = 80;
+                if (const auto lp = world.find_ref_point("LAUNCHPOINT")) {
+                    ball.position = *lp + hb::math::Vec3{0.0f, 6.0f, 0.0f};
+                    ball.prev_position = ball.position;
+                }
+                ball.velocity = {0.0f, 22.0f, 0.0f};
+                ball.on_ground = false;
+                ball.no_control_timer = std::max(ball.no_control_timer, 50);
+                grant_dizzy_immunity(ball, 200);
+                break;
+
+            case TriggerKind::Zoop:
+                ball.zoop_cooldown = 100;
                 break;
 
             case TriggerKind::PipeBonk:
@@ -668,6 +694,12 @@ void BallPhysics::step_fixed(BallState& ball,
     if (ball.pipebonk_cooldown > 0) {
         --ball.pipebonk_cooldown;
     }
+    if (ball.launch_cooldown > 0) {
+        --ball.launch_cooldown;
+    }
+    if (ball.zoop_cooldown > 0) {
+        --ball.zoop_cooldown;
+    }
     if (ball.water_timer > 0) {
         --ball.water_timer;
         if (ball.water_timer == 0) {
@@ -713,6 +745,16 @@ void BallPhysics::step_fixed(BallState& ball,
             }
         }
         update_visual_transforms(ball, {});
+        return;
+    }
+
+    // Active vacuum tube transport (Up Race CollisionFace_Update): skip gravity & static lip collision.
+    // Guard with !ball.needs_respawn because trigger_shatter() also sets in_tube=true to lock input.
+    if (ball.in_tube && !ball.needs_respawn) {
+        ball.on_ground = false;
+        ball.fall_distance = 0.0f;
+        ball.airborne_ticks = 0;
+        update_visual_transforms(ball, ball.position - ball.prev_position);
         return;
     }
 

@@ -151,6 +151,9 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
 
     if (ball.needs_respawn) {
         hb::physics::BallPhysics::respawn_at_safespot(ball, world, &scratch_phys_events_);
+        if (dynamic_world != nullptr) {
+            dynamic_world->reset_ball_interactions();
+        }
     }
 
     scratch_game_events_.clear();

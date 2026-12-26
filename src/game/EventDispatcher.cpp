@@ -96,6 +96,12 @@ void EventDispatcher::translate(const std::vector<hb::physics::PhysicsEvent>& ph
                     case hb::physics::TriggerKind::PipeBonk:
                         out_events.push_back(GameEvent{GameEvent::Kind::PipeBonk, "", 0, pe.position, 1.0f, ""});
                         break;
+                    case hb::physics::TriggerKind::Launch:
+                        out_events.push_back(GameEvent{GameEvent::Kind::JumpPad, "LAUNCH!", 0, pe.position, 1.0f, "explode"});
+                        break;
+                    case hb::physics::TriggerKind::Zoop:
+                        out_events.push_back(GameEvent{GameEvent::Kind::SpeedPad, "", 0, pe.position, 0.85f, "Zip"});
+                        break;
                     case hb::physics::TriggerKind::Shrink:
                         out_events.push_back(GameEvent{GameEvent::Kind::Shrink, "", 0, pe.position, 1.0f, ""});
                         break;

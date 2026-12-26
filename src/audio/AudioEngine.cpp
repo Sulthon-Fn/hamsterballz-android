@@ -448,6 +448,7 @@ void AudioEngine::preload_core_sfx() {
         "bubble1", "bubble2", "popup", "minipop", "Clink", "tweet", "Zoopdown",
         "Snap", "Catapult", "SpeedCylinder", "GlassBonus", "Bell",
         "Chomp", "SawCut", "GearClank", "Trapdoor", "DawgSmash", "sizzle", "fan-blow",
+        "Vac-o-sux", "NeonRide", "explode",
     };
     for (const char* name : kCoreSfx) {
         preload_sfx(name);

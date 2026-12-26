@@ -496,6 +496,12 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "E:PIPERANDOM")) {
             return TriggerKind::PipeRandom;
         }
+        if (starts_with(upper, "E:LAUNCH")) {
+            return TriggerKind::Launch;
+        }
+        if (starts_with(upper, "E:ZOOP")) {
+            return TriggerKind::Zoop;
+        }
         if (starts_with(upper, "E:JUMP")) {
             return TriggerKind::Jump;
         }
@@ -601,7 +607,8 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
     // Extract collision and trigger triangles from all geoms.
     for (uint32_t gi = 0; gi < world.geoms.size(); ++gi) {
         const auto& geom = world.geoms[gi];
-        if (geom.flags.no_collide && !geom.flags.no_render) {
+        // Exclude NOCOLLIDE and visual T: decals (e.g. T:TUBETOP* sealing spiral tube entrances).
+        if ((geom.flags.no_collide || geom.flags.is_decal) && !geom.flags.no_render) {
             continue;
         }
 

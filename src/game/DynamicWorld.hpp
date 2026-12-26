@@ -55,6 +55,7 @@ enum class DynamicEntityKind : uint8_t {
     Rotator,
     Pendulum,
     Looper,
+    VacuumTube,
 };
 
 /** Single renderable instance emitted by DynamicWorld for SceneRenderer. */
@@ -104,6 +105,11 @@ struct DynamicEntity {
     bool consumed = false;
     int32_t cooldown_ticks = 0;
     int32_t action_ticks = 0;
+    uint8_t sub_state = 0;
+    int32_t state_ticks = 0;
+    hb::math::Vec3 aux_pos{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 aux_dir{0.0f, 0.0f, 1.0f};
+    hb::math::Vec3 aux_start{0.0f, 0.0f, 0.0f};
 
     std::vector<hb::math::Vec3> path_points;
     size_t path_index = 0;
@@ -127,6 +133,9 @@ public:
 
     /** Restores all entities to their initial spawn state (e.g. on RetryRace). */
     void reset();
+
+    /** Resets active launcher/vacuum/elevator interactions on SAFESPOT respawn without resetting pickups. */
+    void reset_ball_interactions();
 
     /** Loads shared local-space CollisionWorlds for all walkable prefab .MESHWORLD assets. */
     void load_prefab_colliders(const std::string& levels_dir);

@@ -466,6 +466,316 @@ void test_all_15_races_smoke_with_dynamic_entities() {
 #endif
 }
 
+void test_catapult_cup_delay_and_repeatable() {
+    hb::core::MeshWorld mw;
+    hb::core::RefPoint cat;
+    cat.name = "Catapult";
+    cat.position = {0.0f, 0.0f, 0.0f};
+    mw.ref_points.push_back(cat);
+
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(mw, "Level4");
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Catapult) == 1);
+
+    hb::physics::CollisionWorld cw;
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 26.0f, 5.0f});  // Outer frame/hinge (NOT inner cup)
+    int32_t bonus = 0;
+    std::vector<hb::game::GameEvent> evs;
+    for (int t = 0; t < 150; ++t) {
+        dw.step_fixed(ball, cw, bonus, &evs);
+    }
+    EXPECT_TRUE(ball.velocity.y < 1.0f);
+    EXPECT_TRUE(evs.empty());
+
+    // Enter inner blue cup (0.3, -20.3, 96.0) — must charge ~1.0s (100 ticks) before launching
+    auto run_launch_cycle = [&](int cycle) {
+        hb::physics::BallPhysics::reset(ball, {0.3f, 6.0f, 96.0f});
+        bool launched = false;
+        int launch_tick = -1;
+        for (int t = 1; t <= 120; ++t) {
+            evs.clear();
+            dw.step_fixed(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "Catapult") {
+                    launched = true;
+                    launch_tick = t;
+                }
+            }
+            if (t == 50) {
+                // At 0.5s still charging, must NOT have launched yet
+                EXPECT_TRUE(!launched);
+            }
+            if (launched) {
+                break;
+            }
+        }
+        EXPECT_TRUE(launched);
+        EXPECT_TRUE(launch_tick >= 95 && launch_tick <= 105);
+        EXPECT_TRUE(ball.velocity.y > 10.0f);
+        EXPECT_TRUE(ball.velocity.z < -4.0f);
+        (void)cycle;
+    };
+
+    run_launch_cycle(1);
+
+    // Move ball clear of cup while cooldown expires so catapult re-arms cleanly
+    hb::physics::BallPhysics::reset(ball, {0.3f, 20.0f, -200.0f});
+    for (int t = 0; t < 100; ++t) {
+        dw.step_fixed(ball, cw, bonus, nullptr);
+    }
+    run_launch_cycle(2);
+
+    // Verify reset_ball_interactions() cancels mid-charge cleanly
+    hb::physics::BallPhysics::reset(ball, {0.3f, 6.0f, 96.0f});
+    for (int t = 0; t < 40; ++t) {
+        dw.step_fixed(ball, cw, bonus, nullptr);
+    }
+    dw.reset_ball_interactions();
+    EXPECT_TRUE(dw.entities()[0].sub_state == 0 && dw.entities()[0].state_ticks == 0);
+}
+
+void test_vacuum_suction_lift_and_reset() {
+    hb::core::MeshWorld mw;
+    mw.ref_points.push_back({"VAC-IN-1", {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, false, {}});
+    mw.ref_points.push_back({"VAC-OUT-1", {0.0f, 250.0f, 50.0f}, {0.0f, 0.0f, 0.0f}, false, {}});
+    mw.ref_points.push_back({"VAC-VEC-1", {0.0f, 250.0f, 70.0f}, {0.0f, 0.0f, 0.0f}, false, {}});
+
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(mw, "LevelUp");
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::VacuumTube) == 1);
+
+    hb::physics::CollisionWorld cw;
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {10.0f, 10.0f, 0.0f});
+
+    bool saw_suck_sfx = false;
+    bool saw_popout_sfx = false;
+    int32_t bonus = 0;
+    std::vector<hb::game::GameEvent> evs;
+    for (int t = 0; t < 150; ++t) {
+        evs.clear();
+        dw.step_kinematics_pre_physics();
+        hb::physics::BallPhysics::step_fixed(ball, cw);
+        dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "Vac-o-sux") saw_suck_sfx = true;
+            if (ev.sfx_hint == "Popout") saw_popout_sfx = true;
+        }
+        if (saw_popout_sfx) {
+            break;
+        }
+    }
+    EXPECT_TRUE(saw_suck_sfx);
+    EXPECT_TRUE(saw_popout_sfx);
+    EXPECT_TRUE(ball.position.y >= 240.0f);
+    EXPECT_TRUE(ball.velocity.z > 4.0f);
+    EXPECT_TRUE(!ball.in_tube);
+
+    // Control must be fully restored shortly after exit
+    for (int t = 0; t < 15; ++t) {
+        hb::physics::BallPhysics::step_fixed(ball, cw);
+    }
+    EXPECT_TRUE(ball.no_control_timer == 0);
+}
+
+void test_neon_tube_decal_platform_and_master_launch() {
+    // 1. T:TUBETOP decal geom must produce 0 solid triangles
+    hb::core::MeshWorld decal_mw;
+    decal_mw.vertices = {
+        {-50.0f, 0.0f, -50.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        { 50.0f, 0.0f, -50.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+        { 50.0f, 0.0f,  50.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+    };
+    hb::core::MeshGeom g;
+    g.name = "T:TUBETOP";
+    g.flags.is_decal = true;
+    g.indices = {0, 1, 2};
+    decal_mw.geoms.push_back(g);
+
+    hb::physics::CollisionWorld decal_cw;
+    decal_cw.build_from_meshworld(decal_mw);
+    EXPECT_TRUE(decal_cw.solid_triangles().empty());
+
+    // 2. NeonPlatform descends carrying ball down and resets cleanly
+    hb::core::MeshWorld neon_mw;
+    neon_mw.ref_points.push_back({"NEONPLATFORM", {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, false, {}});
+    hb::game::DynamicWorld neon_dw;
+    neon_dw.build_from_meshworld(neon_mw, "LevelDark");
+    EXPECT_TRUE(neon_dw.count_kind(hb::game::DynamicEntityKind::NeonPlatform) == 1);
+
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 36.0f, 0.0f});
+    int32_t bonus = 0;
+    std::vector<hb::game::GameEvent> evs;
+    bool saw_neon_ride = false;
+    for (int t = 0; t < 110; ++t) {
+        evs.clear();
+        neon_dw.step_fixed(ball, decal_cw, bonus, &evs);
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "NeonRide") saw_neon_ride = true;
+        }
+    }
+    EXPECT_TRUE(saw_neon_ride);
+    EXPECT_TRUE(neon_dw.entities()[0].position.y <= -300.0f);
+    EXPECT_TRUE(ball.position.y < -250.0f);
+    neon_dw.reset_ball_interactions();
+    EXPECT_TRUE(std::abs(neon_dw.entities()[0].position.y) < 1e-3f &&
+                neon_dw.entities()[0].sub_state == 0);
+
+    // 3. E:LAUNCH + LAUNCHPOINT repeatable upward launch (Master Race cannon)
+    hb::core::MeshWorld launch_mw;
+    launch_mw.ref_points.push_back({"LAUNCHPOINT", {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, false, {}});
+    launch_mw.vertices = {
+        {-40.0f, 0.0f, -40.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        { 40.0f, 0.0f, -40.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+        { 40.0f, 0.0f,  40.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f},
+        {-40.0f, 0.0f,  40.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+    };
+    hb::core::MeshGeom lg;
+    lg.name = "E:LAUNCH";
+    lg.flags.no_render = true;
+    lg.indices = {0, 1, 2, 0, 2, 3};
+    launch_mw.geoms.push_back(lg);
+
+    hb::physics::CollisionWorld launch_cw;
+    launch_cw.build_from_meshworld(launch_mw);
+    hb::physics::BallPhysics::reset(ball, {0.0f, 10.0f, 0.0f});
+    std::vector<hb::physics::PhysicsEvent> pevs;
+    hb::physics::BallPhysics::step_fixed(ball, launch_cw, &pevs);
+    EXPECT_TRUE(ball.velocity.y >= 20.0f);
+    EXPECT_TRUE(ball.launch_cooldown > 0);
+    std::vector<hb::game::GameEvent> gevs;
+    hb::game::EventDispatcher::translate(pevs, ball, gevs);
+    bool saw_explode = false;
+    for (const auto& ge : gevs) {
+        if (ge.sfx_hint == "explode") saw_explode = true;
+    }
+    EXPECT_TRUE(saw_explode);
+}
+
+void test_batch2_real_levels_if_available() {
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (!fs::exists(levels_dir / "Level4.MESHWORLD") ||
+        !fs::exists(levels_dir / "LevelUp.MESHWORLD") ||
+        !fs::exists(levels_dir / "LevelDark.MESHWORLD") ||
+        !fs::exists(levels_dir / "Level10.MESHWORLD")) {
+        return;
+    }
+
+    // 1. Race 5 (Level4 / Tower): Catapult cup launch after ~1s onto far platform
+    {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level4.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level4");
+        dw.load_prefab_colliders(levels_dir.string());
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {1630.0f, -214.0f, -788.4f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        bool launched = false;
+        for (int t = 0; t < 280; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "Catapult") launched = true;
+            }
+        }
+        EXPECT_TRUE(launched);
+        EXPECT_TRUE(!ball.death_pending);
+        EXPECT_TRUE(ball.position.z < -1250.0f);
+    }
+
+    // 2. Race 6 (LevelUp / Up): VacuumTube lifts ball upward > 220 units with restored control
+    {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "LevelUp.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "LevelUp");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::VacuumTube) == 2);
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {-122.8f, -4170.0f, 123.0f});
+        int32_t bonus = 0;
+        bool popped = false;
+        for (int t = 0; t < 160; ++t) {
+            dw.step_kinematics_pre_physics();
+            hb::physics::BallPhysics::step_fixed(ball, cw);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "Popout") popped = true;
+            }
+        }
+        EXPECT_TRUE(popped);
+        EXPECT_TRUE(ball.position.y > -3960.0f);
+        EXPECT_TRUE(!ball.in_tube);
+    }
+
+    // 3. Race 7 (LevelDark / Neon): Ball drops cleanly through T:TUBETOP onto NEONPLATFORM
+    {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "LevelDark.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "LevelDark");
+        dw.load_prefab_colliders(levels_dir.string());
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {1222.2f, -1220.0f, -1597.1f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        bool neon_ride = false;
+        for (int t = 0; t < 130; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "NeonRide") neon_ride = true;
+            }
+        }
+        EXPECT_TRUE(neon_ride);
+        EXPECT_TRUE(ball.position.y < -1535.0f);
+    }
+
+    // 4. Race 14 (Level10 / Master): E:LAUNCH shoots ball around arch, hits POPOUT, lands safely
+    {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level10.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {2328.5f, -5095.0f, -1817.7f});
+        bool launched = false;
+        bool popped = false;
+        for (int t = 0; t < 260; ++t) {
+            std::vector<hb::physics::PhysicsEvent> pevs;
+            hb::physics::BallPhysics::step_fixed(ball, cw, &pevs);
+            for (const auto& pe : pevs) {
+                if (pe.trigger == hb::physics::TriggerKind::Launch) launched = true;
+                if (pe.trigger == hb::physics::TriggerKind::PopOut) popped = true;
+            }
+        }
+        EXPECT_TRUE(launched);
+        EXPECT_TRUE(popped);
+        EXPECT_TRUE(!ball.death_pending);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -479,6 +789,10 @@ int main() {
     test_dynamic_tilting_platform_collision_and_slide();
     test_wobbly_race_real_floor_collision();
     test_all_15_races_smoke_with_dynamic_entities();
+    test_catapult_cup_delay_and_repeatable();
+    test_vacuum_suction_lift_and_reset();
+    test_neon_tube_decal_platform_and_master_launch();
+    test_batch2_real_levels_if_available();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

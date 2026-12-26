@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <unordered_set>
 
 namespace hb::game {
@@ -270,6 +271,38 @@ void DynamicWorld::clear() {
 
 void DynamicWorld::reset() {
     entities_ = initial_entities_;
+}
+
+void DynamicWorld::reset_ball_interactions() {
+    for (auto& e : entities_) {
+        switch (e.kind) {
+            case DynamicEntityKind::Catapult:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.action_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                break;
+            case DynamicEntityKind::VacuumTube:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                break;
+            case DynamicEntityKind::NeonPlatform:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                break;
+            default:
+                break;
+        }
+    }
 }
 
 void DynamicWorld::register_prefab_collider(const std::string& asset_path,
@@ -632,6 +665,60 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         }
     }
 
+    // Spawn Up Race vacuum tubes from VAC-IN<suffix> / VAC-OUT<suffix> / VAC-VEC<suffix> markers
+    // (Scene_SetupLevelUp 0x00411540 / CollisionFace_Update 0x0043D160).
+    auto trim_upper = [](std::string_view s) -> std::string {
+        size_t a = 0;
+        size_t b = s.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) {
+            ++a;
+        }
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+            --b;
+        }
+        return to_upper(s.substr(a, b - a));
+    };
+    auto find_ref_by_upper = [&](const std::string& needle) -> std::optional<hb::math::Vec3> {
+        for (const auto& rp : world.ref_points) {
+            if (trim_upper(rp.name) == needle) {
+                return hb::math::Vec3(rp.position);
+            }
+        }
+        return std::nullopt;
+    };
+    for (const auto& rp : world.ref_points) {
+        const std::string up_name = trim_upper(rp.name);
+        if (!starts_with(up_name, "VAC-IN")) {
+            continue;
+        }
+        const std::string suffix = up_name.substr(6);
+        const auto out_opt = find_ref_by_upper("VAC-OUT" + suffix);
+        if (!out_opt.has_value()) {
+            continue;
+        }
+        const hb::math::Vec3 vac_in(rp.position);
+        const hb::math::Vec3 vac_out = *out_opt;
+        const auto vec_opt = find_ref_by_upper("VAC-VEC" + suffix);
+        const hb::math::Vec3 vac_dir = vec_opt.has_value()
+            ? (*vec_opt - vac_out).normalized({0.0f, 0.0f, 1.0f})
+            : hb::math::Vec3{0.0f, 0.0f, 1.0f};
+        if (!is_finite_vec(vac_in) || !is_finite_vec(vac_out) || !is_finite_vec(vac_dir)) {
+            continue;
+        }
+        DynamicEntity e;
+        e.kind = DynamicEntityKind::VacuumTube;
+        e.name = rp.name;
+        e.home_pos = vac_in;
+        e.position = vac_in;
+        e.prev_position = vac_in;
+        e.aux_pos = vac_out;
+        e.aux_dir = vac_dir;
+        e.aux_start = vac_in;
+        e.radius = 36.0f;
+        e.is_walkable_collider = false;
+        initial_entities_.push_back(std::move(e));
+    }
+
     entities_ = initial_entities_;
 }
 
@@ -711,10 +798,20 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             }
             break;
         case DynamicEntityKind::MouseTrap:
-        case DynamicEntityKind::Catapult:
             if (e.action_ticks > 0) {
                 const float t = static_cast<float>(e.action_ticks) / 30.0f;
                 e.anim_angle = std::sin(t * hb::math::kPi) * 0.95f;
+            } else {
+                e.anim_angle *= 0.85f;
+            }
+            break;
+        case DynamicEntityKind::Catapult:
+            if (e.sub_state == 2 || e.action_ticks > 0) {
+                const float t = static_cast<float>(e.action_ticks) / 35.0f;
+                e.anim_angle = std::sin(t * hb::math::kPi) * 0.85f;
+            } else if (e.sub_state == 1) {
+                const float charge = std::clamp(static_cast<float>(e.state_ticks) / 100.0f, 0.0f, 1.0f);
+                e.anim_angle = -0.10f * charge;
             } else {
                 e.anim_angle *= 0.85f;
             }
@@ -778,13 +875,37 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::Judge:
             e.position.y = e.home_pos.y + std::sin(e.phase * 2.8f) * 4.0f;
             break;
+        case DynamicEntityKind::NeonPlatform:
+            // Drop-ride elevator inside LevelDark spiral tubes (NeonPlatform_Activate / NeonRide).
+            if (e.sub_state == 1) {
+                e.position.y -= 3.2f;
+                const float bottom_y = e.home_pos.y - 304.0f;
+                if (e.position.y <= bottom_y) {
+                    e.position.y = bottom_y;
+                    e.sub_state = 2;
+                    e.state_ticks = 60;
+                }
+            } else if (e.sub_state == 2) {
+                if (--e.state_ticks <= 0) {
+                    e.sub_state = 3;
+                    e.state_ticks = 0;
+                }
+            } else if (e.sub_state == 3) {
+                e.position.y += 2.6f;
+                if (e.position.y >= e.home_pos.y) {
+                    e.position.y = e.home_pos.y;
+                    e.sub_state = 0;
+                    e.state_ticks = 0;
+                }
+            }
+            break;
         case DynamicEntityKind::BadBall:
         case DynamicEntityKind::TimeButton:
         case DynamicEntityKind::DFloor:
-        case DynamicEntityKind::NeonPlatform:
         case DynamicEntityKind::Fallout:
         case DynamicEntityKind::SkyPillar:
         case DynamicEntityKind::Looper:
+        case DynamicEntityKind::VacuumTube:
             break;
     }
 
@@ -1016,7 +1137,6 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             case DynamicEntityKind::MouseTrap:
-            case DynamicEntityKind::Catapult:
                 if (e.cooldown_ticks == 0 && dist <= 58.0f) {
                     e.action_ticks = 30;
                     e.cooldown_ticks = 80;
@@ -1027,11 +1147,148 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                             .normalized({0.0f, 0.0f, -1.0f});
                     ball.velocity += fwd * 2.5f;
                     ball.on_ground = false;
-                    push_event(out_events, GameEvent::Kind::JumpPad,
-                               e.kind == DynamicEntityKind::MouseTrap ? "SNAP!" : "LAUNCH!", 0, e.position,
-                               e.kind == DynamicEntityKind::MouseTrap ? "Snap" : "Catapult");
+                    push_event(out_events, GameEvent::Kind::JumpPad, "SNAP!", 0, e.position, "Snap");
                 }
                 break;
+            case DynamicEntityKind::Catapult: {
+                // Inner blue cup trigger (Level4-Catapult.MESHWORLD E:CATAPULTBOTTOM center).
+                constexpr hb::math::Vec3 kCupLocal{0.3f, -20.3f, 96.0f};
+                const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
+                const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+                const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
+                const hb::math::Vec3 local_p = inv_base_q.rotate(ball.position - e.position) * inv_scale;
+                const float cup_horiz = std::hypot(local_p.x - kCupLocal.x, local_p.z - kCupLocal.z);
+                const bool in_cup = (cup_horiz <= 24.0f) && (local_p.y >= -35.0f) && (local_p.y <= 18.0f);
+                const bool left_cup = (cup_horiz > 38.0f) || (local_p.y > 42.0f) || (local_p.y < -45.0f);
+                const hb::math::Vec3 cup_world =
+                    e.position + base_q.rotate(kCupLocal * e.scale) + hb::math::Vec3{0.0f, ball.radius + 1.0f, 0.0f};
+
+                if (e.sub_state == 0) {
+                    if (e.cooldown_ticks == 0 && in_cup) {
+                        e.sub_state = 1;
+                        e.state_ticks = 0;
+                    }
+                } else if (e.sub_state == 1) {
+                    if (cup_horiz > 38.0f || local_p.y > 36.0f) {
+                        e.sub_state = 0;
+                        e.state_ticks = 0;
+                    } else {
+                        ++e.state_ticks;
+                        ball.position += (cup_world - ball.position) * 0.22f;
+                        ball.velocity *= 0.72f;
+                        ball.on_ground = true;
+                        const float charge = std::clamp(static_cast<float>(e.state_ticks) / 100.0f, 0.0f, 1.0f);
+                        e.anim_angle = -0.10f * charge;
+                        if (e.state_ticks >= 100) {
+                            e.sub_state = 2;
+                            e.state_ticks = 0;
+                            e.action_ticks = 35;
+                            e.cooldown_ticks = 85;
+                            ball.position = cup_world + hb::math::Vec3{0.0f, 8.0f, 0.0f};
+                            ball.prev_position = ball.position;
+                            ball.velocity = base_q.rotate({0.0f, 12.5f, -5.5f});
+                            ball.on_ground = false;
+                            ball.no_control_timer = std::max(ball.no_control_timer, 25);
+                            hb::physics::BallPhysics::grant_dizzy_immunity(ball, 200);
+                            push_event(out_events, GameEvent::Kind::JumpPad, "LAUNCH!", 0, cup_world, "Catapult");
+                        }
+                    }
+                } else if (e.sub_state == 2) {
+                    if (e.action_ticks == 0) {
+                        e.sub_state = 3;
+                    }
+                } else if (e.sub_state == 3) {
+                    if (e.cooldown_ticks == 0 && left_cup) {
+                        e.sub_state = 0;
+                        e.state_ticks = 0;
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::VacuumTube: {
+                const float vx = ball.position.x - e.home_pos.x;
+                const float vz = ball.position.z - e.home_pos.z;
+                const float horiz = std::hypot(vx, vz);
+                const float dy = ball.position.y - e.home_pos.y;
+                if (e.sub_state == 0) {
+                    if (e.cooldown_ticks == 0 && !ball.in_tube) {
+                        if (horiz < 56.0f && dy > -20.0f && dy < 65.0f) {
+                            ball.velocity.x -= vx * 0.008f;
+                            ball.velocity.z -= vz * 0.008f;
+                        }
+                        if (horiz < 36.0f && std::abs(dy) < 50.0f) {
+                            e.sub_state = 1;
+                            e.state_ticks = 0;
+                            e.aux_start = ball.position;
+                            ball.in_tube = true;
+                            ball.on_ground = false;
+                            ball.velocity = {};
+                            ball.no_control_timer = 130;
+                            hb::physics::BallPhysics::grant_dizzy_immunity(ball, 200);
+                            push_event(out_events, GameEvent::Kind::PipeDropIn, "VACUUM LIFT!", 0, e.home_pos, "Vac-o-sux");
+                        }
+                    }
+                } else if (e.sub_state == 1) {
+                    ++e.state_ticks;
+                    ball.in_tube = true;
+                    ball.no_control_timer = std::max(ball.no_control_timer, 60);
+                    ball.position.x += (e.home_pos.x - ball.position.x) * 0.16f;
+                    ball.position.z += (e.home_pos.z - ball.position.z) * 0.16f;
+                    ball.position.y += 0.35f;
+                    ball.velocity = ball.position - ball.prev_position;
+                    if (e.state_ticks >= 75) {
+                        e.sub_state = 2;
+                        e.state_ticks = 0;
+                        e.aux_start = ball.position;
+                    }
+                } else if (e.sub_state == 2) {
+                    ++e.state_ticks;
+                    const float u = std::clamp(static_cast<float>(e.state_ticks) / 35.0f, 0.0f, 1.0f);
+                    const float ease = u * u;
+                    ball.in_tube = true;
+                    ball.position = hb::math::Vec3::lerp(e.aux_start, e.aux_pos, ease);
+                    ball.velocity = ball.position - ball.prev_position;
+                    if (e.state_ticks >= 35) {
+                        ball.position = e.aux_pos + e.aux_dir * 14.0f;
+                        ball.prev_position = ball.position;
+                        ball.in_tube = false;
+                        ball.on_ground = false;
+                        ball.no_control_timer = 10;
+                        ball.radius = ball.is_shrunk ? hb::physics::BallState::kShrunkRadius
+                                                     : hb::physics::BallState::kNormalRadius;
+                        ball.velocity = e.aux_dir * 6.5f + hb::math::Vec3{0.0f, 1.5f, 0.0f};
+                        hb::physics::BallPhysics::grant_dizzy_immunity(ball, 150);
+                        push_event(out_events, GameEvent::Kind::PipePopOut, "", 0, e.aux_pos, "Popout");
+                        e.sub_state = 0;
+                        e.state_ticks = 0;
+                        e.cooldown_ticks = 60;
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::NeonPlatform: {
+                const float horiz = std::hypot(delta.x, delta.z);
+                const bool on_disc = (horiz <= 46.0f && delta.y >= -6.0f && delta.y <= ball.radius + 26.0f);
+                if (e.sub_state == 0 && e.cooldown_ticks == 0 && on_disc) {
+                    e.sub_state = 1;
+                    e.state_ticks = 0;
+                    e.cooldown_ticks = 120;
+                    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 180);
+                    push_event(out_events, GameEvent::Kind::PipeDropIn, "", 0, e.position, "NeonRide");
+                }
+                if (e.sub_state == 1 && horiz <= 54.0f && delta.y >= -18.0f && delta.y <= ball.radius + 45.0f) {
+                    ball.position.x += (e.position.x - ball.position.x) * 0.10f;
+                    ball.position.z += (e.position.z - ball.position.z) * 0.10f;
+                    const float top_y = e.position.y + 9.5f + ball.radius + 1.0f;
+                    if (ball.position.y > top_y) {
+                        ball.position.y = top_y;
+                    }
+                    if (ball.velocity.y > e.velocity.y) {
+                        ball.velocity.y = e.velocity.y;
+                    }
+                }
+                break;
+            }
             case DynamicEntityKind::Bell:
                 if (e.cooldown_ticks == 0 && dist <= 55.0f) {
                     e.action_ticks = 60;
@@ -1116,7 +1373,7 @@ void DynamicWorld::collect_render_items(float interp_alpha,
     size_t entity_idx = 0;
     for (const auto& e : entities_) {
         const size_t current_idx = entity_idx++;
-        if (!e.active) {
+        if (!e.active || e.primary_asset.empty()) {
             continue;
         }
         if (e.consumed &&

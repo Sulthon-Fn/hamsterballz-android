@@ -39,6 +39,8 @@ enum class TriggerKind : uint8_t {
     JumpFirst,     // N:JUMPFIRST (Odd Race JUMPPIPE1)
     JumpSecond,    // N:JUMPSECOND (Odd Race JUMPPIPE2)
     PipeRandom,    // E:PIPERANDOM (Odd Race PIPERANDOM1/2)
+    Launch,        // E:LAUNCH (Master Race LAUNCHPOINT cannon)
+    Zoop,          // E:ZOOP (Neon Race tube boost SFX/cue)
     GenericEvent,  // Any other E:* trigger
 };
 
