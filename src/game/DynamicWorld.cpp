@@ -299,6 +299,7 @@ void DynamicWorld::reset_ball_interactions() {
                 break;
             case DynamicEntityKind::NeonPlatform:
                 e.sub_state = 0;
+                e.flag_up = false;
                 e.state_ticks = 0;
                 e.cooldown_ticks = 0;
                 e.position = e.home_pos;
@@ -868,6 +869,9 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::NeonPlatform;
             e.primary_asset = "Levels/LevelDark-NeonPlatform.MESHWORLD";
             e.radius = 90.0f;
+            e.param_home = 0.0f;  // 0 = resolve exact lower floor Y via raycast on first step
+            e.aux_pos = {e.home_pos.x, e.home_pos.y - kNeonPlatformDefaultDrop, e.home_pos.z};
+            e.flag_up = false;    // true while actively carrying the player ball downward
         } else if (starts_with(match_name, "FALLOUT")) {
             e.kind = DynamicEntityKind::Fallout;
             e.primary_asset = "Levels/Level8-Fallout.MESHWORLD";
@@ -1261,21 +1265,19 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::Judge:
             e.position.y = e.home_pos.y + std::sin(e.phase * 2.8f) * 4.0f;
             break;
-        case DynamicEntityKind::NeonPlatform:
-            // Drop-ride elevator inside LevelDark spiral tubes (NeonPlatform_Activate / NeonRide).
+        case DynamicEntityKind::NeonPlatform: {
+            // Drop-ride elevator inside LevelDark yellow ring tubes (NeonPlatform_Activate / NeonRide).
+            const float bottom_y = e.aux_pos.y;
             if (e.sub_state == 1) {
-                e.position.y -= 3.2f;
-                const float bottom_y = e.home_pos.y - 304.0f;
+                e.position.y -= kNeonPlatformDescentSpeed;
                 if (e.position.y <= bottom_y) {
                     e.position.y = bottom_y;
                     e.sub_state = 2;
-                    e.state_ticks = 60;
+                    e.state_ticks = 45;
                 }
             } else if (e.sub_state == 2) {
-                if (--e.state_ticks <= 0) {
-                    e.sub_state = 3;
-                    e.state_ticks = 0;
-                }
+                // Hold flush at bottom until player rolls off (countdown managed in step_interactions_post_physics).
+                e.position.y = bottom_y;
             } else if (e.sub_state == 3) {
                 e.position.y += 2.6f;
                 if (e.position.y >= e.home_pos.y) {
@@ -1285,6 +1287,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 }
             }
             break;
+        }
         case DynamicEntityKind::BadBall:
         case DynamicEntityKind::TimeButton:
         case DynamicEntityKind::DFloor:
@@ -1687,24 +1690,69 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 break;
             }
             case DynamicEntityKind::NeonPlatform: {
+                // Lazily calibrate exact flush bottom_y from static lower floor directly beneath tube.
+                if (e.param_home <= 0.0f) {
+                    float resolved_bottom = e.home_pos.y - kNeonPlatformDefaultDrop;
+                    if (!world.solid_triangles().empty()) {
+                        const auto hit = world.raycast(
+                            {e.home_pos.x, e.home_pos.y - 120.0f, e.home_pos.z},
+                            {0.0f, -1.0f, 0.0f}, 1500.0f);
+                        if (hit.has_value() && hit->normal.y > 0.7f &&
+                            hit->point.y < e.home_pos.y - 120.0f) {
+                            resolved_bottom = hit->point.y - kNeonPlatformTopOffsetY;
+                        }
+                    }
+                    e.aux_pos = {e.home_pos.x, resolved_bottom, e.home_pos.z};
+                    e.param_home = std::max(100.0f, e.home_pos.y - resolved_bottom);
+                }
+
                 const float horiz = std::hypot(delta.x, delta.z);
-                const bool on_disc = (horiz <= 46.0f && delta.y >= -6.0f && delta.y <= ball.radius + 26.0f);
-                if (e.sub_state == 0 && e.cooldown_ticks == 0 && on_disc) {
+                const bool in_mouth = (horiz <= 36.0f && delta.y >= -10.0f && delta.y <= ball.radius + 28.0f);
+                if (e.sub_state == 0 && e.cooldown_ticks == 0 && !ball.in_tube && in_mouth) {
                     e.sub_state = 1;
+                    e.flag_up = true;
                     e.state_ticks = 0;
-                    e.cooldown_ticks = 120;
-                    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 180);
+                    e.cooldown_ticks = 60;
+                    ball.in_tube = true;
+                    ball.on_ground = false;
+                    ball.velocity = {0.0f, -kNeonPlatformDescentSpeed, 0.0f};
+                    ball.no_control_timer = std::max(ball.no_control_timer, 10);
+                    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 240);
                     push_event(out_events, GameEvent::Kind::PipeDropIn, "", 0, e.position, "NeonRide");
                 }
-                if (e.sub_state == 1 && horiz <= 54.0f && delta.y >= -18.0f && delta.y <= ball.radius + 45.0f) {
-                    ball.position.x += (e.position.x - ball.position.x) * 0.10f;
-                    ball.position.z += (e.position.z - ball.position.z) * 0.10f;
-                    const float top_y = e.position.y + 9.5f + ball.radius + 1.0f;
-                    if (ball.position.y > top_y) {
-                        ball.position.y = top_y;
+
+                if (e.sub_state == 1 && e.flag_up) {
+                    ball.in_tube = true;
+                    ball.position.x += (e.position.x - ball.position.x) * 0.25f;
+                    ball.position.z += (e.position.z - ball.position.z) * 0.25f;
+                    ball.position.y = e.position.y + kNeonPlatformTopOffsetY + ball.radius;
+                    ball.velocity = {0.0f, e.position.y - e.prev_position.y, 0.0f};
+                    ball.no_control_timer = std::max(ball.no_control_timer, 5);
+                    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 180);
+                } else if (e.sub_state == 2) {
+                    if (e.flag_up) {
+                        // Arrived flush at lower floor: release ball with immediate full control.
+                        e.flag_up = false;
+                        ball.in_tube = false;
+                        ball.position = {
+                            e.position.x,
+                            e.position.y + kNeonPlatformTopOffsetY + ball.radius + 0.05f,
+                            e.position.z,
+                        };
+                        ball.prev_position = ball.position;
+                        ball.velocity = {};
+                        ball.on_ground = true;
+                        ball.no_control_timer = 0;
+                        hb::physics::BallPhysics::grant_dizzy_immunity(ball, 120);
                     }
-                    if (ball.velocity.y > e.velocity.y) {
-                        ball.velocity.y = e.velocity.y;
+                    // Stay flush at bottom while player is still on/near platform; return up after they leave.
+                    const bool still_on_pad =
+                        (horiz <= 58.0f && std::abs(delta.y) <= ball.radius + 40.0f);
+                    if (still_on_pad) {
+                        e.state_ticks = 45;
+                    } else if (--e.state_ticks <= 0) {
+                        e.sub_state = 3;
+                        e.state_ticks = 0;
                     }
                 }
                 break;

@@ -1910,6 +1910,183 @@ void test_race6_lifter_and_speed_cylinder() {
 #endif
 }
 
+void test_race7_neon_platform_lift_flush_and_exit() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Synthetic NeonPlatform flush-landing, hold, free horizontal exit, and repeatable return (CI-safe)
+    {
+        hb::physics::CollisionWorld lower_cw;
+        std::vector<hb::physics::CollisionTriangle> floor_tris;
+        floor_tris.push_back(make_tri({-400.0f, -440.0f, -400.0f}, {400.0f, -440.0f, 400.0f}, {400.0f, -440.0f, -400.0f}));
+        floor_tris.push_back(make_tri({-400.0f, -440.0f, -400.0f}, {-400.0f, -440.0f, 400.0f}, {400.0f, -440.0f, 400.0f}));
+        lower_cw.build_from_triangles(std::move(floor_tris));
+
+        auto disc_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> disc_tris;
+        disc_tris.push_back(make_tri({-42.75f, 9.5f, -42.75f}, {42.75f, 9.5f, 42.75f}, {42.75f, 9.5f, -42.75f}));
+        disc_tris.push_back(make_tri({-42.75f, 9.5f, -42.75f}, {-42.75f, 9.5f, 42.75f}, {42.75f, 9.5f, 42.75f}));
+        disc_cw->build_from_triangles(std::move(disc_tris));
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("NEONPLATFORM", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelDark");
+        dw.register_prefab_collider("Levels/LevelDark-NeonPlatform.MESHWORLD", disc_cw);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::NeonPlatform) == 1);
+
+        auto run_ride = [&]() {
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, {15.0f, 36.0f, -10.0f});
+            int32_t bonus = 0;
+            std::vector<hb::physics::DynamicColliderInstance> cols;
+            int ride_sfx = 0;
+            for (int t = 0; t < 160; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                hb::physics::BallPhysics::step_fixed(ball, lower_cw, nullptr, cols);
+                std::vector<hb::game::GameEvent> evs;
+                dw.step_interactions_post_physics(ball, lower_cw, bonus, &evs);
+                for (const auto& ev : evs) {
+                    if (ev.sfx_hint == "NeonRide") {
+                        ++ride_sfx;
+                    }
+                }
+            }
+            const auto& plat = dw.entities()[0];
+            EXPECT_TRUE(ride_sfx == 1);
+            EXPECT_TRUE(std::abs((plat.position.y + 9.5f) - (-440.0f)) < 0.05f);
+            EXPECT_TRUE(std::abs(ball.position.y - (-414.0f)) < 2.0f);
+            EXPECT_TRUE(!ball.in_tube && ball.no_control_timer == 0 && ball.on_ground);
+
+            // Lift remains flush at bottom while player sits stationary on it
+            for (int t = 0; t < 60; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                hb::physics::BallPhysics::step_fixed(ball, lower_cw, nullptr, cols);
+                dw.step_interactions_post_physics(ball, lower_cw, bonus, nullptr);
+            }
+            EXPECT_TRUE(plat.sub_state == 2);
+            EXPECT_TRUE(std::abs((plat.position.y + 9.5f) - (-440.0f)) < 0.05f);
+
+            // Roll ball freely off onto lower floor along -Z
+            for (int t = 0; t < 80; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, -1.0f}, 0.12f);
+                hb::physics::BallPhysics::step_fixed(ball, lower_cw, nullptr, cols);
+                dw.step_interactions_post_physics(ball, lower_cw, bonus, nullptr);
+            }
+            EXPECT_TRUE(ball.position.z < -90.0f);
+            EXPECT_TRUE(ball.on_ground && std::abs(ball.position.y - (-414.0f)) < 2.0f);
+
+            // Lift automatically returns to top (home_pos.y) after ball leaves
+            for (int t = 0; t < 260; ++t) {
+                dw.step_kinematics_pre_physics();
+                dw.step_interactions_post_physics(ball, lower_cw, bonus, nullptr);
+            }
+            EXPECT_TRUE(std::abs(plat.position.y) < 0.1f && plat.sub_state == 0);
+        };
+
+        run_ride();
+        run_ride();  // verify repeatable second ride
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (!fs::exists(levels_dir / "LevelDark.MESHWORLD")) {
+        return;
+    }
+
+    const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "LevelDark.MESHWORLD").string());
+    EXPECT_TRUE(wres.ok);
+    hb::physics::CollisionWorld cw;
+    cw.build_from_meshworld(wres.world);
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(wres.world, "LevelDark");
+    dw.load_prefab_colliders(levels_dir.string());
+    EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::NeonPlatform) == 4);
+
+    // 2. Real LevelDark Tube #0: approach from upper floor -> ride down flush -> exit freely along -Z
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {1222.21f - 90.0f, -1252.6f + 26.0f, -1597.10f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        for (int t = 0; t < 220; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            if (t < 45) {
+                hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            }
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+
+        const hb::game::DynamicEntity* plat0 = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::NeonPlatform &&
+                std::abs(e.home_pos.x - 1222.21f) < 1.0f) {
+                plat0 = &e;
+                break;
+            }
+        }
+        EXPECT_TRUE(plat0 != nullptr);
+        EXPECT_TRUE(!ball.in_tube && ball.no_control_timer == 0 && !ball.death_pending);
+        EXPECT_TRUE(std::abs((plat0->position.y + 9.5f) - (-1711.334f)) < 0.5f);
+
+        // Roll out horizontally along open -Z exit onto lower checkerboard track
+        for (int t = 0; t < 90; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, -1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.position.z < -1597.10f - 100.0f);
+        EXPECT_TRUE(std::abs(ball.position.y - (-1711.334f + 26.0f)) < 2.5f);
+        EXPECT_TRUE(ball.on_ground && !ball.death_pending);
+    }
+
+    // 3. Verify all 4 LevelDark NeonPlatforms calibrate flush with their exact lower checkerboard floors
+    {
+        struct ExpectedNP {
+            float x;
+            float lower_floor_y;
+        };
+        const ExpectedNP expected[4] = {
+            {1222.21f, -1711.334f},
+            {1651.00f, -2400.367f},
+            {3090.48f, -3313.315f},
+            {5275.15f, -4763.529f},
+        };
+        for (const auto& exp : expected) {
+            const hb::game::DynamicEntity* found = nullptr;
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::NeonPlatform &&
+                    std::abs(e.home_pos.x - exp.x) < 1.0f) {
+                    found = &e;
+                    break;
+                }
+            }
+            EXPECT_TRUE(found != nullptr);
+            EXPECT_TRUE(std::abs((found->aux_pos.y + 9.5f) - exp.lower_floor_y) < 0.5f);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1932,6 +2109,7 @@ int main() {
     test_allrace_badball_and_upward_bridge();
     test_race5_catapult_and_90deg_trapdoor();
     test_race6_lifter_and_speed_cylinder();
+    test_race7_neon_platform_lift_flush_and_exit();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
