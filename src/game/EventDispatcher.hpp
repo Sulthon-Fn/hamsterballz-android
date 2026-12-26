@@ -33,6 +33,7 @@ struct GameEvent {
         Respawn,
         ScoreAwarded,
         WallBounce,
+        FloorLand,
         PipeDropIn,
         PipePopOut,
         PipeBonk,
@@ -44,6 +45,8 @@ struct GameEvent {
     std::string message;
     int32_t score_delta = 0;
     hb::math::Vec3 position{};
+    float intensity = 1.0f;
+    std::string sfx_hint;
 };
 
 class EventDispatcher {

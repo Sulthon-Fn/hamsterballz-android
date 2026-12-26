@@ -171,6 +171,11 @@ public:
     /** Counts entities matching a given kind. */
     [[nodiscard]] size_t count_kind(DynamicEntityKind kind) const noexcept;
 
+    /** Linear proximity gain [0..1] to the nearest active Fan (for looping fan-blow ambient). */
+    [[nodiscard]] float nearest_fan_proximity(const hb::math::Vec3& listener_pos,
+                                              float min_rolloff = 120.0f,
+                                              float max_rolloff = 1400.0f) const noexcept;
+
 private:
     void step_kinematic_only(DynamicEntity& e);
     static void clamp_vec_finite(hb::math::Vec3& v, float max_len);

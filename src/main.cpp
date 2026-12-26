@@ -43,6 +43,9 @@ struct AppOptions {
     std::string race_arg;
     std::string screenshot_path;
     bool mute_audio = false;
+    bool audio_debug = false;
+    float sfx_volume = 0.85f;
+    float music_volume = 0.65f;
     int width = 1280;
     int height = 720;
     bool use_free_camera = false;
@@ -209,7 +212,10 @@ void print_usage(const char* argv0) {
               << "  --sounds <dir>             Sounds directory (63 .ogg SFX files)\n"
               << "  --music <dir>              Music directory (Music.mo3)\n"
               << "  --jukebox <path.xml>       Jukebox.xml track order mapping\n"
-              << "  --mute                     Start with audio muted\n"
+              << "  --sfx-volume <0..1>        SFX volume scale (default: 0.85)\n"
+              << "  --music-volume <0..1>      Music volume scale (default: 0.65)\n"
+              << "  --mute, --mute-audio       Start with audio muted\n"
+              << "  --audio-debug              Log triggered SFX cues to console\n"
               << "  --camera <follow|free>     Initial camera mode (default: follow)\n"
               << "  --orbit-angle <rad>        Override FollowCamera orbit angle\n"
               << "  --orbit-dist <units>       Override FollowCamera orbit distance\n"
@@ -254,8 +260,16 @@ bool parse_args(int argc, char** argv, AppOptions& opts) {
             if (!next_val(opts.music_dir)) return false;
         } else if (arg == "--jukebox") {
             if (!next_val(opts.jukebox_path)) return false;
-        } else if (arg == "--mute") {
+        } else if (arg == "--sfx-volume") {
+            if (!next_val(val)) return false;
+            opts.sfx_volume = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+        } else if (arg == "--music-volume") {
+            if (!next_val(val)) return false;
+            opts.music_volume = std::clamp(std::strtof(val.c_str(), nullptr), 0.0f, 1.0f);
+        } else if (arg == "--mute" || arg == "--mute-audio") {
             opts.mute_audio = true;
+        } else if (arg == "--audio-debug") {
+            opts.audio_debug = true;
         } else if (arg == "--screenshot") {
             if (!next_val(opts.screenshot_path)) return false;
         } else if (arg == "--camera") {
@@ -335,7 +349,8 @@ int main(int argc, char** argv) {
     const bool explicit_race_given = !opts.race_arg.empty();
     const bool offscreen_mode = !opts.screenshot_path.empty();
 
-    if (opts.level_path.empty() || opts.textures_dir.empty() || opts.fonts_dir.empty()) {
+    if (opts.level_path.empty() || opts.textures_dir.empty() ||
+        opts.fonts_dir.empty() || opts.sounds_dir.empty()) {
         std::string expected_path;
         if (!auto_discover_assets(opts, expected_path) && opts.level_path.empty()) {
             log_error("Could not auto-discover assets. Expected level at '" + expected_path + "'.");
@@ -889,6 +904,9 @@ int main(int argc, char** argv) {
         acfg.jukebox_path = opts.jukebox_path;
         acfg.open_device = !offscreen_mode;
         acfg.start_muted = opts.mute_audio;
+        acfg.debug_log = opts.audio_debug;
+        acfg.sfx_volume = opts.sfx_volume;
+        acfg.music_volume = opts.music_volume;
         std::string awarn;
         audio_engine.init(acfg, awarn);
         if (!awarn.empty()) {
@@ -937,6 +955,7 @@ int main(int argc, char** argv) {
         }
         switch (act) {
             case hb::game::MenuAction::SelectionChanged:
+                audio_engine.play_ui_move();
                 break;
             case hb::game::MenuAction::StartSelectedRace:
                 if (const auto* sel = level_menu.selected_race()) {
@@ -1052,10 +1071,12 @@ int main(int argc, char** argv) {
                 if (in_menu) {
                     if (ev.key.scancode == SDL_SCANCODE_UP || ev.key.scancode == SDL_SCANCODE_W) {
                         level_menu.move_selection(-1);
+                        audio_engine.play_ui_move();
                         continue;
                     }
                     if (ev.key.scancode == SDL_SCANCODE_DOWN || ev.key.scancode == SDL_SCANCODE_S) {
                         level_menu.move_selection(1);
+                        audio_engine.play_ui_move();
                         continue;
                     }
                     if (ev.key.scancode == SDL_SCANCODE_RETURN || ev.key.scancode == SDL_SCANCODE_SPACE) {
@@ -1109,10 +1130,12 @@ int main(int argc, char** argv) {
                 if (in_menu) {
                     if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_UP) {
                         level_menu.move_selection(-1);
+                        audio_engine.play_ui_move();
                         continue;
                     }
                     if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_DPAD_DOWN) {
                         level_menu.move_selection(1);
+                        audio_engine.play_ui_move();
                         continue;
                     }
                     if (ev.gbutton.button == SDL_GAMEPAD_BUTTON_SOUTH) {
@@ -1140,8 +1163,10 @@ int main(int argc, char** argv) {
             if (ev.type == SDL_EVENT_MOUSE_WHEEL && in_menu) {
                 if (ev.wheel.y > 0.0f) {
                     level_menu.scroll_by(-1);
+                    audio_engine.play_ui_move();
                 } else if (ev.wheel.y < 0.0f) {
                     level_menu.scroll_by(1);
+                    audio_engine.play_ui_move();
                 }
                 continue;
             }
@@ -1354,6 +1379,11 @@ int main(int argc, char** argv) {
         const bool roll_active = (phase == hb::game::RacePhase::Racing &&
                                   !ball.is_stunned && !ball.in_tarpit && !use_free_cam);
         audio_engine.update_ball_rolling(ball.velocity.length(), ball.on_ground, roll_active);
+        const float fan_prox = (phase == hb::game::RacePhase::Racing && !use_free_cam)
+            ? dynamic_world.nearest_fan_proximity(ball.position)
+            : 0.0f;
+        audio_engine.update_mechanical_ambient("fan-blow", fan_prox,
+                                               phase == hb::game::RacePhase::Racing && !use_free_cam);
         audio_engine.sync_race_phase(phase, race_controller.current_race());
 
         const float aspect = static_cast<float>(std::max(win_w, 1)) /

@@ -194,23 +194,115 @@ void test_audio_engine_headless() {
 
     // Process gameplay events cleanly without hardware or loaded sounds
     std::vector<hb::game::GameEvent> evs = {
-        {hb::game::GameEvent::Kind::CountdownReady, "READY", 0, {}},
-        {hb::game::GameEvent::Kind::CountdownSet,   "SET",   0, {}},
-        {hb::game::GameEvent::Kind::CountdownGo,    "GO!",   0, {}},
-        {hb::game::GameEvent::Kind::WallBounce,     "",      0, {10.0f, 0.0f, 0.0f}},
-        {hb::game::GameEvent::Kind::BumperHit,      "",      0, {20.0f, 0.0f, 0.0f}},
-        {hb::game::GameEvent::Kind::PipeDropIn,     "",      0, {}},
-        {hb::game::GameEvent::Kind::PipeBonk,       "",      0, {}},
-        {hb::game::GameEvent::Kind::PipePopOut,     "",      0, {}},
-        {hb::game::GameEvent::Kind::Shrink,         "",      0, {}},
-        {hb::game::GameEvent::Kind::Grow,           "",      0, {}},
-        {hb::game::GameEvent::Kind::Shatter,        "",      0, {}},
-        {hb::game::GameEvent::Kind::Respawn,        "",      0, {}},
-        {hb::game::GameEvent::Kind::GoalReached,    "GOAL!", 0, {}},
+        {hb::game::GameEvent::Kind::CountdownReady, "READY", 0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::CountdownSet,   "SET",   0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::CountdownGo,    "GO!",   0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::WallBounce,     "",      0, {10.0f, 0.0f, 0.0f}, 0.7f, ""},
+        {hb::game::GameEvent::Kind::FloorLand,      "",      0, {10.0f, 0.0f, 0.0f}, 0.6f, ""},
+        {hb::game::GameEvent::Kind::BumperHit,      "",      0, {20.0f, 0.0f, 0.0f}, 1.0f, "Billiard"},
+        {hb::game::GameEvent::Kind::PipeDropIn,     "",      0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::PipeBonk,       "",      0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::PipePopOut,     "",      0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::Shrink,         "",      0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::Grow,           "",      0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::Shatter,        "",      0, {}, 1.0f, "BallBreak"},
+        {hb::game::GameEvent::Kind::Respawn,        "",      0, {}, 1.0f, ""},
+        {hb::game::GameEvent::Kind::GoalReached,    "GOAL!", 0, {}, 1.0f, "Unlock"},
     };
     engine.process_game_events(evs);
     engine.play_ui_click();
+    engine.play_ui_move();
     expect_true(true, "All gameplay & UI events dispatched cleanly in headless mode");
+}
+
+void test_mixer_cooldown_priority_ambient_and_softclip() {
+    std::cout << "\n=== Test 3b: Cooldown, Priority Voice Cap, Ambient Loop & Soft-Clip ===\n";
+
+    hb::audio::AudioEngine engine;
+    hb::audio::AudioConfig cfg;
+    cfg.open_device = false;
+    cfg.sfx_volume = 1.0f;
+    cfg.music_volume = 0.0f;
+    std::string warn;
+    (void)engine.init(cfg, warn);
+
+    // Register synthetic full-scale 44.1 kHz sine buffers (100% CI-safe without assets/)
+    auto make_sine = [](size_t frames, float amp) {
+        hb::audio::PcmSound s;
+        s.sample_rate = hb::audio::AudioEngine::kOutputSampleRate;
+        s.channels = 1;
+        s.samples.resize(frames);
+        for (size_t i = 0; i < frames; ++i) {
+            s.samples[i] = amp * std::sin(static_cast<float>(i) * 0.08f);
+        }
+        return s;
+    };
+    engine.register_pcm_sound("Collide", make_sine(22050, 0.9f));
+    engine.register_pcm_sound("Unlock", make_sine(22050, 0.9f));
+    engine.register_pcm_sound("fan-blow", make_sine(22050, 0.4f));
+
+    // 1. AudioSettings apply / readback
+    engine.apply_settings({0.75f, 0.40f, false});
+    const auto st = engine.settings();
+    expect_true(std::abs(st.sfx_volume - 0.75f) < 1e-4f &&
+                    std::abs(st.music_volume - 0.40f) < 1e-4f &&
+                    !st.muted,
+                "AudioSettings apply/readback matches");
+    engine.set_sfx_volume(1.0f);
+
+    // 2. Cooldown blocks rapid collision spam, allows replay after cooldown elapses
+    expect_true(engine.play_sfx_2d("Collide", 0.8f, 1.0f, hb::audio::SfxPriority::Low, 0.08f),
+                "First Collide plays cleanly");
+    expect_true(!engine.play_sfx_2d("Collide", 0.8f, 1.0f, hb::audio::SfxPriority::Low, 0.08f),
+                "Immediate repeat Collide blocked by cooldown");
+    engine.advance_time(0.10);
+    expect_true(engine.play_sfx_2d("Collide", 0.8f, 1.0f, hb::audio::SfxPriority::Low, 0.08f),
+                "Collide replays cleanly after cooldown expires");
+
+    // 3. Priority voice cap: Critical steals Low, Low cannot steal Critical
+    engine.shutdown();
+    (void)engine.init(cfg, warn);
+    engine.register_pcm_sound("Collide", make_sine(22050, 0.9f));
+    engine.register_pcm_sound("Unlock", make_sine(22050, 0.9f));
+    engine.register_pcm_sound("fan-blow", make_sine(22050, 0.4f));
+    for (size_t i = 0; i < hb::audio::AudioEngine::kMaxSfxVoices; ++i) {
+        (void)engine.play_sfx_2d("Collide", 0.8f, 1.0f, hb::audio::SfxPriority::Low, 0.0f);
+    }
+    expect_true(engine.active_voice_count() == hb::audio::AudioEngine::kMaxSfxVoices,
+                "Voice pool reaches exact cap (32)");
+    expect_true(engine.play_sfx_2d("Unlock", 0.9f, 1.0f, hb::audio::SfxPriority::Critical, 0.0f),
+                "Critical voice steals a Low slot when pool is full");
+    expect_true(engine.active_voice_count_with_priority(hb::audio::SfxPriority::Critical) == 1,
+                "Critical voice tracked accurately after steal");
+
+    // Fill all 32 slots with Critical -> Low must be rejected
+    for (size_t i = 0; i < hb::audio::AudioEngine::kMaxSfxVoices; ++i) {
+        (void)engine.play_sfx_2d("Unlock", 0.9f, 1.0f, hb::audio::SfxPriority::Critical, 0.0f);
+    }
+    expect_true(!engine.play_sfx_2d("Collide", 0.8f, 1.0f, hb::audio::SfxPriority::Low, 0.0f),
+                "Low-priority scrape rejected when all 32 slots are Critical");
+
+    // 4. Soft-clipping headroom check with 32 overlapping loud voices
+    float mix[1024] = {};
+    engine.mix_frames(mix, 512);
+    bool bounded_and_finite = true;
+    for (float s : mix) {
+        if (!std::isfinite(s) || std::abs(s) > 1.0001f) {
+            bounded_and_finite = false;
+            break;
+        }
+    }
+    expect_true(bounded_and_finite, "32 overlapping loud voices stay finite & clamped in [-1, 1]");
+
+    // 5. Mechanical ambient loop smooth ramp & fade
+    for (int i = 0; i < 15; ++i) {
+        engine.update_mechanical_ambient("fan-blow", 0.9f, true);
+    }
+    expect_true(engine.ambient_volume() > 0.25f, "Mechanical ambient ramps up when active near fan");
+    for (int i = 0; i < 40; ++i) {
+        engine.update_mechanical_ambient("fan-blow", 0.0f, false);
+    }
+    expect_true(engine.ambient_volume() < 0.01f, "Mechanical ambient fades smoothly to silence");
 }
 
 void test_real_audio_assets_if_available() {
@@ -258,14 +350,27 @@ void test_real_audio_assets_if_available() {
             hb::audio::PcmSound pcm;
             std::string derr;
             if (hb::audio::OggDecoder::decode_file(entry.path().string(), pcm, derr) &&
-                pcm.valid() && pcm.frame_count() > 0) {
-                ++ok_ogg;
+                pcm.valid() && pcm.frame_count() > 0 &&
+                (pcm.channels == 1 || pcm.channels == 2) &&
+                (pcm.sample_rate == 22050 || pcm.sample_rate == 44100)) {
+                bool finite_ok = true;
+                for (float s : pcm.samples) {
+                    if (!std::isfinite(s)) {
+                        finite_ok = false;
+                        break;
+                    }
+                }
+                if (finite_ok) {
+                    ++ok_ogg;
+                } else {
+                    std::cerr << "  Non-finite sample in " << entry.path().filename().string() << "\n";
+                }
             } else {
                 std::cerr << "  Failed decoding " << entry.path().filename().string() << ": " << derr << "\n";
             }
         }
-        expect_true(total_ogg > 0 && ok_ogg == total_ogg,
-                    "Decoded all local Sounds/*.ogg via stb_vorbis (" +
+        expect_true(total_ogg == 63 && ok_ogg == total_ogg,
+                    "Decoded 63/63 local Sounds/*.ogg cleanly with valid rate/channels & zero NaN/Inf (" +
                         std::to_string(ok_ogg) + "/" + std::to_string(total_ogg) + ")");
 
         // Verify headless AudioEngine preload & mix of real SFX
@@ -300,6 +405,7 @@ int main() {
     test_jukebox_parser_synthetic();
     test_ogg_decoder_invalid_inputs();
     test_audio_engine_headless();
+    test_mixer_cooldown_priority_ambient_and_softclip();
     test_real_audio_assets_if_available();
 
     if (g_failures > 0) {

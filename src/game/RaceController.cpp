@@ -95,11 +95,11 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
 
     if (phase_ == RacePhase::Countdown) {
         if (countdown_ticks_ == kCountdownDurationTicks && out_events != nullptr) {
-            out_events->push_back(GameEvent{GameEvent::Kind::CountdownReady, "READY", 0, ball.position});
+            out_events->push_back(GameEvent{GameEvent::Kind::CountdownReady, "READY", 0, ball.position, 1.0f, ""});
         } else if (countdown_ticks_ == 200 && out_events != nullptr) {
-            out_events->push_back(GameEvent{GameEvent::Kind::CountdownSet, "SET", 0, ball.position});
+            out_events->push_back(GameEvent{GameEvent::Kind::CountdownSet, "SET", 0, ball.position, 1.0f, ""});
         } else if (countdown_ticks_ == 100 && out_events != nullptr) {
-            out_events->push_back(GameEvent{GameEvent::Kind::CountdownGo, "GO!", 0, ball.position});
+            out_events->push_back(GameEvent{GameEvent::Kind::CountdownGo, "GO!", 0, ball.position, 1.0f, ""});
         }
 
         // Keep ball gently pinned at spawn with zero input during countdown.
@@ -162,7 +162,8 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
     }
 
     for (const auto& ge : scratch_game_events_) {
-        if (!ge.message.empty() && ge.kind != GameEvent::Kind::WallBounce) {
+        if (!ge.message.empty() && ge.kind != GameEvent::Kind::WallBounce &&
+            ge.kind != GameEvent::Kind::FloorLand) {
             set_banner(ge.message);
         }
         if (out_events != nullptr) {
@@ -179,12 +180,21 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
         awarded_medal_ = rules_.evaluate_medal(elapsed_sec);
         record_finish(current_race_.index, elapsed_ticks_, awarded_medal_);
         set_banner(awarded_medal_ == Medal::None ? "FINISHED - NO RANK" : "GOAL REACHED!", 240);
+        if (out_events != nullptr) {
+            if (awarded_medal_ == Medal::None) {
+                out_events->push_back(GameEvent{
+                    GameEvent::Kind::GoalReached, "FINISHED - NO RANK", 0, ball.position, 1.0f, "popup"});
+            } else if (awarded_medal_ == Medal::GoldenWeasel || awarded_medal_ == Medal::Gold) {
+                out_events->push_back(GameEvent{
+                    GameEvent::Kind::ScoreAwarded, "MEDAL!", 0, ball.position, 1.0f, "Bing"});
+            }
+        }
     } else if (rules_.eliminate_on_time_up && remaining_ticks_ <= 0) {
         phase_ = RacePhase::TimeUp;
         awarded_medal_ = Medal::None;
         set_banner("TIME UP!", 240);
         if (out_events != nullptr) {
-            out_events->push_back(GameEvent{GameEvent::Kind::TimeUp, "TIME UP!", 0, ball.position});
+            out_events->push_back(GameEvent{GameEvent::Kind::TimeUp, "TIME UP!", 0, ball.position, 1.0f, ""});
         }
     }
 }

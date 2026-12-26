@@ -230,9 +230,11 @@ void push_event(std::vector<GameEvent>* out_events,
                 GameEvent::Kind kind,
                 std::string message,
                 int32_t score_delta,
-                const hb::math::Vec3& pos) {
+                const hb::math::Vec3& pos,
+                std::string sfx_hint = {}) {
     if (out_events != nullptr) {
-        out_events->push_back(GameEvent{kind, std::move(message), score_delta, pos});
+        out_events->push_back(
+            GameEvent{kind, std::move(message), score_delta, pos, 1.0f, std::move(sfx_hint)});
     }
 }
 
@@ -318,6 +320,32 @@ size_t DynamicWorld::count_kind(DynamicEntityKind kind) const noexcept {
         }
     }
     return n;
+}
+
+float DynamicWorld::nearest_fan_proximity(const hb::math::Vec3& listener_pos,
+                                          float min_rolloff,
+                                          float max_rolloff) const noexcept {
+    float best = 0.0f;
+    const float range = (max_rolloff > min_rolloff) ? (max_rolloff - min_rolloff) : 1.0f;
+    for (const auto& e : entities_) {
+        if (!e.active || e.kind != DynamicEntityKind::Fan) {
+            continue;
+        }
+        const float dist = (e.position - listener_pos).length();
+        float gain = 0.0f;
+        if (dist <= min_rolloff) {
+            gain = 1.0f;
+        } else if (dist < max_rolloff) {
+            gain = 1.0f - (dist - min_rolloff) / range;
+        }
+        if (e.flag_super) {
+            gain = std::min(1.0f, gain * 1.15f);
+        } else if (e.flag_slow) {
+            gain *= 0.65f;
+        }
+        best = std::max(best, gain);
+    }
+    return best;
 }
 
 std::vector<std::string> DynamicWorld::unique_asset_paths() const {
@@ -912,7 +940,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
 
                     if (e.cooldown_ticks == 0) {
                         e.cooldown_ticks = 20;
-                        push_event(out_events, GameEvent::Kind::BumperHit, "8-BALL BUMP!", 0, e.position);
+                        push_event(out_events, GameEvent::Kind::BumperHit, "8-BALL BUMP!", 0, e.position, "Billiard");
                     }
                 }
             }
@@ -959,7 +987,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     }
                     if (e.cooldown_ticks == 0) {
                         e.cooldown_ticks = 45;
-                        push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position);
+                        push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position, "SpeedCylinder");
                     }
                 }
                 break;
@@ -969,7 +997,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     e.consumed = true;
                     out_bonus_ticks += 1000;  // +10.0s @ 100 Hz
                     ball.score += 500;
-                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "+10s TIME BONUS!", 500, e.position);
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "+10s TIME BONUS!", 500, e.position, "buzzbonus");
                 }
                 break;
             case DynamicEntityKind::Secret:
@@ -977,14 +1005,14 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 if (!e.consumed && dist <= 55.0f) {
                     e.consumed = true;
                     ball.score += 1000;
-                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "SECRET BONUS! +1000", 1000, e.position);
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "SECRET BONUS! +1000", 1000, e.position, "Unlock");
                 }
                 break;
             case DynamicEntityKind::GlassBonus:
                 if (!e.consumed && dist <= 62.0f) {
                     e.consumed = true;
                     ball.score += 500;
-                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "GLASS BONUS! +500", 500, e.position);
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "GLASS BONUS! +500", 500, e.position, "GlassBonus");
                 }
                 break;
             case DynamicEntityKind::MouseTrap:
@@ -1000,7 +1028,8 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     ball.velocity += fwd * 2.5f;
                     ball.on_ground = false;
                     push_event(out_events, GameEvent::Kind::JumpPad,
-                               e.kind == DynamicEntityKind::MouseTrap ? "SNAP!" : "LAUNCH!", 0, e.position);
+                               e.kind == DynamicEntityKind::MouseTrap ? "SNAP!" : "LAUNCH!", 0, e.position,
+                               e.kind == DynamicEntityKind::MouseTrap ? "Snap" : "Catapult");
                 }
                 break;
             case DynamicEntityKind::Bell:
@@ -1008,7 +1037,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     e.action_ticks = 60;
                     e.cooldown_ticks = 60;
                     ball.score += 250;
-                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "DING! +250", 250, e.position);
+                    push_event(out_events, GameEvent::Kind::ScoreAwarded, "DING! +250", 250, e.position, "Bell");
                 }
                 break;
             case DynamicEntityKind::Lifter: {
@@ -1054,8 +1083,17 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     const bool is_sharp = (e.kind == DynamicEntityKind::Sawblade ||
                                            e.kind == DynamicEntityKind::Chomper ||
                                            e.kind == DynamicEntityKind::Mace);
+                    std::string sfx = "GearClank";
+                    switch (e.kind) {
+                        case DynamicEntityKind::Chomper: sfx = "Chomp"; break;
+                        case DynamicEntityKind::Sawblade: sfx = "SawCut"; break;
+                        case DynamicEntityKind::Bonk: sfx = "Thwomp"; break;
+                        case DynamicEntityKind::BlockDawg: sfx = "DawgSmash"; break;
+                        case DynamicEntityKind::Trode: sfx = "sizzle"; break;
+                        default: break;
+                    }
                     apply_radial_knockback(ball, e.position, 4.2f, 2.2f, is_sharp);
-                    push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, e.position);
+                    push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, e.position, std::move(sfx));
                 }
                 break;
             case DynamicEntityKind::Judge:

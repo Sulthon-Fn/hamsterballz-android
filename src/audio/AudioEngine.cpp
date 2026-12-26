@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <vector>
 
 #if defined(HAMSTERBALL_HAS_SDL3)
 #include <SDL3/SDL_iostream.h>
+#include <SDL3/SDL_log.h>
 #endif
 
 #if defined(HAMSTERBALL_HAS_OPENMPT)
@@ -18,6 +20,10 @@
 namespace hb::audio {
 
 namespace {
+
+constexpr float kHeadroomGain = 0.88f;
+constexpr double kOneShotFadeInSamples = 64.0;     // ~1.45 ms @ 44.1 kHz
+constexpr float kLoopSmoothPerSample = 0.00126f;   // ~18 ms exponential ramp @ 44.1 kHz
 
 std::string to_upper(std::string_view s) {
     std::string out;
@@ -56,8 +62,24 @@ std::string resolve_file_ci(const std::string& dir, const std::string& filename)
     return direct.string();
 }
 
+void sanitize_pcm_samples(PcmSound& sound) {
+    for (float& s : sound.samples) {
+        if (!std::isfinite(s)) {
+            s = 0.0f;
+        } else if (s > 1.0f) {
+            s = 1.0f;
+        } else if (s < -1.0f) {
+            s = -1.0f;
+        }
+    }
+}
+
 void resample_to_target_rate(PcmSound& sound, int32_t target_rate) {
-    if (!sound.valid() || sound.sample_rate == target_rate) {
+    if (!sound.valid()) {
+        return;
+    }
+    if (sound.sample_rate == target_rate) {
+        sanitize_pcm_samples(sound);
         return;
     }
 
@@ -78,6 +100,7 @@ void resample_to_target_rate(PcmSound& sound, int32_t target_rate) {
                     resampled.resize(static_cast<size_t>(got) / sizeof(float));
                     sound.samples = std::move(resampled);
                     sound.sample_rate = target_rate;
+                    sanitize_pcm_samples(sound);
                     SDL_DestroyAudioStream(conv);
                     return;
                 }
@@ -91,10 +114,12 @@ void resample_to_target_rate(PcmSound& sound, int32_t target_rate) {
     const size_t in_frames = sound.frame_count();
     if (in_frames < 2) {
         sound.sample_rate = target_rate;
+        sanitize_pcm_samples(sound);
         return;
     }
     const double ratio = static_cast<double>(target_rate) / static_cast<double>(sound.sample_rate);
-    const size_t out_frames = std::max<size_t>(1, static_cast<size_t>(std::llround(static_cast<double>(in_frames) * ratio)));
+    const size_t out_frames = std::max<size_t>(
+        1, static_cast<size_t>(std::llround(static_cast<double>(in_frames) * ratio)));
     const int32_t ch = sound.channels;
     std::vector<float> out(out_frames * static_cast<size_t>(ch));
     for (size_t i = 0; i < out_frames; ++i) {
@@ -110,6 +135,7 @@ void resample_to_target_rate(PcmSound& sound, int32_t target_rate) {
     }
     sound.samples = std::move(out);
     sound.sample_rate = target_rate;
+    sanitize_pcm_samples(sound);
 }
 
 #if defined(HAMSTERBALL_HAS_OPENMPT)
@@ -157,10 +183,25 @@ bool AudioEngine::has_openmpt() const noexcept {
 #endif
 }
 
+float AudioEngine::soft_clip(float x) noexcept {
+    if (!std::isfinite(x)) {
+        return 0.0f;
+    }
+    const float abs_x = std::abs(x);
+    constexpr float kKnee = 0.85f;
+    if (abs_x <= kKnee) {
+        return x;
+    }
+    const float excess = (abs_x - kKnee) / (1.0f - kKnee);
+    const float shaped = kKnee + (1.0f - kKnee) * std::tanh(excess);
+    return (x >= 0.0f) ? shaped : -shaped;
+}
+
 bool AudioEngine::init(const AudioConfig& cfg, std::string& warning_out) {
     shutdown();
     config_ = cfg;
     muted_ = cfg.start_muted;
+    debug_log_ = cfg.debug_log;
     paused_ = false;
     sfx_volume_ = std::clamp(cfg.sfx_volume, 0.0f, 1.0f);
     music_volume_ = std::clamp(cfg.music_volume, 0.0f, 1.0f);
@@ -240,11 +281,21 @@ void AudioEngine::shutdown() {
     music_scratch_right_.clear();
 #endif
     voices_.fill(Voice{});
+    cooldown_until_.clear();
     sfx_cache_.clear();
+    voice_seq_counter_ = 0;
+    mixer_time_sec_ = 0.0;
     roll_sound_ = nullptr;
     roll_cursor_ = 0.0;
     rolling_volume_ = 0.0f;
+    target_rolling_volume_ = 0.0f;
     rolling_pitch_ = 1.0f;
+    target_rolling_pitch_ = 1.0f;
+    ambient_sound_ = nullptr;
+    ambient_key_.clear();
+    ambient_cursor_ = 0.0;
+    ambient_volume_ = 0.0f;
+    target_ambient_volume_ = 0.0f;
     device_open_ = false;
     music_loaded_ = false;
     music_playing_ = false;
@@ -252,6 +303,18 @@ void AudioEngine::shutdown() {
     current_music_order_ = -1;
     has_synced_phase_ = false;
     last_synced_race_index_ = -1;
+}
+
+void AudioEngine::apply_settings(const AudioSettings& s) {
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    sfx_volume_ = std::clamp(s.sfx_volume, 0.0f, 1.0f);
+    music_volume_ = std::clamp(s.music_volume, 0.0f, 1.0f);
+    muted_ = s.muted;
+}
+
+AudioSettings AudioEngine::settings() const {
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    return AudioSettings{sfx_volume_, music_volume_, muted_};
 }
 
 void AudioEngine::set_muted(bool muted) {
@@ -285,10 +348,23 @@ void AudioEngine::set_music_volume(float vol) {
     music_volume_ = std::clamp(vol, 0.0f, 1.0f);
 }
 
+void AudioEngine::set_debug_log(bool enabled) {
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    debug_log_ = enabled;
+}
+
 void AudioEngine::set_listener(const hb::math::Vec3& pos, const hb::math::Vec3& right_axis) {
     std::lock_guard<std::mutex> lock(mix_mutex_);
     listener_pos_ = pos;
     listener_right_ = right_axis.normalized({1.0f, 0.0f, 0.0f});
+}
+
+void AudioEngine::advance_time(double dt_seconds) {
+    if (dt_seconds <= 0.0 || !std::isfinite(dt_seconds)) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    mixer_time_sec_ += dt_seconds;
 }
 
 float AudioEngine::calculate_distance_attenuation(const hb::math::Vec3& sound_pos,
@@ -304,6 +380,28 @@ float AudioEngine::calculate_distance_attenuation(const hb::math::Vec3& sound_po
     }
     const float range = (max_rolloff > min_rolloff) ? (max_rolloff - min_rolloff) : 1.0f;
     return std::clamp(1.0f - (dist - min_rolloff) / range, 0.0f, 1.0f);
+}
+
+void AudioEngine::register_pcm_sound(const std::string& key, PcmSound sound) {
+    if (key.empty() || !sound.valid()) {
+        return;
+    }
+    resample_to_target_rate(sound, kOutputSampleRate);
+    const std::string upper_key = to_upper(key);
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    auto it = sfx_cache_.find(upper_key);
+    if (it != sfx_cache_.end()) {
+        it->second = std::move(sound);
+    } else {
+        auto [ins, ok] = sfx_cache_.emplace(upper_key, std::move(sound));
+        (void)ok;
+        it = ins;
+    }
+    if (upper_key == "ROLL") {
+        roll_sound_ = &it->second;
+    } else if (upper_key == ambient_key_) {
+        ambient_sound_ = &it->second;
+    }
 }
 
 bool AudioEngine::preload_sfx(const std::string& key) {
@@ -335,40 +433,106 @@ bool AudioEngine::preload_sfx(const std::string& key) {
     (void)inserted;
     if (upper_key == "ROLL") {
         roll_sound_ = &it->second;
+    } else if (upper_key == ambient_key_) {
+        ambient_sound_ = &it->second;
     }
     return true;
 }
 
 void AudioEngine::preload_core_sfx() {
     const char* kCoreSfx[] = {
-        "Collide", "Roll", "BallBreak", "Bumper",
+        "Collide", "Roll", "BallBreak", "BallBreakSmall", "Bumper", "Billiard", "Thwomp",
         "DropIn", "Popout", "PipeBump1", "PipeBump2", "PipeBump3",
         "GlueStuck", "Whistle", "Fwing", "Bing", "ting",
-        "BonusPop", "Unlock", "Shrink", "Grow", "Whoosh",
-        "bubble1", "popup", "Clink", "tweet", "Zoopdown",
+        "BonusPop", "buzzbonus", "Unlock", "Shrink", "Grow", "Whoosh", "Zip",
+        "bubble1", "bubble2", "popup", "minipop", "Clink", "tweet", "Zoopdown",
+        "Snap", "Catapult", "SpeedCylinder", "GlassBonus", "Bell",
+        "Chomp", "SawCut", "GearClank", "Trapdoor", "DawgSmash", "sizzle", "fan-blow",
     };
     for (const char* name : kCoreSfx) {
         preload_sfx(name);
     }
 }
 
-void AudioEngine::enqueue_voice_locked(const PcmSound* sound, float gain_l, float gain_r, float pitch) {
-    if (sound == nullptr || !sound->valid()) {
-        return;
+bool AudioEngine::check_cooldown_and_stamp_locked(const std::string& upper_key, float cooldown_sec) {
+    if (cooldown_sec <= 0.0f) {
+        return true;
     }
-    const float clamped_pitch = std::clamp(pitch, 0.25f, 3.0f);
-    for (auto& v : voices_) {
-        if (!v.active) {
-            v = Voice{true, sound, 0.0, clamped_pitch, gain_l, gain_r};
-            return;
-        }
+    const auto it = cooldown_until_.find(upper_key);
+    if (it != cooldown_until_.end() && mixer_time_sec_ < it->second) {
+        return false;
     }
-    // Circular overwrite when pool is full (matches Sound_GetNextChannel).
-    voices_[next_voice_slot_] = Voice{true, sound, 0.0, clamped_pitch, gain_l, gain_r};
-    next_voice_slot_ = (next_voice_slot_ + 1) % kMaxSfxVoices;
+    cooldown_until_[upper_key] = mixer_time_sec_ + static_cast<double>(cooldown_sec);
+    return true;
 }
 
-bool AudioEngine::play_sfx_2d(const std::string& key, float gain, float pitch) {
+bool AudioEngine::enqueue_voice_locked(const std::string& upper_key,
+                                       const PcmSound* sound,
+                                       float gain_l,
+                                       float gain_r,
+                                       float pitch,
+                                       SfxPriority priority) {
+    if (sound == nullptr || !sound->valid()) {
+        return false;
+    }
+    const float clamped_pitch = std::clamp(pitch, 0.25f, 3.0f);
+    size_t target_slot = kMaxSfxVoices;
+
+    for (size_t i = 0; i < kMaxSfxVoices; ++i) {
+        if (!voices_[i].active) {
+            target_slot = i;
+            break;
+        }
+    }
+
+    if (target_slot == kMaxSfxVoices) {
+        // Voice pool full: steal lowest-priority oldest voice only if incoming priority >= victim.
+        size_t victim = 0;
+        for (size_t i = 1; i < kMaxSfxVoices; ++i) {
+            const auto& a = voices_[i];
+            const auto& b = voices_[victim];
+            if (static_cast<uint8_t>(a.priority) < static_cast<uint8_t>(b.priority) ||
+                (a.priority == b.priority && a.age_seq < b.age_seq)) {
+                victim = i;
+            }
+        }
+        if (static_cast<uint8_t>(priority) < static_cast<uint8_t>(voices_[victim].priority)) {
+            return false;
+        }
+        target_slot = victim;
+    }
+
+    voices_[target_slot] = Voice{
+        true,
+        sound,
+        0.0,
+        clamped_pitch,
+        gain_l,
+        gain_r,
+        priority,
+        ++voice_seq_counter_,
+    };
+
+    if (debug_log_) {
+        const float max_g = std::max(gain_l, gain_r);
+#if defined(HAMSTERBALL_HAS_SDL3)
+        SDL_Log("[SFX] %s gain=%.2f pitch=%.2f prio=%u",
+                upper_key.c_str(), static_cast<double>(max_g), static_cast<double>(clamped_pitch),
+                static_cast<unsigned>(priority));
+#else
+        std::printf("[SFX] %s gain=%.2f pitch=%.2f prio=%u\n",
+                    upper_key.c_str(), static_cast<double>(max_g), static_cast<double>(clamped_pitch),
+                    static_cast<unsigned>(priority));
+#endif
+    }
+    return true;
+}
+
+bool AudioEngine::play_sfx_2d(const std::string& key,
+                              float gain,
+                              float pitch,
+                              SfxPriority priority,
+                              float cooldown_sec) {
     if (key.empty() || gain <= 0.001f) {
         return false;
     }
@@ -377,9 +541,11 @@ bool AudioEngine::play_sfx_2d(const std::string& key, float gain, float pitch) {
         std::lock_guard<std::mutex> lock(mix_mutex_);
         auto it = sfx_cache_.find(upper_key);
         if (it != sfx_cache_.end()) {
+            if (!check_cooldown_and_stamp_locked(upper_key, cooldown_sec)) {
+                return false;
+            }
             const float g = std::clamp(gain, 0.0f, 2.0f);
-            enqueue_voice_locked(&it->second, g, g, pitch);
-            return true;
+            return enqueue_voice_locked(upper_key, &it->second, g, g, pitch, priority);
         }
     }
     if (!preload_sfx(key)) {
@@ -390,15 +556,19 @@ bool AudioEngine::play_sfx_2d(const std::string& key, float gain, float pitch) {
     if (it == sfx_cache_.end()) {
         return false;
     }
+    if (!check_cooldown_and_stamp_locked(upper_key, cooldown_sec)) {
+        return false;
+    }
     const float g = std::clamp(gain, 0.0f, 2.0f);
-    enqueue_voice_locked(&it->second, g, g, pitch);
-    return true;
+    return enqueue_voice_locked(upper_key, &it->second, g, g, pitch, priority);
 }
 
 bool AudioEngine::play_sfx_3d(const std::string& key,
                               const hb::math::Vec3& pos,
                               float gain,
-                              float pitch) {
+                              float pitch,
+                              SfxPriority priority,
+                              float cooldown_sec) {
     hb::math::Vec3 lpos;
     hb::math::Vec3 lright;
     {
@@ -424,8 +594,10 @@ bool AudioEngine::play_sfx_3d(const std::string& key,
         std::lock_guard<std::mutex> lock(mix_mutex_);
         auto it = sfx_cache_.find(upper_key);
         if (it != sfx_cache_.end()) {
-            enqueue_voice_locked(&it->second, gain_l, gain_r, pitch);
-            return true;
+            if (!check_cooldown_and_stamp_locked(upper_key, cooldown_sec)) {
+                return false;
+            }
+            return enqueue_voice_locked(upper_key, &it->second, gain_l, gain_r, pitch, priority);
         }
     }
     if (!preload_sfx(key)) {
@@ -436,17 +608,24 @@ bool AudioEngine::play_sfx_3d(const std::string& key,
     if (it == sfx_cache_.end()) {
         return false;
     }
-    enqueue_voice_locked(&it->second, gain_l, gain_r, pitch);
-    return true;
+    if (!check_cooldown_and_stamp_locked(upper_key, cooldown_sec)) {
+        return false;
+    }
+    return enqueue_voice_locked(upper_key, &it->second, gain_l, gain_r, pitch, priority);
 }
 
 void AudioEngine::play_ui_click() {
-    play_sfx_2d("Clink", 0.55f, 1.0f);
+    play_sfx_2d("Clink", 0.55f, 1.0f, SfxPriority::High, 0.04f);
+}
+
+void AudioEngine::play_ui_move() {
+    play_sfx_2d("minipop", 0.42f, 1.08f, SfxPriority::Normal, 0.035f);
 }
 
 void AudioEngine::update_ball_rolling(float speed_units_per_tick, bool on_ground, bool active) {
     std::lock_guard<std::mutex> lock(mix_mutex_);
     if (!active || !on_ground || speed_units_per_tick < 0.15f) {
+        target_rolling_volume_ = 0.0f;
         rolling_volume_ *= 0.72f;
         if (rolling_volume_ < 0.004f) {
             rolling_volume_ = 0.0f;
@@ -454,10 +633,47 @@ void AudioEngine::update_ball_rolling(float speed_units_per_tick, bool on_ground
         return;
     }
     const float norm = std::clamp(speed_units_per_tick / 5.0f, 0.0f, 1.0f);
-    const float target_vol = norm * 0.58f;
-    const float target_pitch = 0.68f + norm * 0.82f;
-    rolling_volume_ += (target_vol - rolling_volume_) * 0.35f;
-    rolling_pitch_ += (target_pitch - rolling_pitch_) * 0.35f;
+    target_rolling_volume_ = norm * 0.58f;
+    target_rolling_pitch_ = 0.68f + norm * 0.82f;
+    // Also advance cached values smoothly so headless tests observing right after update see progression.
+    rolling_volume_ += (target_rolling_volume_ - rolling_volume_) * 0.35f;
+    rolling_pitch_ += (target_rolling_pitch_ - rolling_pitch_) * 0.35f;
+}
+
+void AudioEngine::update_mechanical_ambient(const std::string& key, float proximity_gain, bool active) {
+    const std::string upper_key = to_upper(key);
+    if (active && proximity_gain > 0.01f && !upper_key.empty()) {
+        bool need_load = false;
+        {
+            std::lock_guard<std::mutex> lock(mix_mutex_);
+            if (ambient_key_ != upper_key) {
+                ambient_key_ = upper_key;
+                ambient_cursor_ = 0.0;
+                const auto it = sfx_cache_.find(upper_key);
+                if (it != sfx_cache_.end()) {
+                    ambient_sound_ = &it->second;
+                } else {
+                    ambient_sound_ = nullptr;
+                    need_load = true;
+                }
+            }
+        }
+        if (need_load) {
+            preload_sfx(key);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    if (!active || proximity_gain <= 0.01f) {
+        target_ambient_volume_ = 0.0f;
+        ambient_volume_ *= 0.78f;
+        if (ambient_volume_ < 0.004f) {
+            ambient_volume_ = 0.0f;
+        }
+        return;
+    }
+    target_ambient_volume_ = std::clamp(proximity_gain, 0.0f, 1.0f) * 0.42f;
+    ambient_volume_ += (target_ambient_volume_ - ambient_volume_) * 0.25f;
 }
 
 bool AudioEngine::play_music(std::string_view track_name, float speed_scale) {
@@ -545,79 +761,93 @@ void AudioEngine::sync_race_phase(hb::game::RacePhase phase, const hb::game::Rac
 
 void AudioEngine::process_game_events(const std::vector<hb::game::GameEvent>& events) {
     for (const auto& ev : events) {
+        const std::string& hint = ev.sfx_hint;
         switch (ev.kind) {
             case hb::game::GameEvent::Kind::CountdownReady:
-                play_sfx_2d("ting", 0.70f, 0.90f);
+                play_sfx_2d(hint.empty() ? "ting" : hint, 0.70f, 0.90f, SfxPriority::Critical, 0.1f);
                 break;
             case hb::game::GameEvent::Kind::CountdownSet:
-                play_sfx_2d("ting", 0.75f, 1.05f);
+                play_sfx_2d(hint.empty() ? "ting" : hint, 0.75f, 1.05f, SfxPriority::Critical, 0.1f);
                 break;
             case hb::game::GameEvent::Kind::CountdownGo:
-                play_sfx_2d("Whistle", 0.85f, 1.0f);
+                play_sfx_2d(hint.empty() ? "Whistle" : hint, 0.85f, 1.0f, SfxPriority::Critical, 0.1f);
                 break;
             case hb::game::GameEvent::Kind::GoalReached:
-                play_sfx_2d("Unlock", 0.90f, 1.0f);
+                play_sfx_2d(hint.empty() ? "Unlock" : hint, 0.90f, 1.0f, SfxPriority::Critical, 0.25f);
                 break;
             case hb::game::GameEvent::Kind::TimeUp:
-                play_sfx_2d("Zoopdown", 0.85f, 1.0f);
+                play_sfx_2d(hint.empty() ? "Zoopdown" : hint, 0.85f, 1.0f, SfxPriority::Critical, 0.25f);
                 break;
             case hb::game::GameEvent::Kind::LimitFall:
-                play_sfx_2d("Whoosh", 0.80f, 0.95f);
+                play_sfx_2d(hint.empty() ? "Whoosh" : hint, 0.80f, 0.95f, SfxPriority::High, 0.15f);
                 break;
             case hb::game::GameEvent::Kind::CheckpointSet:
-                play_sfx_2d("Bing", 0.75f, 1.0f);
+                play_sfx_2d(hint.empty() ? "Bing" : hint, 0.75f, 1.0f, SfxPriority::High, 0.15f);
                 break;
             case hb::game::GameEvent::Kind::JumpPad:
-                play_sfx_3d("Fwing", ev.position, 0.90f, 1.0f);
+                play_sfx_3d(hint.empty() ? "Fwing" : hint, ev.position, 0.90f, 1.0f, SfxPriority::High, 0.08f);
                 break;
             case hb::game::GameEvent::Kind::SpeedPad:
-                play_sfx_3d("Whoosh", ev.position, 0.85f, 1.25f);
+                play_sfx_3d(hint.empty() ? "Whoosh" : hint, ev.position, 0.85f, 1.15f, SfxPriority::High, 0.10f);
                 break;
             case hb::game::GameEvent::Kind::BumperHit:
-                play_sfx_3d("Bumper", ev.position, 0.95f, 1.0f);
+                play_sfx_3d(hint.empty() ? "Bumper" : hint, ev.position, 0.95f, 1.0f, SfxPriority::Normal, 0.06f);
                 break;
             case hb::game::GameEvent::Kind::NoDizzyGranted:
-                play_sfx_2d("popup", 0.55f, 1.15f);
+                play_sfx_2d(hint.empty() ? "popup" : hint, 0.55f, 1.15f, SfxPriority::High, 0.20f);
                 break;
             case hb::game::GameEvent::Kind::TarpitTrapped:
-                play_sfx_3d("GlueStuck", ev.position, 0.85f, 1.0f);
+                play_sfx_3d(hint.empty() ? "GlueStuck" : hint, ev.position, 0.85f, 1.0f, SfxPriority::High, 0.25f);
                 break;
-            case hb::game::GameEvent::Kind::WaterSplash:
-                play_sfx_3d("bubble1", ev.position, 0.75f, 1.0f);
+            case hb::game::GameEvent::Kind::WaterSplash: {
+                const char* bubble = ((water_splash_counter_++ & 1U) == 0U) ? "bubble1" : "bubble2";
+                play_sfx_3d(hint.empty() ? bubble : hint, ev.position, 0.75f, 1.0f, SfxPriority::Normal, 0.08f);
                 break;
+            }
             case hb::game::GameEvent::Kind::Dizzy:
-                play_sfx_2d("tweet", 0.85f, 1.0f);
+                play_sfx_2d(hint.empty() ? "tweet" : hint, 0.85f, 1.0f, SfxPriority::High, 0.30f);
                 break;
             case hb::game::GameEvent::Kind::Shatter:
-                play_sfx_3d("BallBreak", ev.position, 0.95f, 1.0f);
+                play_sfx_3d(hint.empty() ? "BallBreak" : hint, ev.position, 0.95f, 1.0f, SfxPriority::Critical, 0.15f);
                 break;
             case hb::game::GameEvent::Kind::Respawn:
-                play_sfx_2d("popup", 0.65f, 0.90f);
+                play_sfx_2d(hint.empty() ? "popup" : hint, 0.65f, 0.90f, SfxPriority::High, 0.15f);
                 break;
             case hb::game::GameEvent::Kind::ScoreAwarded:
-                play_sfx_2d("BonusPop", 0.80f, 1.0f);
+                play_sfx_2d(hint.empty() ? "BonusPop" : hint, 0.82f, 1.0f, SfxPriority::High, 0.05f);
                 break;
-            case hb::game::GameEvent::Kind::WallBounce:
-                play_sfx_3d("Collide", ev.position, 0.75f, 1.0f);
+            case hb::game::GameEvent::Kind::WallBounce: {
+                const float inten = std::clamp(ev.intensity, 0.15f, 1.0f);
+                const float gain = 0.28f + 0.62f * inten;
+                const float pitch = 0.88f + 0.24f * inten;
+                play_sfx_3d(hint.empty() ? "Collide" : hint, ev.position, gain, pitch, SfxPriority::Low, 0.075f);
                 break;
+            }
+            case hb::game::GameEvent::Kind::FloorLand: {
+                const float inten = std::clamp(ev.intensity, 0.15f, 1.0f);
+                const float gain = 0.22f + 0.58f * inten;
+                const float pitch = 0.80f + 0.20f * inten;
+                play_sfx_3d(hint.empty() ? "Collide" : hint, ev.position, gain, pitch, SfxPriority::Low, 0.09f);
+                break;
+            }
             case hb::game::GameEvent::Kind::PipeDropIn:
-                play_sfx_3d("DropIn", ev.position, 0.90f, 1.0f);
+                play_sfx_3d(hint.empty() ? "DropIn" : hint, ev.position, 0.90f, 1.0f, SfxPriority::High, 0.12f);
                 break;
             case hb::game::GameEvent::Kind::PipePopOut:
-                play_sfx_3d("Popout", ev.position, 0.90f, 1.0f);
+                play_sfx_3d(hint.empty() ? "Popout" : hint, ev.position, 0.90f, 1.0f, SfxPriority::High, 0.12f);
                 break;
             case hb::game::GameEvent::Kind::PipeBonk: {
                 static constexpr const char* kPipeBumps[3] = {"PipeBump1", "PipeBump2", "PipeBump3"};
                 const char* chosen = kPipeBumps[pipe_bonk_counter_ % 3U];
                 ++pipe_bonk_counter_;
-                play_sfx_3d(chosen, ev.position, 0.85f, 1.0f);
+                play_sfx_3d(hint.empty() ? chosen : hint, ev.position, 0.85f, 1.0f, SfxPriority::High, 0.10f);
                 break;
             }
             case hb::game::GameEvent::Kind::Shrink:
-                play_sfx_2d("Shrink", 0.85f, 1.0f);
+                play_sfx_2d(hint.empty() ? "Shrink" : hint, 0.85f, 1.0f, SfxPriority::High, 0.15f);
                 break;
             case hb::game::GameEvent::Kind::Grow:
-                play_sfx_2d("Grow", 0.85f, 1.0f);
+                play_sfx_2d(hint.empty() ? "Grow" : hint, 0.85f, 1.0f, SfxPriority::High, 0.15f);
                 break;
         }
     }
@@ -659,6 +889,7 @@ void AudioEngine::mix_frames(float* out_stereo, size_t frames) {
     std::fill_n(out_stereo, frames * 2U, 0.0f);
 
     std::lock_guard<std::mutex> lock(mix_mutex_);
+    mixer_time_sec_ += static_cast<double>(frames) / static_cast<double>(kOutputSampleRate);
     if (muted_ || paused_) {
         return;
     }
@@ -679,12 +910,17 @@ void AudioEngine::mix_frames(float* out_stereo, size_t frames) {
     }
 #endif
 
-    // 2. Continuous looping Roll SFX
+    // 2. Continuous looping Roll SFX (per-sample smoothed to eliminate clicks/pops)
     if (roll_sound_ != nullptr && roll_sound_->valid() &&
-        rolling_volume_ > 0.004f && sfx_volume_ > 0.001f) {
+        (rolling_volume_ > 0.001f || target_rolling_volume_ > 0.001f) && sfx_volume_ > 0.001f) {
         const size_t rframes = roll_sound_->frame_count();
-        const float gain = rolling_volume_ * sfx_volume_;
         for (size_t i = 0; i < frames; ++i) {
+            rolling_volume_ += (target_rolling_volume_ - rolling_volume_) * kLoopSmoothPerSample;
+            rolling_pitch_ += (target_rolling_pitch_ - rolling_pitch_) * kLoopSmoothPerSample;
+            if (rolling_volume_ <= 0.0005f) {
+                continue;
+            }
+            const float gain = rolling_volume_ * sfx_volume_;
             float l = 0.0f;
             float r = 0.0f;
             sample_sound_linear(*roll_sound_, roll_cursor_, l, r);
@@ -697,7 +933,29 @@ void AudioEngine::mix_frames(float* out_stereo, size_t frames) {
         }
     }
 
-    // 3. One-shot SFX voices
+    // 3. Continuous looping mechanical ambient SFX (e.g. fan-blow.ogg)
+    if (ambient_sound_ != nullptr && ambient_sound_->valid() &&
+        (ambient_volume_ > 0.001f || target_ambient_volume_ > 0.001f) && sfx_volume_ > 0.001f) {
+        const size_t aframes = ambient_sound_->frame_count();
+        for (size_t i = 0; i < frames; ++i) {
+            ambient_volume_ += (target_ambient_volume_ - ambient_volume_) * kLoopSmoothPerSample;
+            if (ambient_volume_ <= 0.0005f) {
+                continue;
+            }
+            const float gain = ambient_volume_ * sfx_volume_;
+            float l = 0.0f;
+            float r = 0.0f;
+            sample_sound_linear(*ambient_sound_, ambient_cursor_, l, r);
+            out_stereo[i * 2U] += l * gain;
+            out_stereo[i * 2U + 1U] += r * gain;
+            ambient_cursor_ += 1.0;
+            while (ambient_cursor_ >= static_cast<double>(aframes)) {
+                ambient_cursor_ -= static_cast<double>(aframes);
+            }
+        }
+    }
+
+    // 4. One-shot SFX voices (with micro fade-in to prevent click artifacts)
     if (sfx_volume_ > 0.001f) {
         for (auto& v : voices_) {
             if (!v.active || v.sound == nullptr || !v.sound->valid()) {
@@ -709,11 +967,14 @@ void AudioEngine::mix_frames(float* out_stereo, size_t frames) {
                     v.active = false;
                     break;
                 }
+                const float fade_in = (v.cursor < kOneShotFadeInSamples)
+                    ? static_cast<float>(v.cursor / kOneShotFadeInSamples)
+                    : 1.0f;
                 float l = 0.0f;
                 float r = 0.0f;
                 sample_sound_linear(*v.sound, v.cursor, l, r);
-                out_stereo[i * 2U] += l * v.gain_l * sfx_volume_;
-                out_stereo[i * 2U + 1U] += r * v.gain_r * sfx_volume_;
+                out_stereo[i * 2U] += l * v.gain_l * sfx_volume_ * fade_in;
+                out_stereo[i * 2U + 1U] += r * v.gain_r * sfx_volume_ * fade_in;
                 v.cursor += static_cast<double>(v.pitch);
             }
             if (v.cursor >= static_cast<double>(vframes)) {
@@ -722,10 +983,10 @@ void AudioEngine::mix_frames(float* out_stereo, size_t frames) {
         }
     }
 
-    // 4. Gentle limiter / clamp to [-1, 1]
+    // 5. Headroom scaling + smooth soft-clipper (prevents harsh digital clipping)
     const size_t total = frames * 2U;
     for (size_t i = 0; i < total; ++i) {
-        out_stereo[i] = std::clamp(out_stereo[i], -1.0f, 1.0f);
+        out_stereo[i] = soft_clip(out_stereo[i] * kHeadroomGain);
     }
 }
 
@@ -765,6 +1026,17 @@ size_t AudioEngine::active_voice_count() const {
     size_t n = 0;
     for (const auto& v : voices_) {
         if (v.active) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+size_t AudioEngine::active_voice_count_with_priority(SfxPriority min_priority) const {
+    std::lock_guard<std::mutex> lock(mix_mutex_);
+    size_t n = 0;
+    for (const auto& v : voices_) {
+        if (v.active && static_cast<uint8_t>(v.priority) >= static_cast<uint8_t>(min_priority)) {
             ++n;
         }
     }
