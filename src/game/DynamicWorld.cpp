@@ -128,18 +128,18 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
         case DynamicEntityKind::Chomper:
         case DynamicEntityKind::MouseTrap:
         case DynamicEntityKind::Catapult:
-        case DynamicEntityKind::Tipper:
+        case DynamicEntityKind::Bonk:
         case DynamicEntityKind::Trapdoor:
             return hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1);
         case DynamicEntityKind::Mace:
         case DynamicEntityKind::Pendulum:
         case DynamicEntityKind::Bell:
-        case DynamicEntityKind::Bonk:
+        case DynamicEntityKind::Tipper:
             return hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle1);
         case DynamicEntityKind::Bridge:
             return e.is_spinner_bridge
                 ? hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1)
-                : hb::math::Quat::identity();
+                : hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle1);
         case DynamicEntityKind::Swirl:
         case DynamicEntityKind::Spinny:
         case DynamicEntityKind::Rotator:
@@ -309,6 +309,29 @@ void DynamicWorld::reset_ball_interactions() {
                 e.world_rot = compute_entity_world_rot(e, 0.0f, 0.0f);
                 e.prev_world_rot = e.world_rot;
                 break;
+            case DynamicEntityKind::Bridge:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                break;
+            case DynamicEntityKind::Bonk:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.anim_angle = -0.05f;
+                e.prev_anim_angle = -0.05f;
+                e.world_rot = compute_entity_world_rot(e, -0.05f, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                break;
+            case DynamicEntityKind::WaterWheel:
+            case DynamicEntityKind::Swirl:
+            case DynamicEntityKind::Tipper:
+                e.cooldown_ticks = 0;
+                break;
             default:
                 break;
         }
@@ -453,6 +476,21 @@ std::vector<std::string> DynamicWorld::unique_asset_paths() const {
     return out;
 }
 
+hb::math::Quat DynamicWorld::fan_facing_quat(const DynamicEntity& e) {
+    // Matches TowerLevel_Ctor (0x00438C20): 360 - rotY converts DX LH yaw to RH world yaw.
+    return hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, -e.base_rot_rad.y);
+}
+
+hb::math::Vec3 DynamicWorld::fan_forward_dir(const DynamicEntity& e) {
+    // FanBody.MESH open grille faces local -X; Fanblades.MESH sits near x=0 facing -X.
+    return fan_facing_quat(e).rotate({-1.0f, 0.0f, 0.0f}).normalized({-1.0f, 0.0f, 0.0f});
+}
+
+hb::math::Vec3 DynamicWorld::bonk_head_world_pos(const DynamicEntity& e) {
+    // Level5-Bonk.MESHWORLD mallet head is centered around local (0, 0, -195).
+    return e.position + e.world_rot.rotate({0.0f, 0.0f, -195.0f});
+}
+
 void DynamicWorld::clamp_vec_finite(hb::math::Vec3& v, float max_len) {
     if (!is_finite_vec(v)) {
         v = {};
@@ -549,11 +587,11 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "WATERWHEEL")) {
             e.kind = DynamicEntityKind::WaterWheel;
             e.primary_asset = "Levels/Level3-WaterWheel.MESHWORLD";
-            e.radius = 120.0f;
+            e.radius = 310.0f;  // actual Level3-WaterWheel radius = 301.3
         } else if (starts_with(match_name, "SWIRL")) {
             e.kind = DynamicEntityKind::Swirl;
             e.primary_asset = "Levels/Level3-Swirl.MESHWORLD";
-            e.radius = 150.0f;
+            e.radius = 210.0f;  // actual Level3-Swirl radius = 205.7
         } else if (starts_with(match_name, "GLUEBIE")) {
             e.kind = DynamicEntityKind::Gluebie;
             e.primary_asset = "Levels/Level3-Gluebie.MESHWORLD";
@@ -617,7 +655,11 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "BONK")) {
             e.kind = DynamicEntityKind::Bonk;
             e.primary_asset = "Levels/Level5-Bonk.MESHWORLD";
-            e.radius = 55.0f;
+            // Align local -Z mallet head forward from DX LH ref yaw (Level5 rotY=-135 -> -45 deg).
+            e.base_rot_rad.y = hb::math::kPi - e.base_rot_rad.y;
+            e.radius = 78.0f;
+            e.anim_angle = -0.05f;
+            e.prev_anim_angle = -0.05f;
         } else if (starts_with(match_name, "BELL")) {
             e.kind = DynamicEntityKind::Bell;
             e.primary_asset = "Meshes/Bell.MESH";
@@ -776,6 +818,16 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         initial_entities_.push_back(std::move(e));
     }
 
+    // Attach optional HAMMERSAFESMACK target to Bonk hammers (Level5).
+    if (const auto smack_opt = find_ref_by_upper("HAMMERSAFESMACK")) {
+        for (auto& e : initial_entities_) {
+            if (e.kind == DynamicEntityKind::Bonk) {
+                e.aux_pos = *smack_opt;
+                e.aux_start = e.home_pos;
+            }
+        }
+    }
+
     entities_ = initial_entities_;
 }
 
@@ -819,10 +871,10 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.position.y = e.home_pos.y + std::sin(e.phase * 1.2f) * 90.0f;
             break;
         case DynamicEntityKind::WaterWheel:
-            e.anim_angle += 0.018f * e.direction_sign;
+            e.anim_angle -= 0.010f * e.direction_sign;  // ~57 deg/s around X (DizzyBoard_Update)
             break;
         case DynamicEntityKind::Swirl:
-            e.anim_angle += 0.025f * e.direction_sign;
+            e.anim_angle += 0.016f * e.direction_sign;
             break;
         case DynamicEntityKind::Spinny:
             e.anim_angle += kToobSpinnyAngularSpeed * e.direction_sign;
@@ -844,7 +896,35 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle += 0.18f * e.direction_sign;
             break;
         case DynamicEntityKind::Bonk:
-            e.anim_angle = std::sin(e.phase * 2.6f) * 0.70f;
+            // 4-phase mallet slam cycle (139 ticks = 1.39s): wind-up -> hold -> fast slam -> rest.
+            ++e.state_ticks;
+            if (e.sub_state == 0) {
+                const float u = std::clamp(static_cast<float>(e.state_ticks) / 55.0f, 0.0f, 1.0f);
+                e.anim_angle = -0.05f + 0.90f * u;
+                if (e.state_ticks >= 55) {
+                    e.sub_state = 1;
+                    e.state_ticks = 0;
+                }
+            } else if (e.sub_state == 1) {
+                e.anim_angle = 0.85f;
+                if (e.state_ticks >= 25) {
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                }
+            } else if (e.sub_state == 2) {
+                const float u = std::clamp(static_cast<float>(e.state_ticks) / 14.0f, 0.0f, 1.0f);
+                e.anim_angle = 0.85f - 0.90f * (u * u);
+                if (e.state_ticks >= 14) {
+                    e.sub_state = 3;
+                    e.state_ticks = 0;
+                }
+            } else {
+                e.anim_angle = -0.05f;
+                if (e.state_ticks >= 45) {
+                    e.sub_state = 0;
+                    e.state_ticks = 0;
+                }
+            }
             break;
         case DynamicEntityKind::Bell:
             if (e.action_ticks > 0) {
@@ -889,11 +969,40 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle = std::sin(e.phase * 1.9f) * 0.90f;
             break;
         case DynamicEntityKind::Tipper:
-            e.anim_angle = std::sin(e.phase * 1.4f) * 0.25f;
+            e.anim_angle = std::sin(e.phase * 1.4f) * 0.35f;
             break;
         case DynamicEntityKind::Bridge:
             if (e.is_spinner_bridge) {
                 e.anim_angle += 0.012f * e.direction_sign;
+            } else if (e.sub_state == 0) {
+                e.anim_angle *= 0.90f;
+                if (std::abs(e.anim_angle) < 1e-4f) {
+                    e.anim_angle = 0.0f;
+                }
+            } else if (e.sub_state == 1) {
+                ++e.state_ticks;
+                const float u = std::clamp(static_cast<float>(e.state_ticks) / 70.0f, 0.0f, 1.0f);
+                e.anim_angle = 0.68f * (u * u);
+                if (e.state_ticks >= 70) {
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                }
+            } else if (e.sub_state == 2) {
+                ++e.state_ticks;
+                e.anim_angle = 0.68f;
+                if (e.state_ticks >= 120) {
+                    e.sub_state = 3;
+                    e.state_ticks = 0;
+                }
+            } else {
+                ++e.state_ticks;
+                const float u = std::clamp(static_cast<float>(e.state_ticks) / 50.0f, 0.0f, 1.0f);
+                e.anim_angle = 0.68f * (1.0f - u);
+                if (e.state_ticks >= 50) {
+                    e.anim_angle = 0.0f;
+                    e.sub_state = 0;
+                    e.state_ticks = 0;
+                }
             }
             break;
         case DynamicEntityKind::Trapdoor:
@@ -1161,16 +1270,15 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
 
         switch (e.kind) {
             case DynamicEntityKind::Fan: {
+                const hb::math::Vec3 face_dir = fan_forward_dir(e);
                 const hb::math::Vec3 wind_dir = e.flag_up
-                    ? hb::math::Vec3{0.0f, 1.0f, 0.0f}
-                    : hb::math::Mat4::rotate_y(e.base_rot_rad.y)
-                          .transform_point({-1.0f, 0.0f, 0.0f})
-                          .normalized({-1.0f, 0.0f, 0.0f});
+                    ? (face_dir + hb::math::Vec3{0.0f, 0.35f, 0.0f}).normalized(face_dir)
+                    : face_dir;
                 const float axial = delta.dot(wind_dir);
                 const hb::math::Vec3 radial_vec = delta - wind_dir * axial;
-                if (axial >= -20.0f && axial <= 360.0f && radial_vec.length() <= 110.0f) {
-                    const float strength = e.flag_slow ? 0.045f : (e.flag_super ? 0.15f : 0.08f);
-                    const float falloff = 1.0f - std::clamp(axial / 380.0f, 0.0f, 0.65f);
+                if (axial >= -20.0f && axial <= 380.0f && radial_vec.length() <= 120.0f) {
+                    const float strength = e.flag_slow ? 0.045f : (e.flag_super ? 0.145f : 0.085f);
+                    const float falloff = 1.0f - std::clamp(axial / 400.0f, 0.0f, 0.65f);
                     ball.velocity += wind_dir * (strength * falloff);
                     if (e.flag_up) {
                         ball.on_ground = false;
@@ -1394,16 +1502,49 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
-            case DynamicEntityKind::WaterWheel:
-            case DynamicEntityKind::Swirl:
-                if (dist <= e.radius) {
-                    hb::math::Vec3 tangent{-delta.z, 0.0f, delta.x};
-                    if (tangent.length_sq() > 1e-4f) {
-                        tangent = tangent.normalized() * e.direction_sign;
-                        ball.velocity += tangent * 0.06f;
+            case DynamicEntityKind::Bridge: {
+                if (!e.is_spinner_bridge && e.sub_state == 0) {
+                    const hb::math::Quat inv_q{
+                        e.world_rot.w, -e.world_rot.x, -e.world_rot.y, -e.world_rot.z};
+                    const hb::math::Vec3 local_p = inv_q.rotate(ball.position - e.position);
+                    const bool inside_x = local_p.x >= e.local_bounds_min.x - ball.radius &&
+                                          local_p.x <= e.local_bounds_max.x + ball.radius;
+                    const bool inside_z = local_p.z >= e.local_bounds_min.z - ball.radius &&
+                                          local_p.z <= e.local_bounds_max.z + ball.radius;
+                    const bool inside_y = local_p.y >= e.local_bounds_min.y - 12.0f &&
+                                          local_p.y <= e.local_bounds_max.y + ball.radius + 36.0f;
+                    if (inside_x && inside_z && inside_y) {
+                        e.sub_state = 1;
+                        e.state_ticks = 0;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "BRIDGE TIPPING!", 0, e.position, "BridgeSlam");
                     }
                 }
                 break;
+            }
+            case DynamicEntityKind::WaterWheel: {
+                const float r_yz = std::hypot(delta.y, delta.z);
+                if (std::abs(delta.x) <= 185.0f && r_yz >= 40.0f && r_yz <= e.radius + ball.radius) {
+                    const float omega_x = -e.direction_sign;
+                    const hb::math::Vec3 tangent =
+                        hb::math::Vec3{0.0f, -omega_x * delta.z, omega_x * delta.y}.normalized();
+                    const hb::math::Vec3 radial_yz =
+                        hb::math::Vec3{0.0f, delta.y, delta.z} * (1.0f / r_yz);
+                    ball.velocity += tangent * 0.08f + radial_yz * 0.05f;
+                    clamp_vec_finite(ball.velocity, hb::physics::BallState::kDefaultMaxSpeed * 2.2f);
+                }
+                break;
+            }
+            case DynamicEntityKind::Swirl: {
+                const float horiz = std::hypot(delta.x, delta.z);
+                if (horiz <= e.radius && std::abs(delta.y) <= 85.0f) {
+                    hb::math::Vec3 tangent{-delta.z, 0.0f, delta.x};
+                    if (tangent.length_sq() > 1e-4f) {
+                        tangent = tangent.normalized() * e.direction_sign;
+                        ball.velocity += tangent * 0.055f;
+                    }
+                }
+                break;
+            }
             case DynamicEntityKind::Spinny:
                 // Only apply legacy proximity tangent nudge when no mesh collider is attached;
                 // real mesh colliders already apply exact omega x r surface carry.
@@ -1448,11 +1589,29 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     ball.velocity.z *= 0.92f;
                 }
                 break;
+            case DynamicEntityKind::Bonk: {
+                const hb::math::Vec3 head_pos = bonk_head_world_pos(e);
+                const float head_dist = (ball.position - head_pos).length();
+                if (e.sub_state == 3 && e.state_ticks == 1 && head_dist < 900.0f) {
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
+                }
+                if (e.cooldown_ticks == 0 && head_dist <= (ball.radius + e.radius)) {
+                    e.cooldown_ticks = 30;
+                    const bool active_slam =
+                        (e.sub_state == 2) || (e.sub_state == 3 && e.state_ticks <= 8);
+                    apply_radial_knockback(
+                        ball, head_pos, active_slam ? 5.8f : 4.2f, active_slam ? 3.2f : 2.0f, true);
+                    if (active_slam && ball.dizzy_immunity_timer == 0 && !ball.is_shrunk) {
+                        ball.impact_count = std::max(ball.impact_count, 55);
+                    }
+                    push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, head_pos, "Thwomp");
+                }
+                break;
+            }
             case DynamicEntityKind::Chomper:
             case DynamicEntityKind::Mace:
             case DynamicEntityKind::Windmill:
             case DynamicEntityKind::Sawblade:
-            case DynamicEntityKind::Bonk:
             case DynamicEntityKind::Trode:
             case DynamicEntityKind::Pendulum:
             case DynamicEntityKind::BlockDawg:
@@ -1522,20 +1681,19 @@ void DynamicWorld::collect_render_items(float interp_alpha,
         }
 
         if (e.kind == DynamicEntityKind::Fan) {
-            // Static fan housing
+            const hb::math::Mat4 fan_m =
+                hb::math::Mat4::translate(pos) * hb::math::Mat4::from_quat(fan_facing_quat(e));
+            // Static fan housing oriented to match wind direction
             out_items.push_back(DynamicRenderItem{
                 e.primary_asset,
-                base_m * hb::math::Mat4::scale(e.scale),
+                fan_m * hb::math::Mat4::scale(e.scale),
                 1.0f,
                 false,
             });
-            // Spinning fan blades (Fanblades.MESH lies in YZ plane, spins around X)
-            const hb::math::Mat4 blade_rot = e.flag_up
-                ? hb::math::Mat4::rotate_y(angle)
-                : hb::math::Mat4::rotate_x(angle);
+            // Spinning fan blades (Fanblades.MESH always lies in YZ plane, spins around local X)
             out_items.push_back(DynamicRenderItem{
                 e.secondary_asset,
-                base_m * blade_rot * hb::math::Mat4::scale(e.scale),
+                fan_m * hb::math::Mat4::rotate_x(angle) * hb::math::Mat4::scale(e.scale),
                 1.0f,
                 false,
             });

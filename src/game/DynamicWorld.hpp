@@ -198,6 +198,11 @@ public:
                                               float min_rolloff = 120.0f,
                                               float max_rolloff = 1400.0f) const noexcept;
 
+    /** Shared orientation helpers (single source of truth for rendering, physics, and tests). */
+    [[nodiscard]] static hb::math::Quat fan_facing_quat(const DynamicEntity& e);
+    [[nodiscard]] static hb::math::Vec3 fan_forward_dir(const DynamicEntity& e);
+    [[nodiscard]] static hb::math::Vec3 bonk_head_world_pos(const DynamicEntity& e);
+
 private:
     void step_kinematic_only(DynamicEntity& e);
     void refresh_entity_local_bounds();

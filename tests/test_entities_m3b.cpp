@@ -158,7 +158,8 @@ void test_fan_wind_and_speed_cylinder() {
     for (int i = 0; i < 10; ++i) {
         dw.step_fixed(ball, cw, bonus_ticks, &events);
     }
-    EXPECT_TRUE(ball.velocity.y > 0.5f);
+    EXPECT_TRUE(ball.velocity.y > 0.35f);
+    EXPECT_TRUE(ball.velocity.x < -0.5f);  // Blows along housing forward (-X) with upward lift
 
     // Move near SpeedCylinder
     hb::physics::BallPhysics::reset(ball, {1000.0f, 0.0f, 0.0f});
@@ -968,6 +969,344 @@ void test_batch3_reactive_wobbly_and_toob_spinny() {
 #endif
 }
 
+void test_batch4_obstacles_and_fan_alignment() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Race 3 BRIDGE ('!' warning platform): idle level, tips on contact, full cycle, resets cleanly.
+    {
+        auto deck_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-300.0f, 0.0f, -100.0f}, {0.0f, 0.0f, 100.0f}, {0.0f, 0.0f, -100.0f}));
+        tris.push_back(make_tri({-300.0f, 0.0f, -100.0f}, {-300.0f, 0.0f, 100.0f}, {0.0f, 0.0f, 100.0f}));
+        deck_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld world;
+        world.ref_points.push_back(make_ref("BRIDGE", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "Level2");
+        dw.register_prefab_collider("Levels/Level2-Bridge.MESHWORLD", deck_cw);
+        EXPECT_TRUE(dw.size() == 1);
+
+        // Idle stays level
+        for (int t = 0; t < 40; ++t) {
+            dw.step_idle();
+        }
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+
+        // Step ball onto deck -> triggers tipping
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {-150.0f, 30.0f, 0.0f});
+        int32_t bonus = 0;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        bool triggered_tip = false;
+        bool saw_ground = false;
+        for (int t = 0; t < 50; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            std::vector<hb::game::GameEvent> evs;
+            dw.step_interactions_post_physics(ball, empty_world, bonus, &evs);
+            if (ball.on_ground) {
+                saw_ground = true;
+            }
+            for (const auto& ev : evs) {
+                if (ev.sfx_hint == "BridgeSlam") {
+                    triggered_tip = true;
+                }
+            }
+        }
+        EXPECT_TRUE(triggered_tip);
+        EXPECT_TRUE(saw_ground);
+        EXPECT_TRUE(dw.entities()[0].sub_state == 1);
+        EXPECT_TRUE(dw.entities()[0].anim_angle > 0.25f);
+
+        // Complete full cycle back to idle level
+        hb::physics::BallPhysics::reset(ball, {1000.0f, 1000.0f, 1000.0f});
+        for (int t = 0; t < 260; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+
+        // Re-trigger and confirm reset_ball_interactions() snaps level immediately
+        dw.entities_mut()[0].sub_state = 1;
+        dw.entities_mut()[0].state_ticks = 30;
+        dw.entities_mut()[0].anim_angle = 0.45f;
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+    }
+
+    // 2. Race 4 WaterWheel: continuous X-axis rotation & YZ-plane tangential impulse.
+    {
+        auto wheel_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({-50.0f, -200.0f, -200.0f}, {50.0f, -200.0f, 200.0f}, {50.0f, -200.0f, -200.0f}));
+        tris.push_back(make_tri({-50.0f, -200.0f, -200.0f}, {-50.0f, -200.0f, 200.0f}, {50.0f, -200.0f, 200.0f}));
+        wheel_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld world;
+        world.ref_points.push_back(make_ref("WaterWheel", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "Level3");
+        dw.register_prefab_collider("Levels/Level3-WaterWheel.MESHWORLD", wheel_cw);
+        EXPECT_TRUE(dw.size() == 1);
+        EXPECT_TRUE(dw.entities()[0].radius >= 300.0f);
+
+        for (int t = 0; t < 60; ++t) {
+            dw.step_idle();
+        }
+        EXPECT_TRUE(dw.entities()[0].anim_angle < -0.5f);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 0.0f, 180.0f});
+        int32_t bonus = 0;
+        dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        EXPECT_TRUE(std::hypot(ball.velocity.y, ball.velocity.z) > 0.05f);
+    }
+
+    // 3. Race 8 Bonk hammer: yaw alignment, 4-phase slam cycle, and head-centered impact impulse.
+    {
+        hb::core::MeshWorld world;
+        hb::core::RefPoint rp;
+        rp.name = "Bonk";
+        rp.position = {0.0f, 0.0f, 0.0f};
+        rp.rotation = {0.0f, -135.0f, 0.0f};
+        world.ref_points.push_back(rp);
+        hb::physics::CollisionWorld empty_world;
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "Level5");
+        EXPECT_TRUE(dw.size() == 1);
+
+        // Verify initial mallet head extends toward (+0.707, 0, -0.707)
+        const auto head0 = hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]);
+        hb::math::Vec3 head_xz{head0.x, 0.0f, head0.z};
+        head_xz = head_xz.normalized();
+        const hb::math::Vec3 expected_dir = hb::math::Vec3{1.0f, 0.0f, -1.0f}.normalized();
+        EXPECT_TRUE(head_xz.dot(expected_dir) > 0.99f);
+
+        // Step full 140-tick cycle and check lift + slam angles
+        float min_angle = 10.0f;
+        float max_angle = -10.0f;
+        for (int t = 0; t < 140; ++t) {
+            dw.step_kinematics_pre_physics();
+            min_angle = std::min(min_angle, dw.entities()[0].anim_angle);
+            max_angle = std::max(max_angle, dw.entities()[0].anim_angle);
+        }
+        EXPECT_TRUE(max_angle > 0.80f);
+        EXPECT_TRUE(min_angle < 0.0f);
+
+        // Trigger active slam impact on ball placed at mallet head
+        dw.entities_mut()[0].sub_state = 2;
+        dw.entities_mut()[0].state_ticks = 10;
+        dw.entities_mut()[0].cooldown_ticks = 0;
+        dw.entities_mut()[0].anim_angle = 0.2f;
+        dw.entities_mut()[0].world_rot =
+            hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, dw.entities()[0].base_rot_rad.y) *
+            hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, 0.2f);
+        const auto slam_head = hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, slam_head + hb::math::Vec3{20.0f, 0.0f, 0.0f});
+        int32_t bonus = 0;
+        std::vector<hb::game::GameEvent> evs;
+        dw.step_interactions_post_physics(ball, empty_world, bonus, &evs);
+        bool got_bonk = false;
+        for (const auto& ev : evs) {
+            if (ev.kind == hb::game::GameEvent::Kind::BumperHit && ev.sfx_hint == "Thwomp") {
+                got_bonk = true;
+            }
+        }
+        EXPECT_TRUE(got_bonk);
+        EXPECT_TRUE(ball.velocity.length() > 4.0f);
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle - (-0.05f)) < 1e-5f);
+    }
+
+    // 4. Fan visual-vs-wind alignment across 4 cardinal directions (horizontal & UP)
+    {
+        struct Case {
+            float rot_y_deg;
+            hb::math::Vec3 expected;
+            bool is_up;
+        };
+        const Case cases[] = {
+            {-180.0f, { 1.0f, 0.0f,  0.0f}, false},
+            { -90.0f, { 0.0f, 0.0f,  1.0f}, false},
+            {   0.0f, {-1.0f, 0.0f,  0.0f}, false},
+            {  90.0f, { 0.0f, 0.0f, -1.0f}, false},
+            {  90.0f, { 0.0f, 0.0f, -1.0f}, true},
+        };
+        hb::physics::CollisionWorld empty_world;
+        for (const auto& c : cases) {
+            hb::core::MeshWorld world;
+            hb::core::RefPoint rp;
+            rp.name = c.is_up ? "FAN(UP)" : "FAN";
+            rp.position = {10.0f, 20.0f, 30.0f};
+            rp.rotation = {0.0f, c.rot_y_deg, 0.0f};
+            world.ref_points.push_back(rp);
+
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(world, "Level5");
+            const auto& fan = dw.entities()[0];
+            const hb::math::Vec3 fwd = hb::game::DynamicWorld::fan_forward_dir(fan);
+            EXPECT_TRUE(fwd.dot(c.expected) > 0.999f);
+
+            std::vector<hb::game::DynamicRenderItem> items;
+            dw.collect_render_items(1.0f, items);
+            EXPECT_TRUE(items.size() == 2);
+            const hb::math::Vec3 render_fwd =
+                (items[0].model_matrix.transform_point({-1.0f, 0.0f, 0.0f}) - fan.position).normalized();
+            EXPECT_TRUE(render_fwd.dot(fwd) > 0.999f);
+
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, fan.position + fwd * 120.0f);
+            int32_t bonus = 0;
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+            EXPECT_TRUE(ball.velocity.dot(fwd) > 0.03f);
+            if (c.is_up) {
+                EXPECT_TRUE(ball.velocity.y > 0.01f);
+            }
+        }
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 5. Real asset checks for Level2, Level3, Level5, Arena-Expert
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+
+    if (fs::exists(levels_dir / "Level2.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level2.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level2");
+        dw.load_prefab_colliders(levels_dir.string());
+        bool found_bridge = false;
+        hb::math::Vec3 bpos{};
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Bridge && !e.is_spinner_bridge) {
+                found_bridge = true;
+                bpos = e.position;
+                EXPECT_TRUE(e.is_walkable_collider);
+                break;
+            }
+        }
+        EXPECT_TRUE(found_bridge);
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, bpos + hb::math::Vec3{-150.0f, 30.0f, 0.0f});
+        int32_t bonus = 0;
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        bool bridge_tipped = false;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Bridge && e.sub_state == 1) {
+                bridge_tipped = true;
+            }
+        }
+        EXPECT_TRUE(bridge_tipped);
+        dw.reset_ball_interactions();
+    }
+
+    if (fs::exists(levels_dir / "Level3.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level3.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level3");
+        dw.load_prefab_colliders(levels_dir.string());
+        bool has_ww = false, has_swirl = false, has_tipper = false;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::WaterWheel) {
+                has_ww = (e.radius >= 300.0f && e.is_walkable_collider);
+            } else if (e.kind == hb::game::DynamicEntityKind::Swirl) {
+                has_swirl = (e.radius >= 200.0f && e.is_walkable_collider);
+            } else if (e.kind == hb::game::DynamicEntityKind::Tipper) {
+                has_tipper = e.is_walkable_collider;
+            }
+        }
+        EXPECT_TRUE(has_ww && has_swirl && has_tipper);
+    }
+
+    if (fs::exists(levels_dir / "Level5.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level5.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level5");
+
+        bool checked_bonk = false;
+        size_t fan_count = 0;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Bonk) {
+                const auto head = hb::game::DynamicWorld::bonk_head_world_pos(e);
+                hb::math::Vec3 d_head{head.x - e.position.x, 0.0f, head.z - e.position.z};
+                hb::math::Vec3 d_smack{e.aux_pos.x - e.position.x, 0.0f, e.aux_pos.z - e.position.z};
+                if (d_head.length_sq() > 1.0f && d_smack.length_sq() > 1.0f) {
+                    EXPECT_TRUE(d_head.normalized().dot(d_smack.normalized()) > 0.98f);
+                    checked_bonk = true;
+                }
+            } else if (e.kind == hb::game::DynamicEntityKind::Fan) {
+                ++fan_count;
+            }
+        }
+        EXPECT_TRUE(checked_bonk);
+        EXPECT_TRUE(fan_count == 6);
+
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        size_t checked_fans = 0;
+        for (const auto& e : dw.entities()) {
+            if (e.kind != hb::game::DynamicEntityKind::Fan) {
+                continue;
+            }
+            const auto fwd = hb::game::DynamicWorld::fan_forward_dir(e);
+            const auto fan_m = hb::math::Mat4::translate(e.position) *
+                               hb::math::Mat4::from_quat(hb::game::DynamicWorld::fan_facing_quat(e));
+            const auto vis_fwd = (fan_m.transform_point({-1.0f, 0.0f, 0.0f}) - e.position).normalized();
+            EXPECT_TRUE(vis_fwd.dot(fwd) > 0.999f);
+            ++checked_fans;
+        }
+        EXPECT_TRUE(checked_fans == 6);
+    }
+
+    if (fs::exists(levels_dir / "Arena-Expert.MESHWORLD")) {
+        const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Arena-Expert.MESHWORLD").string());
+        EXPECT_TRUE(wres.ok);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Arena-Expert");
+        size_t arena_fans = 0;
+        for (const auto& e : dw.entities()) {
+            if (e.kind != hb::game::DynamicEntityKind::Fan) {
+                continue;
+            }
+            hb::math::Vec3 outward{e.position.x, 0.0f, e.position.z};
+            if (outward.length_sq() > 1.0f) {
+                outward = outward.normalized();
+                const auto fwd = hb::game::DynamicWorld::fan_forward_dir(e);
+                EXPECT_TRUE(fwd.dot(outward) > 0.95f);
+                ++arena_fans;
+            }
+        }
+        EXPECT_TRUE(arena_fans == 4);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -986,6 +1325,7 @@ int main() {
     test_neon_tube_decal_platform_and_master_launch();
     test_batch2_real_levels_if_available();
     test_batch3_reactive_wobbly_and_toob_spinny();
+    test_batch4_obstacles_and_fan_alignment();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
