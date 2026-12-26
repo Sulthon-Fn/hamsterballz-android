@@ -93,6 +93,9 @@ void EventDispatcher::translate(const std::vector<hb::physics::PhysicsEvent>& ph
                     case hb::physics::TriggerKind::PopOut:
                         out_events.push_back(GameEvent{GameEvent::Kind::PipePopOut, "", 0, pe.position, 1.0f, ""});
                         break;
+                    case hb::physics::TriggerKind::Branch:
+                        out_events.push_back(GameEvent{GameEvent::Kind::PipePopOut, "", 0, pe.position, 1.0f, "Popout"});
+                        break;
                     case hb::physics::TriggerKind::PipeBonk:
                         out_events.push_back(GameEvent{GameEvent::Kind::PipeBonk, "", 0, pe.position, 1.0f, ""});
                         break;

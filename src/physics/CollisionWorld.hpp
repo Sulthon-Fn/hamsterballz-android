@@ -41,6 +41,7 @@ enum class TriggerKind : uint8_t {
     PipeRandom,    // E:PIPERANDOM (Odd Race PIPERANDOM1/2)
     Launch,        // E:LAUNCH (Master Race LAUNCHPOINT cannon)
     Zoop,          // E:ZOOP (Neon Race tube boost SFX/cue)
+    Branch,        // E:BRANCH(X) (Toob Race pipe branch teleport)
     GenericEvent,  // Any other E:* trigger
 };
 
@@ -167,7 +168,8 @@ public:
         const hb::math::Vec3& origin,
         const hb::math::Vec3& displacement,
         float radius,
-        std::span<const DynamicColliderInstance> dynamics) const;
+        std::span<const DynamicColliderInstance> dynamics,
+        float time_start = 0.0f) const;
 
     /**
      * Double-sided raycast against solid triangles (and optionally E: triggers).

@@ -298,6 +298,7 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.launch_cooldown = 0;
     ball.zoop_cooldown = 0;
     ball.gravity_shift_cooldown = 15;
+    ball.branch_cooldown = 0;
     ball.is_shrunk = false;
     ball.radius = BallState::kNormalRadius;
     ball.max_speed = BallState::kDefaultMaxSpeed;
@@ -360,7 +361,8 @@ void BallPhysics::process_triggers(BallState& ball,
             (ov.kind == TriggerKind::PopOut && ball.popout_cooldown > 0) ||
             (ov.kind == TriggerKind::PipeBonk && ball.pipebonk_cooldown > 0) ||
             (ov.kind == TriggerKind::Launch && ball.launch_cooldown > 0) ||
-            (ov.kind == TriggerKind::Zoop && ball.zoop_cooldown > 0)) {
+            (ov.kind == TriggerKind::Zoop && ball.zoop_cooldown > 0) ||
+            (ov.kind == TriggerKind::Branch && ball.branch_cooldown > 0)) {
             continue;
         }
 
@@ -535,6 +537,7 @@ void BallPhysics::process_triggers(BallState& ball,
                 ball.gravity_plane = static_cast<GravityPlane>(std::clamp(ov.param_time, 0, 2));
                 ball.ground_normal = ball.up_dir();
                 ball.gravity_shift_cooldown = 15;
+    ball.branch_cooldown = 0;
                 gravity_shifted_this_tick = true;
                 break;
 
@@ -594,6 +597,44 @@ void BallPhysics::process_triggers(BallState& ball,
                     ball.prev_position = *pt;
                     ball.velocity = {0.0f, -1.0f, 0.0f};
                     ball.dropin_cooldown = 50;
+                    grant_dizzy_immunity(ball, 200);
+                    ball.cam_snap_flag = true;
+                }
+                break;
+            }
+
+            case TriggerKind::Branch: {
+                // ToobCollisionEvents (0x00410020): paired BRANCH(tag)-POS01/VECTOR01 & POS02/VECTOR02
+                const std::string base = "BRANCH" + ov.param_tag;
+                const bool prefer_second = ((ball.tick_count & 1U) != 0U);
+                const std::string first_pos = base + (prefer_second ? "-POS02" : "-POS01");
+                const std::string first_vec = base + (prefer_second ? "-VECTOR02" : "-VECTOR01");
+                const std::string second_pos = base + (prefer_second ? "-POS01" : "-POS02");
+                const std::string second_vec = base + (prefer_second ? "-VECTOR01" : "-VECTOR02");
+
+                auto exit_pos = world.find_ref_point(first_pos);
+                auto exit_vec = world.find_ref_point(first_vec);
+                if (!exit_pos.has_value()) {
+                    exit_pos = world.find_ref_point(second_pos);
+                    exit_vec = world.find_ref_point(second_vec);
+                }
+                if (exit_pos.has_value()) {
+                    hb::math::Vec3 exit_dir{1.0f, 0.0f, 0.0f};
+                    if (exit_vec.has_value()) {
+                        exit_dir = (*exit_vec - *exit_pos).normalized(exit_dir);
+                    }
+                    const hb::math::Vec3 up_vec = ball.up_dir();
+                    ball.position = *exit_pos + up_vec * (ball.radius + 0.5f);
+                    ball.prev_position = ball.position;
+                    ball.velocity = exit_dir * 4.5f;
+                    ball.on_ground = false;
+                    ball.in_tube = false;
+                    ball.death_pending = false;
+                    ball.fall_distance = 0.0f;
+                    ball.airborne_ticks = 0;
+                    ball.branch_cooldown = 50;
+                    ball.popout_cooldown = 50;
+                    ball.no_control_timer = std::max(ball.no_control_timer, 15);
                     grant_dizzy_immunity(ball, 200);
                     ball.cam_snap_flag = true;
                 }
@@ -749,6 +790,9 @@ void BallPhysics::step_fixed(BallState& ball,
     if (ball.gravity_shift_cooldown > 0) {
         --ball.gravity_shift_cooldown;
     }
+    if (ball.branch_cooldown > 0) {
+        --ball.branch_cooldown;
+    }
     if (ball.water_timer > 0) {
         --ball.water_timer;
         if (ball.water_timer == 0) {
@@ -873,6 +917,8 @@ void BallPhysics::step_fixed(BallState& ball,
     bool hit_ground = false;
     bool hit_steep = false;
     bool applied_slope_assist = false;
+    bool applied_dynamic_carry = false;
+    float sweep_t_start = 0.0f;
     hb::math::Vec3 best_ground_normal = up;
     float max_impact_normal_speed = 0.0f;
 
@@ -881,7 +927,8 @@ void BallPhysics::step_fixed(BallState& ball,
     for (int iter = 0; iter < BallState::kMaxSlideIterations; ++iter) {
         const SweepHit hit = dynamic_colliders.empty()
             ? world.sweep_sphere(pos, remaining, ball.radius)
-            : world.sweep_sphere_with_dynamics(pos, remaining, ball.radius, dynamic_colliders);
+            : world.sweep_sphere_with_dynamics(
+                  pos, remaining, ball.radius, dynamic_colliders, sweep_t_start);
         if (!hit.hit) {
             pos += remaining;
             break;
@@ -957,12 +1004,15 @@ void BallPhysics::step_fixed(BallState& ball,
             }
         }
 
-        // Dynamic platform carry: gentle tangential carry (only when moving) & rising-surface lift
+        // Dynamic platform carry: gentle tangential carry (once per tick) & rising-surface lift
         if (hit.is_dynamic && is_floor_like) {
-            const hb::math::Vec3 surf_tan = hit.surface_velocity - n * hit.surface_velocity.dot(n);
-            if (surf_tan.length_sq() > 1e-6f) {
-                const hb::math::Vec3 vel_tan = ball.velocity - n * ball.velocity.dot(n);
-                ball.velocity += (surf_tan - vel_tan) * 0.06f;
+            if (!applied_dynamic_carry) {
+                const hb::math::Vec3 surf_tan = hit.surface_velocity - n * hit.surface_velocity.dot(n);
+                if (surf_tan.length_sq() > 1e-6f) {
+                    const hb::math::Vec3 vel_tan = ball.velocity - n * ball.velocity.dot(n);
+                    ball.velocity += (surf_tan - vel_tan) * 0.025f;
+                }
+                applied_dynamic_carry = true;
             }
             const float surf_vn = hit.surface_velocity.dot(n);
             if (surf_vn > 0.0f) {
@@ -1006,11 +1056,17 @@ void BallPhysics::step_fixed(BallState& ball,
             }
         }
 
-        // Project remaining displacement onto sliding plane for next iteration
+        // Project remaining displacement onto sliding plane (relative to moving surface velocity)
+        const float new_sweep_t = std::clamp(
+            sweep_t_start + (1.0f - sweep_t_start) * hit.toi, 0.0f, 1.0f);
         const float remaining_frac = std::max(0.0f, 1.0f - hit.toi);
         const hb::math::Vec3 rem_vec = remaining * remaining_frac;
-        const float rem_vn = rem_vec.dot(n);
+        const float rem_time = 1.0f - new_sweep_t;
+        const hb::math::Vec3 surf_rem =
+            hit.is_dynamic ? (hit.surface_velocity * rem_time) : hb::math::Vec3{};
+        const float rem_vn = (rem_vec - surf_rem).dot(n);
         remaining = (rem_vn < 0.0f) ? (rem_vec - n * rem_vn) : rem_vec;
+        sweep_t_start = new_sweep_t;
 
         // Collision-resolved break condition: dot(vel, gravity_dir) >= -0.01 (_DAT_004CF4E0)
         if (remaining.length_sq() <= 1e-6f) {

@@ -502,6 +502,18 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "E:ZOOP")) {
             return TriggerKind::Zoop;
         }
+        if (starts_with(upper, "E:BRANCH")) {
+            if (out_tag != nullptr) {
+                const size_t paren = upper.find('(');
+                if (paren != std::string::npos) {
+                    const size_t close = upper.find(')', paren + 1);
+                    if (close != std::string::npos && close > paren + 1) {
+                        *out_tag = upper.substr(paren, close - paren + 1);
+                    }
+                }
+            }
+            return TriggerKind::Branch;
+        }
         if (starts_with(upper, "E:JUMP")) {
             return TriggerKind::Jump;
         }
@@ -911,12 +923,14 @@ SweepHit CollisionWorld::sweep_sphere_with_dynamics(
     const hb::math::Vec3& origin,
     const hb::math::Vec3& displacement,
     float radius,
-    std::span<const DynamicColliderInstance> dynamics) const {
+    std::span<const DynamicColliderInstance> dynamics,
+    float time_start) const {
     SweepHit best = sweep_sphere(origin, displacement, radius);
     if (dynamics.empty() || radius <= 1e-4f) {
         return best;
     }
 
+    const float t0 = std::clamp(time_start, 0.0f, 1.0f);
     const hb::math::Vec3 end_world = origin + displacement;
     const hb::math::Vec3 seg_mid = (origin + end_world) * 0.5f;
     const float disp_len = displacement.length();
@@ -932,12 +946,26 @@ SweepHit CollisionWorld::sweep_sphere_with_dynamics(
         }
 
         const float inv_scale = 1.0f / d.scale;
-        const hb::math::Quat prev_inv_r{d.prev_rotation.w, -d.prev_rotation.x,
-                                        -d.prev_rotation.y, -d.prev_rotation.z};
+        const hb::math::Vec3 start_pos =
+            d.prev_position + (d.curr_position - d.prev_position) * t0;
+        hb::math::Quat q1 = d.curr_rotation;
+        const float qdot = d.prev_rotation.w * q1.w + d.prev_rotation.x * q1.x +
+                           d.prev_rotation.y * q1.y + d.prev_rotation.z * q1.z;
+        if (qdot < 0.0f) {
+            q1 = {-q1.w, -q1.x, -q1.y, -q1.z};
+        }
+        const hb::math::Quat start_rot = hb::math::Quat{
+            d.prev_rotation.w + (q1.w - d.prev_rotation.w) * t0,
+            d.prev_rotation.x + (q1.x - d.prev_rotation.x) * t0,
+            d.prev_rotation.y + (q1.y - d.prev_rotation.y) * t0,
+            d.prev_rotation.z + (q1.z - d.prev_rotation.z) * t0,
+        }.normalized();
+        const hb::math::Quat start_inv_r{start_rot.w, -start_rot.x,
+                                         -start_rot.y, -start_rot.z};
         const hb::math::Quat curr_inv_r{d.curr_rotation.w, -d.curr_rotation.x,
                                         -d.curr_rotation.y, -d.curr_rotation.z};
 
-        const hb::math::Vec3 p0_local = prev_inv_r.rotate(origin - d.prev_position) * inv_scale;
+        const hb::math::Vec3 p0_local = start_inv_r.rotate(origin - start_pos) * inv_scale;
         const hb::math::Vec3 p1_local = curr_inv_r.rotate(end_world - d.curr_position) * inv_scale;
         const SweepHit lh = d.local_world->sweep_sphere(p0_local, p1_local - p0_local, radius * inv_scale);
         if (!lh.hit) {

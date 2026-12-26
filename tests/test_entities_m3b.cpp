@@ -2293,6 +2293,233 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
 #endif
 }
 
+void test_race10_spinny_pipe_entry_and_branch_traversal() {
+    auto add_quad = [](hb::core::MeshWorld& mw, const std::string& name, bool no_render,
+                       hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c, hb::math::Vec3 d) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        auto push_v = [&](const hb::math::Vec3& p) {
+            hb::core::MeshVertex v{};
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            mw.vertices.push_back(v);
+        };
+        push_v(a);
+        push_v(b);
+        push_v(c);
+        push_v(d);
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.no_render = no_render;
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. Trigger classification for E:BRANCH(A) / E:BRANCH(B)
+    {
+        std::string tag_a, tag_b;
+        EXPECT_TRUE(hb::physics::CollisionWorld::classify_trigger_name(
+                        "E:BRANCH(A)", nullptr, nullptr, &tag_a) == hb::physics::TriggerKind::Branch);
+        EXPECT_TRUE(tag_a == "(A)");
+        EXPECT_TRUE(hb::physics::CollisionWorld::classify_trigger_name(
+                        "e:branch(b)", nullptr, nullptr, &tag_b) == hb::physics::TriggerKind::Branch);
+        EXPECT_TRUE(tag_b == "(B)");
+    }
+
+    // 2. Synthetic CI-safe: rotating SPINNY deck with beveled hole + E:BRANCH(A) inside chute
+    {
+        hb::core::MeshWorld static_mw;
+        // Lower exit platform receiving player after E:BRANCH(A)
+        add_quad(static_mw, "O:EXITTOOB", false,
+                 {150.0f, -350.0f, -150.0f}, {150.0f, -350.0f, 150.0f},
+                 {750.0f, -350.0f, 150.0f}, {750.0f, -350.0f, -150.0f});
+        static_mw.ref_points.push_back(make_ref("BRANCH(A)-POS01", 200.0f, -350.0f, 0.0f));
+        static_mw.ref_points.push_back(make_ref("BRANCH(A)-VECTOR01", 250.0f, -350.0f, 0.0f));
+        hb::physics::CollisionWorld static_cw;
+        static_cw.build_from_meshworld(static_mw);
+
+        // Rotating prefab: outer deck with open square hole [-55..55] around local (150, 0, 0)
+        // plus slight beveled lip, closed chute bottom, and E:BRANCH(A) plane above the bottom.
+        hb::core::MeshWorld spinny_mw;
+        // Outer deck (+X, -X, +Z, -Z around hole center hx=150)
+        add_quad(spinny_mw, "O:DECK_PX", false,
+                 {205.0f, 0.0f, -200.0f}, {205.0f, 0.0f, 200.0f},
+                 {360.0f, 0.0f, 200.0f}, {360.0f, 0.0f, -200.0f});
+        add_quad(spinny_mw, "O:DECK_NX", false,
+                 {-200.0f, 0.0f, -200.0f}, {-200.0f, 0.0f, 200.0f},
+                 {95.0f, 0.0f, 200.0f}, {95.0f, 0.0f, -200.0f});
+        add_quad(spinny_mw, "O:DECK_PZ", false,
+                 {95.0f, 0.0f, 55.0f}, {95.0f, 0.0f, 200.0f},
+                 {205.0f, 0.0f, 200.0f}, {205.0f, 0.0f, 55.0f});
+        add_quad(spinny_mw, "O:DECK_NZ", false,
+                 {95.0f, 0.0f, -200.0f}, {95.0f, 0.0f, -55.0f},
+                 {205.0f, 0.0f, -55.0f}, {205.0f, 0.0f, -200.0f});
+        // Beveled rim sloping slightly downward into the hole on +X side
+        add_quad(spinny_mw, "O:RIM_PX", false,
+                 {195.0f, -2.0f, -55.0f}, {195.0f, -2.0f, 55.0f},
+                 {205.0f, 0.0f, 55.0f}, {205.0f, 0.0f, -55.0f});
+        // Closed chute bottom + E:BRANCH(A) trigger above it
+        add_quad(spinny_mw, "O:CHUTE_BOT", false,
+                 {95.0f, -180.0f, -55.0f}, {95.0f, -180.0f, 55.0f},
+                 {205.0f, -180.0f, 55.0f}, {205.0f, -180.0f, -55.0f});
+        add_quad(spinny_mw, "E:BRANCH(A)", true,
+                 {95.0f, -140.0f, -55.0f}, {95.0f, -140.0f, 55.0f},
+                 {205.0f, -140.0f, 55.0f}, {205.0f, -140.0f, -55.0f});
+
+        auto spinny_cw = std::make_shared<hb::physics::CollisionWorld>();
+        spinny_cw->build_from_meshworld(spinny_mw);
+
+        hb::core::MeshWorld host_mw;
+        host_mw.ref_points.push_back(make_ref("SPINNY", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(host_mw, "Level8");
+        dw.register_prefab_collider("Levels/Level8-Spinny.MESHWORLD", spinny_cw);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Spinny) == 1);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {260.0f, 26.5f, 0.0f});
+        bool branched = false;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        std::vector<hb::physics::PhysicsEvent> pevs;
+        for (int t = 0; t < 450; ++t) {
+            cols.clear();
+            pevs.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            if (!branched) {
+                const hb::math::Vec3 hole_w = dw.entities()[0].world_rot.rotate({150.0f, 0.0f, 0.0f});
+                hb::math::Vec3 dir{hole_w.x - ball.position.x, 0.0f, hole_w.z - ball.position.z};
+                if (dir.length_sq() > 1e-4f) {
+                    hb::physics::BallPhysics::apply_force_v2(ball, dir.normalized(), 0.12f);
+                }
+            }
+            hb::physics::BallPhysics::step_fixed(ball, static_cw, &pevs, cols);
+            for (const auto& pe : pevs) {
+                if (pe.type == hb::physics::PhysicsEvent::Type::TriggerEntered &&
+                    pe.trigger == hb::physics::TriggerKind::Branch) {
+                    branched = true;
+                }
+            }
+        }
+        EXPECT_TRUE(branched);
+        EXPECT_TRUE(ball.on_ground);
+        EXPECT_TRUE(!ball.needs_respawn && !ball.death_pending);
+        EXPECT_TRUE(ball.no_control_timer == 0);
+        EXPECT_TRUE(ball.position.y < -300.0f && ball.position.x > 250.0f);
+
+        // Reset clears branch_cooldown cleanly
+        ball.branch_cooldown = 40;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        EXPECT_TRUE(ball.branch_cooldown == 0);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (!fs::exists(levels_dir / "Level8.MESHWORLD") ||
+        !fs::exists(levels_dir / "Level8-Spinny.MESHWORLD")) {
+        return;
+    }
+
+    const auto wres = hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level8.MESHWORLD").string());
+    EXPECT_TRUE(wres.ok);
+    hb::physics::CollisionWorld cw;
+    cw.build_from_meshworld(wres.world);
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(wres.world, "Level8");
+    dw.load_prefab_colliders(levels_dir.string());
+
+    // 3. Real Level8 SPINNY -> yellow chute -> E:BRANCH(A) -> O:EXITTOOB / O:EXITTOOB01
+    // Test all 4 approach directions around the rotating hole.
+    const hb::math::Vec3 hole_local{190.0f, 67.4f, -45.0f};
+    const hb::math::Vec3 offsets[4] = {
+        {-110.0f, 0.0f,    0.0f},  // from-center
+        { 110.0f, 0.0f,    0.0f},  // from-outer
+        {   0.0f, 0.0f, -110.0f},  // from-negZ
+        {   0.0f, 0.0f,  110.0f},  // from-posZ
+    };
+    for (int dir_idx = 0; dir_idx < 4; ++dir_idx) {
+        dw.reset();
+        const hb::game::DynamicEntity* spinny_ptr = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Spinny) {
+                spinny_ptr = &e;
+                break;
+            }
+        }
+        EXPECT_TRUE(spinny_ptr != nullptr);
+        if (spinny_ptr == nullptr) {
+            break;
+        }
+        const hb::math::Vec3 start_local = hole_local + offsets[dir_idx];
+        const hb::math::Vec3 start_world =
+            spinny_ptr->position +
+            spinny_ptr->world_rot.rotate({start_local.x, 93.5f + 26.5f, start_local.z});
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, start_world);
+        bool hit_branch_a = false;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        std::vector<hb::physics::PhysicsEvent> pevs;
+        for (int t = 0; t < 500; ++t) {
+            cols.clear();
+            pevs.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            if (!hit_branch_a) {
+                const hb::math::Vec3 hole_w =
+                    spinny_ptr->position + spinny_ptr->world_rot.rotate(hole_local);
+                hb::math::Vec3 steer{hole_w.x - ball.position.x, 0.0f, hole_w.z - ball.position.z};
+                if (steer.length_sq() > 1e-4f) {
+                    hb::physics::BallPhysics::apply_force_v2(ball, steer.normalized(), 0.12f);
+                }
+            }
+            hb::physics::BallPhysics::step_fixed(ball, cw, &pevs, cols);
+            for (const auto& pe : pevs) {
+                if (pe.type == hb::physics::PhysicsEvent::Type::TriggerEntered &&
+                    pe.trigger == hb::physics::TriggerKind::Branch) {
+                    hit_branch_a = true;
+                }
+            }
+        }
+        EXPECT_TRUE(hit_branch_a);
+        EXPECT_TRUE(ball.position.y < -1250.0f && ball.position.x > 600.0f);
+        EXPECT_TRUE(ball.on_ground && !ball.needs_respawn && !ball.death_pending);
+        EXPECT_TRUE(ball.no_control_timer == 0);
+    }
+
+    // 4. Real Level8 O:TOOBY03 -> E:BRANCH(B) -> O:EXITTOOB05 / O:EXITTOOB06
+    {
+        dw.reset();
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {2540.0f, -2201.0f, -1480.0f});
+        bool hit_branch_b = false;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        std::vector<hb::physics::PhysicsEvent> pevs;
+        for (int t = 0; t < 450; ++t) {
+            cols.clear();
+            pevs.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            if (!hit_branch_b) {
+                hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, 1.0f}, 0.12f);
+            }
+            hb::physics::BallPhysics::step_fixed(ball, cw, &pevs, cols);
+            for (const auto& pe : pevs) {
+                if (pe.type == hb::physics::PhysicsEvent::Type::TriggerEntered &&
+                    pe.trigger == hb::physics::TriggerKind::Branch) {
+                    hit_branch_b = true;
+                }
+            }
+        }
+        EXPECT_TRUE(hit_branch_b);
+        EXPECT_TRUE(ball.position.y < -2650.0f && ball.position.x > 2750.0f);
+        EXPECT_TRUE(ball.on_ground && !ball.needs_respawn && !ball.death_pending);
+        EXPECT_TRUE(ball.no_control_timer == 0);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -2317,6 +2544,7 @@ int main() {
     test_race6_lifter_and_speed_cylinder();
     test_race7_neon_platform_lift_flush_and_exit();
     test_race8_bonk_chase_instant_kill_and_static_bridge();
+    test_race10_spinny_pipe_entry_and_branch_traversal();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
