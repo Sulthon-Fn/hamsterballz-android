@@ -172,6 +172,7 @@ public:
     static constexpr float kBonkReturnSpeed = 2.0f;            // units/tick return speed when player leaves corridor
     static constexpr float kBonkSlamChaseSpeed = 0.6f;         // slowed tracking during active slam telegraph/impact
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
+    static constexpr float kImpossibleLooperAngularSpeed = 0.0065f;  // rad/tick @ 100 Hz (0.65 rad/s, ~37.2 deg/s; rim v_tan ~0.90 u/tick)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.960f;            // angular damping per tick
     static constexpr float kWobblyTorqueGain = 0.00034f;       // torque gain from player lever arm

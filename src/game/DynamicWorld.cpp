@@ -131,6 +131,7 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
         case DynamicEntityKind::Catapult:
         case DynamicEntityKind::Bonk:
         case DynamicEntityKind::Trapdoor:
+        case DynamicEntityKind::Looper:
             return hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1);
         case DynamicEntityKind::Mace:
         case DynamicEntityKind::Pendulum:
@@ -530,6 +531,15 @@ void DynamicWorld::reset_ball_interactions() {
                 e.position = e.home_pos;
                 e.prev_position = e.home_pos;
                 e.velocity = {};
+                e.cooldown_ticks = 0;
+                break;
+            case DynamicEntityKind::Looper:
+                e.phase = e.initial_phase;
+                e.prev_phase = e.initial_phase;
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
                 e.cooldown_ticks = 0;
                 break;
             case DynamicEntityKind::PopCylinder:
@@ -1233,7 +1243,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "LOOPER")) {
             e.kind = DynamicEntityKind::Looper;
             e.primary_asset = "Levels/LevelImpossible-Looper.MESHWORLD";
-            e.radius = 110.0f;
+            e.direction_sign = 1.0f;
+            e.radius = 138.0f;
         } else {
             matched = false;
         }
@@ -1403,6 +1414,9 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         case DynamicEntityKind::Spinny:
             e.anim_angle += kToobSpinnyAngularSpeed * e.direction_sign;
+            break;
+        case DynamicEntityKind::Looper:
+            e.anim_angle += kImpossibleLooperAngularSpeed * e.direction_sign;
             break;
         case DynamicEntityKind::Gluebie:
             e.position.y = e.home_pos.y + std::sin(e.phase * 2.2f) * 6.0f;
@@ -1656,7 +1670,6 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::DFloor:
         case DynamicEntityKind::Fallout:
         case DynamicEntityKind::SkyPillar:
-        case DynamicEntityKind::Looper:
         case DynamicEntityKind::VacuumTube:
             break;
     }

@@ -3114,6 +3114,188 @@ void test_race13_pokey_pipes_16_independent_cycle_and_collision() {
 #endif
 }
 
+void test_race15_looper_hollow_drum_rotation_and_collision() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+    auto is_identity_quat = [](const hb::math::Quat& q) {
+        return std::abs(q.x) < 1e-5f && std::abs(q.y) < 1e-5f &&
+               std::abs(q.z) < 1e-5f && std::abs(std::abs(q.w) - 1.0f) < 1e-5f;
+    };
+
+    // 1. CI-safe synthetic hollow drum aligned along local +X axis
+    {
+        constexpr float kHalfLen = 130.0f;
+        constexpr float kInnerR = 118.0f;
+        constexpr float kOuterR = 138.0f;
+        constexpr int kSegs = 24;
+
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.reserve(kSegs * 4);
+        for (int i = 0; i < kSegs; ++i) {
+            const float a0 = (2.0f * hb::math::kPi * static_cast<float>(i)) / static_cast<float>(kSegs);
+            const float a1 = (2.0f * hb::math::kPi * static_cast<float>(i + 1)) / static_cast<float>(kSegs);
+            const float c0 = std::cos(a0), s0 = std::sin(a0);
+            const float c1 = std::cos(a1), s1 = std::sin(a1);
+
+            // Outer cylinder wall
+            const hb::math::Vec3 o00{-kHalfLen, kOuterR * c0, kOuterR * s0};
+            const hb::math::Vec3 o01{-kHalfLen, kOuterR * c1, kOuterR * s1};
+            const hb::math::Vec3 o10{kHalfLen, kOuterR * c0, kOuterR * s0};
+            const hb::math::Vec3 o11{kHalfLen, kOuterR * c1, kOuterR * s1};
+            tris.push_back(make_tri(o00, o10, o11));
+            tris.push_back(make_tri(o00, o11, o01));
+
+            // Inner hollow cylinder wall
+            const hb::math::Vec3 i00{-kHalfLen, kInnerR * c0, kInnerR * s0};
+            const hb::math::Vec3 i01{-kHalfLen, kInnerR * c1, kInnerR * s1};
+            const hb::math::Vec3 i10{kHalfLen, kInnerR * c0, kInnerR * s0};
+            const hb::math::Vec3 i11{kHalfLen, kInnerR * c1, kInnerR * s1};
+            tris.push_back(make_tri(i00, i11, i10));
+            tris.push_back(make_tri(i00, i01, i11));
+        }
+
+        auto drum_cw = std::make_shared<hb::physics::CollisionWorld>();
+        drum_cw->build_from_triangles(std::move(tris));
+        hb::physics::CollisionWorld empty_world;
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("LOOPER", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelImpossible");
+        dw.register_prefab_collider("Levels/LevelImpossible-Looper.MESHWORLD", drum_cw);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Looper) == 1);
+
+        // Continuous rotation check (40 ticks @ 100 Hz)
+        for (int t = 0; t < 40; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        const auto& looper_rot = dw.entities().front();
+        const float expected_ang = 40.0f * hb::game::DynamicWorld::kImpossibleLooperAngularSpeed;
+        EXPECT_TRUE(std::abs(looper_rot.anim_angle - expected_ang) < 1e-4f);
+        const float qdiff = std::abs(looper_rot.world_rot.x - looper_rot.prev_world_rot.x) +
+                            std::abs(looper_rot.world_rot.w - looper_rot.prev_world_rot.w);
+        EXPECT_TRUE(qdiff > 1e-4f);
+
+        // Reset restores angle & world_rot cleanly
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(std::abs(dw.entities().front().anim_angle) < 1e-6f);
+        EXPECT_TRUE(is_identity_quat(dw.entities().front().world_rot));
+
+        // Outer top surface collision & +Z tangential carry: (+1,0,0) x (0,+R,0) = (0,0,+R)
+        dw.reset();
+        hb::physics::BallState b_top;
+        hb::physics::BallPhysics::reset(b_top, {0.0f, kOuterR + 25.5f, 0.0f});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        for (int t = 0; t < 40; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b_top, empty_world, nullptr, cols);
+            dw.step_interactions_post_physics(b_top, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(is_finite_vec3(b_top.position) && is_finite_vec3(b_top.velocity));
+        EXPECT_TRUE(b_top.position.y > 120.0f);
+        EXPECT_TRUE(b_top.velocity.z > 0.05f);
+
+        // Inner hollow bottom surface collision & -Z tangential carry: (+1,0,0) x (0,-R,0) = (0,0,-R)
+        dw.reset();
+        hb::physics::BallState b_in;
+        hb::physics::BallPhysics::reset(b_in, {0.0f, -kInnerR + 25.5f, 0.0f});
+        for (int t = 0; t < 40; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b_in, empty_world, nullptr, cols);
+            dw.step_interactions_post_physics(b_in, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(is_finite_vec3(b_in.position) && is_finite_vec3(b_in.velocity));
+        EXPECT_TRUE(b_in.position.y > -125.0f && b_in.position.y < -40.0f);
+        EXPECT_TRUE(b_in.velocity.z < -0.05f);
+
+        // Full reset check
+        dw.reset();
+        EXPECT_TRUE(std::abs(dw.entities().front().anim_angle) < 1e-6f);
+        EXPECT_TRUE(is_identity_quat(dw.entities().front().world_rot));
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real LevelImpossible.MESHWORLD (IMPOSSIBLE RACE) LOOPER verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto mw_res = hb::core::MeshWorldLoader::load_from_file(
+            (levels_dir / "LevelImpossible.MESHWORLD").string());
+        EXPECT_TRUE(mw_res.ok);
+        if (!mw_res.ok) {
+            return;
+        }
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw_res.world);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw_res.world, "LevelImpossible");
+        dw.load_prefab_colliders(levels_dir.string());
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Looper) == 1);
+
+        size_t looper_idx = dw.entities().size();
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].kind == hb::game::DynamicEntityKind::Looper) {
+                looper_idx = i;
+                break;
+            }
+        }
+        EXPECT_TRUE(looper_idx < dw.entities().size());
+        const hb::math::Vec3 lp = dw.entities()[looper_idx].position;
+
+        // Continuous rotation check & reset
+        for (int t = 0; t < 30; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        EXPECT_TRUE(dw.entities()[looper_idx].anim_angle > 0.15f);
+        dw.reset();
+        EXPECT_TRUE(std::abs(dw.entities()[looper_idx].anim_angle) < 1e-6f);
+
+        // Real outer top solid slice (X = lp.x): stays supported & carried toward +Z
+        hb::physics::BallState b_top;
+        hb::physics::BallPhysics::reset(b_top, {lp.x, lp.y + 138.2f + 25.5f, lp.z});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        for (int t = 0; t < 30; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b_top, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b_top, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(is_finite_vec3(b_top.position) && is_finite_vec3(b_top.velocity));
+        EXPECT_TRUE(b_top.position.y > lp.y + 120.0f);
+        EXPECT_TRUE(b_top.velocity.z > 0.05f);
+
+        // Real inner bottom solid slice (X = lp.x - 80.0f): stays supported & carried toward -Z
+        dw.reset();
+        hb::physics::BallState b_in;
+        hb::physics::BallPhysics::reset(b_in, {lp.x - 80.0f, lp.y - 118.0f + 25.5f, lp.z});
+        for (int t = 0; t < 30; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b_in, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b_in, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(is_finite_vec3(b_in.position) && is_finite_vec3(b_in.velocity));
+        EXPECT_TRUE(b_in.position.y > lp.y - 125.0f && b_in.position.y < lp.y - 40.0f);
+        EXPECT_TRUE(b_in.velocity.z < -0.05f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3141,6 +3323,7 @@ int main() {
     test_race10_spinny_pipe_entry_and_branch_traversal();
     test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border();
     test_race13_pokey_pipes_16_independent_cycle_and_collision();
+    test_race15_looper_hollow_drum_rotation_and_collision();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
