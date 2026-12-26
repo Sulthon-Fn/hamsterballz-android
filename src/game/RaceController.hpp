@@ -120,6 +120,7 @@ private:
     std::array<int32_t, kMaxTrackedRaces> best_times_{};
     std::array<Medal, kMaxTrackedRaces> best_medals_{};
     std::vector<hb::physics::PhysicsEvent> scratch_phys_events_;
+    std::vector<hb::physics::DynamicColliderInstance> scratch_dynamic_colliders_;
     std::vector<GameEvent> scratch_game_events_;
 };
 

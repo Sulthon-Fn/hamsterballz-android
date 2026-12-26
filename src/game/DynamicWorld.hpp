@@ -7,8 +7,10 @@
 #include "physics/CollisionWorld.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace hb::game {
@@ -43,6 +45,8 @@ enum class DynamicEntityKind : uint8_t {
     Wobbly,
     Wavy,
     DFloor,
+    NeonPlatform,
+    Fallout,
     Trode,
     PopCylinder,
     SkyPillar,
@@ -74,12 +78,16 @@ struct DynamicEntity {
     hb::math::Vec3 velocity{0.0f, 0.0f, 0.0f};
     hb::math::Vec3 base_rot_rad{0.0f, 0.0f, 0.0f};
     hb::math::Quat roll_quat = hb::math::Quat::identity();
+    hb::math::Quat prev_world_rot = hb::math::Quat::identity();
+    hb::math::Quat world_rot = hb::math::Quat::identity();
 
     float radius = 35.0f;
     float scale = 1.0f;
     float phase = 0.0f;
     float anim_angle = 0.0f;
     float prev_anim_angle = 0.0f;
+    float anim_angle_secondary = 0.0f;
+    float prev_anim_angle_secondary = 0.0f;
     float direction_sign = 1.0f;
 
     float param_chase = 250.0f;
@@ -89,6 +97,8 @@ struct DynamicEntity {
     bool flag_up = false;
     bool flag_super = false;
     bool flag_slow = false;
+    bool is_walkable_collider = false;
+    bool is_spinner_bridge = false;
 
     bool active = true;
     bool consumed = false;
@@ -118,8 +128,27 @@ public:
     /** Restores all entities to their initial spawn state (e.g. on RetryRace). */
     void reset();
 
+    /** Loads shared local-space CollisionWorlds for all walkable prefab .MESHWORLD assets. */
+    void load_prefab_colliders(const std::string& levels_dir);
+
+    /** Registers a custom/synthetic prefab CollisionWorld keyed by relative asset path. */
+    void register_prefab_collider(const std::string& asset_path,
+                                  std::shared_ptr<hb::physics::CollisionWorld> collider);
+
     /** Advances decorative/kinematic animations without affecting player physics. */
     void step_idle();
+
+    /** Pre-physics step: advances kinematic transforms so BallPhysics sweeps against fresh poses. */
+    void step_kinematics_pre_physics();
+
+    /** Post-physics step: resolves AI 8-ball, fans, speed pads, bonuses, traps, and hazards. */
+    void step_interactions_post_physics(hb::physics::BallState& ball,
+                                        const hb::physics::CollisionWorld& world,
+                                        int32_t& out_bonus_ticks,
+                                        std::vector<GameEvent>* out_events = nullptr);
+
+    /** Collects transformed local-space dynamic colliders for BallPhysics / raycasts. */
+    void collect_colliders(std::vector<hb::physics::DynamicColliderInstance>& out_colliders) const;
 
     /** Advances entities by one fixed 100 Hz tick and resolves interactions with the player ball. */
     void step_fixed(hb::physics::BallState& ball,
@@ -136,6 +165,7 @@ public:
     [[nodiscard]] const std::vector<DynamicEntity>& entities() const noexcept { return entities_; }
     [[nodiscard]] std::vector<DynamicEntity>& entities_mut() noexcept { return entities_; }
     [[nodiscard]] size_t size() const noexcept { return entities_.size(); }
+    [[nodiscard]] size_t loaded_collider_count() const noexcept { return prefab_colliders_.size(); }
     [[nodiscard]] bool empty() const noexcept { return entities_.empty(); }
 
     /** Counts entities matching a given kind. */
@@ -147,6 +177,7 @@ private:
 
     std::vector<DynamicEntity> initial_entities_;
     std::vector<DynamicEntity> entities_;
+    std::unordered_map<std::string, std::shared_ptr<hb::physics::CollisionWorld>> prefab_colliders_;
 };
 
 }  // namespace hb::game

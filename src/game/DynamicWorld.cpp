@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <unordered_set>
 
 namespace hb::game {
@@ -75,10 +76,123 @@ std::vector<hb::math::Vec3> find_spline_points(const hb::core::MeshWorld& world,
     return {};
 }
 
+std::string to_lower(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return out;
+}
+
+std::string resolve_file_ci_local(const std::string& dir, const std::string& filename) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path direct = fs::path(dir) / filename;
+    if (fs::exists(direct, ec) && fs::is_regular_file(direct, ec)) {
+        return direct.string();
+    }
+    const std::string needle = to_lower(filename);
+    if (!dir.empty() && fs::exists(dir, ec) && fs::is_directory(dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec) &&
+                to_lower(entry.path().filename().string()) == needle) {
+                return entry.path().string();
+            }
+        }
+    }
+    return {};
+}
+
+hb::math::Quat base_rotation_quat(const hb::math::Vec3& rot_rad) {
+    return (hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, rot_rad.y) *
+            hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, rot_rad.x) *
+            hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, rot_rad.z))
+        .normalized();
+}
+
+hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float angle2) {
+    switch (e.kind) {
+        case DynamicEntityKind::Wobbly:
+            return (hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1) *
+                    hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle2))
+                .normalized();
+        case DynamicEntityKind::Wavy:
+        case DynamicEntityKind::SpeedCylinder:
+        case DynamicEntityKind::Sawblade:
+        case DynamicEntityKind::Gear:
+        case DynamicEntityKind::BigGear:
+        case DynamicEntityKind::WaterWheel:
+        case DynamicEntityKind::Windmill:
+        case DynamicEntityKind::Chomper:
+        case DynamicEntityKind::MouseTrap:
+        case DynamicEntityKind::Catapult:
+        case DynamicEntityKind::Tipper:
+        case DynamicEntityKind::Trapdoor:
+            return hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1);
+        case DynamicEntityKind::Mace:
+        case DynamicEntityKind::Pendulum:
+        case DynamicEntityKind::Bell:
+        case DynamicEntityKind::Bonk:
+            return hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle1);
+        case DynamicEntityKind::Bridge:
+            return e.is_spinner_bridge
+                ? hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1)
+                : hb::math::Quat::identity();
+        case DynamicEntityKind::Swirl:
+        case DynamicEntityKind::Spinny:
+        case DynamicEntityKind::Rotator:
+        case DynamicEntityKind::Secret:
+        case DynamicEntityKind::SecretUnlock:
+        case DynamicEntityKind::Gluebie:
+        case DynamicEntityKind::Trode:
+            return hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1);
+        default:
+            return hb::math::Quat::identity();
+    }
+}
+
+hb::math::Quat compute_entity_world_rot(const DynamicEntity& e, float angle1, float angle2) {
+    return (base_rotation_quat(e.base_rot_rad) * anim_rotation_quat(e, angle1, angle2)).normalized();
+}
+
+bool is_walkable_meshworld_kind(DynamicEntityKind kind) noexcept {
+    switch (kind) {
+        case DynamicEntityKind::Wobbly:
+        case DynamicEntityKind::Wavy:
+        case DynamicEntityKind::Bridge:
+        case DynamicEntityKind::Tipper:
+        case DynamicEntityKind::WaterWheel:
+        case DynamicEntityKind::Swirl:
+        case DynamicEntityKind::Trapdoor:
+        case DynamicEntityKind::Catapult:
+        case DynamicEntityKind::Lifter:
+        case DynamicEntityKind::SpeedCylinder:
+        case DynamicEntityKind::TimeButton:
+        case DynamicEntityKind::NeonPlatform:
+        case DynamicEntityKind::DFloor:
+        case DynamicEntityKind::Spinny:
+        case DynamicEntityKind::Fallout:
+        case DynamicEntityKind::PopCylinder:
+        case DynamicEntityKind::Gear:
+        case DynamicEntityKind::BigGear:
+        case DynamicEntityKind::Rotator:
+        case DynamicEntityKind::Looper:
+        case DynamicEntityKind::MouseTrap:
+        case DynamicEntityKind::Bonk:
+        case DynamicEntityKind::BlockDawg:
+        case DynamicEntityKind::Mace:
+        case DynamicEntityKind::Windmill:
+        case DynamicEntityKind::Pendulum:
+        case DynamicEntityKind::Sawblade:
+            return true;
+        default:
+            return false;
+    }
+}
+
 hb::math::Mat4 base_rotation_matrix(const hb::math::Vec3& rot_rad) {
-    return hb::math::Mat4::rotate_y(rot_rad.y) *
-           hb::math::Mat4::rotate_x(rot_rad.x) *
-           hb::math::Mat4::rotate_z(rot_rad.z);
+    return hb::math::Mat4::from_quat(base_rotation_quat(rot_rad));
 }
 
 bool is_ignored_marker(std::string_view upper_name) {
@@ -149,10 +263,51 @@ void apply_radial_knockback(hb::physics::BallState& ball,
 void DynamicWorld::clear() {
     initial_entities_.clear();
     entities_.clear();
+    prefab_colliders_.clear();
 }
 
 void DynamicWorld::reset() {
     entities_ = initial_entities_;
+}
+
+void DynamicWorld::register_prefab_collider(const std::string& asset_path,
+                                            std::shared_ptr<hb::physics::CollisionWorld> collider) {
+    if (!asset_path.empty() && collider != nullptr) {
+        prefab_colliders_[to_lower(asset_path)] = std::move(collider);
+    }
+}
+
+void DynamicWorld::load_prefab_colliders(const std::string& levels_dir) {
+    prefab_colliders_.clear();
+    if (levels_dir.empty()) {
+        return;
+    }
+    for (const auto& e : initial_entities_) {
+        if (!e.is_walkable_collider || e.primary_asset.empty()) {
+            continue;
+        }
+        const std::string key = to_lower(e.primary_asset);
+        if (key.size() < 10 || key.compare(key.size() - 10, 10, ".meshworld") != 0) {
+            continue;
+        }
+        if (prefab_colliders_.find(key) != prefab_colliders_.end()) {
+            continue;
+        }
+        const std::string fname = std::filesystem::path(e.primary_asset).filename().string();
+        const std::string full_path = resolve_file_ci_local(levels_dir, fname);
+        if (full_path.empty()) {
+            continue;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(full_path);
+        if (!wres.ok) {
+            continue;
+        }
+        auto cw = std::make_shared<hb::physics::CollisionWorld>();
+        cw->build_from_meshworld(wres.world);
+        if (!cw->solid_triangles().empty()) {
+            prefab_colliders_.emplace(key, std::move(cw));
+        }
+    }
 }
 
 size_t DynamicWorld::count_kind(DynamicEntityKind kind) const noexcept {
@@ -261,7 +416,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.radius = 90.0f;
         } else if (starts_with(match_name, "BRIDGE")) {
             e.kind = DynamicEntityKind::Bridge;
-            e.primary_asset = (stem_upper == "LEVEL5")
+            e.is_spinner_bridge = (stem_upper == "LEVEL5");
+            e.primary_asset = e.is_spinner_bridge
                                   ? "Levels/Level5-Bridge.MESHWORLD"
                                   : "Levels/Level2-Bridge.MESHWORLD";
             e.radius = 90.0f;
@@ -390,6 +546,14 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             const int idx = std::clamp(parse_trailing_digit(match_name, "DFLOOR", 1), 1, 4);
             e.primary_asset = "Levels/LevelDark-DFloor" + std::to_string(idx) + ".MESHWORLD";
             e.radius = 90.0f;
+        } else if (starts_with(match_name, "NEONPLATFORM")) {
+            e.kind = DynamicEntityKind::NeonPlatform;
+            e.primary_asset = "Levels/LevelDark-NeonPlatform.MESHWORLD";
+            e.radius = 90.0f;
+        } else if (starts_with(match_name, "FALLOUT")) {
+            e.kind = DynamicEntityKind::Fallout;
+            e.primary_asset = "Levels/Level8-Fallout.MESHWORLD";
+            e.radius = 90.0f;
         } else if (starts_with(match_name, "TRODE")) {
             e.kind = DynamicEntityKind::Trode;
             e.primary_asset = "Levels/LevelDark-Trode.MESHWORLD";
@@ -429,6 +593,12 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         }
 
         if (matched) {
+            const std::string asset_low = to_lower(e.primary_asset);
+            const bool is_mw = (asset_low.size() >= 10 &&
+                                asset_low.compare(asset_low.size() - 10, 10, ".meshworld") == 0);
+            e.is_walkable_collider = is_mw && is_walkable_meshworld_kind(e.kind);
+            e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
+            e.prev_world_rot = e.world_rot;
             initial_entities_.push_back(std::move(e));
             ++entity_idx;
         }
@@ -440,6 +610,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
 void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
     e.prev_position = e.position;
     e.prev_anim_angle = e.anim_angle;
+    e.prev_anim_angle_secondary = e.anim_angle_secondary;
+    e.prev_world_rot = e.world_rot;
     if (e.cooldown_ticks > 0) {
         --e.cooldown_ticks;
     }
@@ -538,16 +710,20 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle = std::sin(e.phase * 1.4f) * 0.25f;
             break;
         case DynamicEntityKind::Bridge:
-            e.anim_angle += 0.012f * e.direction_sign;
+            if (e.is_spinner_bridge) {
+                e.anim_angle += 0.012f * e.direction_sign;
+            }
             break;
         case DynamicEntityKind::Trapdoor:
             e.anim_angle = std::max(0.0f, std::sin(e.phase * 1.2f) - 0.35f) * 1.1f;
             break;
         case DynamicEntityKind::Wobbly:
-            e.anim_angle = std::sin(e.phase * 2.0f) * 0.16f;
+            e.anim_angle = std::sin(e.phase * 1.35f) * 0.20f;
+            e.anim_angle_secondary = std::cos(e.phase * 0.95f) * 0.14f;
             break;
         case DynamicEntityKind::Wavy:
-            e.position.y = e.home_pos.y + std::sin(e.phase * 2.4f) * 14.0f;
+            e.position.y = e.home_pos.y + std::sin(e.phase * 1.8f) * 14.0f;
+            e.anim_angle = std::cos(e.phase * 1.8f) * 0.10f;
             break;
         case DynamicEntityKind::BlockDawg:
             if (e.path_points.size() >= 2) {
@@ -577,6 +753,8 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::BadBall:
         case DynamicEntityKind::TimeButton:
         case DynamicEntityKind::DFloor:
+        case DynamicEntityKind::NeonPlatform:
+        case DynamicEntityKind::Fallout:
         case DynamicEntityKind::SkyPillar:
         case DynamicEntityKind::Looper:
             break;
@@ -589,6 +767,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
     e.velocity = e.position - e.prev_position;
     clamp_vec_finite(e.position, 50000.0f);
     clamp_vec_finite(e.velocity, 50.0f);
+    e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
 }
 
 void DynamicWorld::step_idle() {
@@ -600,10 +779,65 @@ void DynamicWorld::step_idle() {
     }
 }
 
+void DynamicWorld::step_kinematics_pre_physics() {
+    for (auto& e : entities_) {
+        if (!e.active) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::BadBall) {
+            e.prev_position = e.position;
+            e.prev_world_rot = e.roll_quat;
+            if (e.cooldown_ticks > 0) {
+                --e.cooldown_ticks;
+            }
+            e.phase += kDt;
+            continue;
+        }
+        step_kinematic_only(e);
+    }
+}
+
+void DynamicWorld::collect_colliders(
+    std::vector<hb::physics::DynamicColliderInstance>& out_colliders) const {
+    if (prefab_colliders_.empty()) {
+        return;
+    }
+    for (const auto& e : entities_) {
+        if (!e.active || !e.is_walkable_collider) {
+            continue;
+        }
+        if (e.consumed && e.kind == DynamicEntityKind::TimeButton) {
+            continue;
+        }
+        const auto it = prefab_colliders_.find(to_lower(e.primary_asset));
+        if (it == prefab_colliders_.end() || it->second == nullptr) {
+            continue;
+        }
+        out_colliders.push_back(hb::physics::DynamicColliderInstance{
+            it->second.get(),
+            e.prev_position,
+            e.position,
+            e.prev_world_rot,
+            e.world_rot,
+            e.scale,
+            it->second->bounding_radius() * e.scale,
+            true,
+        });
+    }
+}
+
 void DynamicWorld::step_fixed(hb::physics::BallState& ball,
-                              const hb::physics::CollisionWorld& /*world*/,
+                              const hb::physics::CollisionWorld& world,
                               int32_t& out_bonus_ticks,
                               std::vector<GameEvent>* out_events) {
+    step_kinematics_pre_physics();
+    step_interactions_post_physics(ball, world, out_bonus_ticks, out_events);
+}
+
+void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
+                                                  const hb::physics::CollisionWorld& /*world*/,
+                                                  int32_t& out_bonus_ticks,
+                                                  std::vector<GameEvent>* out_events) {
     out_bonus_ticks = 0;
     const bool ball_interactable = !ball.needs_respawn && !ball.goal_reached;
 
@@ -613,12 +847,6 @@ void DynamicWorld::step_fixed(hb::physics::BallState& ball,
         }
 
         if (e.kind == DynamicEntityKind::BadBall) {
-            e.prev_position = e.position;
-            e.prev_anim_angle = e.anim_angle;
-            if (e.cooldown_ticks > 0) {
-                --e.cooldown_ticks;
-            }
-            e.phase += kDt;
 
             hb::math::Vec3 to_ball = ball.position - e.position;
             to_ball.y = 0.0f;
@@ -690,9 +918,6 @@ void DynamicWorld::step_fixed(hb::physics::BallState& ball,
             }
             continue;
         }
-
-        // Standard kinematic motion
-        step_kinematic_only(e);
 
         if (!ball_interactable) {
             continue;
@@ -787,12 +1012,15 @@ void DynamicWorld::step_fixed(hb::physics::BallState& ball,
                 }
                 break;
             case DynamicEntityKind::Lifter: {
-                const float horiz = std::hypot(delta.x, delta.z);
-                if (horiz <= 72.0f && delta.y >= -10.0f && delta.y <= ball.radius + 32.0f) {
-                    if (e.velocity.y > 0.0f) {
-                        ball.position.y += e.velocity.y;
+                // Only apply legacy proximity lift when no real mesh collider is attached.
+                if (prefab_colliders_.find(to_lower(e.primary_asset)) == prefab_colliders_.end()) {
+                    const float horiz = std::hypot(delta.x, delta.z);
+                    if (horiz <= 72.0f && delta.y >= -10.0f && delta.y <= ball.radius + 32.0f) {
+                        if (e.velocity.y > 0.0f) {
+                            ball.position.y += e.velocity.y;
+                        }
+                        ball.on_ground = true;
                     }
-                    ball.on_ground = true;
                 }
                 break;
             }
@@ -818,11 +1046,7 @@ void DynamicWorld::step_fixed(hb::physics::BallState& ball,
             case DynamicEntityKind::Windmill:
             case DynamicEntityKind::Sawblade:
             case DynamicEntityKind::Bonk:
-            case DynamicEntityKind::PopCylinder:
             case DynamicEntityKind::Trode:
-            case DynamicEntityKind::Gear:
-            case DynamicEntityKind::BigGear:
-            case DynamicEntityKind::Rotator:
             case DynamicEntityKind::Pendulum:
             case DynamicEntityKind::BlockDawg:
                 if (e.cooldown_ticks == 0 && dist <= (ball.radius + e.radius * 0.65f)) {
@@ -866,6 +1090,7 @@ void DynamicWorld::collect_render_items(float interp_alpha,
 
         const hb::math::Vec3 pos = hb::math::Vec3::lerp(e.prev_position, e.position, t);
         const float angle = lerp_angle(e.prev_anim_angle, e.anim_angle, t);
+        const float angle2 = lerp_angle(e.prev_anim_angle_secondary, e.anim_angle_secondary, t);
         const hb::math::Mat4 base_m = hb::math::Mat4::translate(pos) * base_rotation_matrix(e.base_rot_rad);
 
         if (e.kind == DynamicEntityKind::BadBall) {
@@ -912,43 +1137,7 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             continue;
         }
 
-        hb::math::Mat4 anim_rot = hb::math::Mat4::identity();
-        switch (e.kind) {
-            case DynamicEntityKind::SpeedCylinder:
-            case DynamicEntityKind::Sawblade:
-            case DynamicEntityKind::Gear:
-            case DynamicEntityKind::BigGear:
-            case DynamicEntityKind::WaterWheel:
-            case DynamicEntityKind::Windmill:
-                anim_rot = hb::math::Mat4::rotate_x(angle);
-                break;
-            case DynamicEntityKind::Mace:
-            case DynamicEntityKind::Pendulum:
-            case DynamicEntityKind::Bell:
-            case DynamicEntityKind::Bonk:
-                anim_rot = hb::math::Mat4::rotate_z(angle);
-                break;
-            case DynamicEntityKind::Chomper:
-            case DynamicEntityKind::MouseTrap:
-            case DynamicEntityKind::Catapult:
-            case DynamicEntityKind::Tipper:
-            case DynamicEntityKind::Trapdoor:
-            case DynamicEntityKind::Wobbly:
-                anim_rot = hb::math::Mat4::rotate_x(angle);
-                break;
-            case DynamicEntityKind::Swirl:
-            case DynamicEntityKind::Spinny:
-            case DynamicEntityKind::Rotator:
-            case DynamicEntityKind::Bridge:
-            case DynamicEntityKind::Secret:
-            case DynamicEntityKind::SecretUnlock:
-            case DynamicEntityKind::Gluebie:
-            case DynamicEntityKind::Trode:
-                anim_rot = hb::math::Mat4::rotate_y(angle);
-                break;
-            default:
-                break;
-        }
+        const hb::math::Mat4 anim_rot = hb::math::Mat4::from_quat(anim_rotation_quat(e, angle, angle2));
 
         // Micro-offset overlapping gears visually along local spin axis to prevent Z-fighting
         // without altering physics positions.

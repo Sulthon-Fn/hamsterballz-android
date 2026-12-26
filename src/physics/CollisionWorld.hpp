@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -83,6 +84,20 @@ struct SweepHit {
     std::string param_tag;
     int32_t param_score = 0;
     bool param_once = false;
+    hb::math::Vec3 surface_velocity{0.0f, 0.0f, 0.0f};
+    bool is_dynamic = false;
+};
+
+/** Instance of a movable/rotating prefab CollisionWorld transformed into world space. */
+struct DynamicColliderInstance {
+    const class CollisionWorld* local_world = nullptr;
+    hb::math::Vec3 prev_position{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 curr_position{0.0f, 0.0f, 0.0f};
+    hb::math::Quat prev_rotation = hb::math::Quat::identity();
+    hb::math::Quat curr_rotation = hb::math::Quat::identity();
+    float scale = 1.0f;
+    float bound_radius = 0.0f;
+    bool solid = true;
 };
 
 struct RaycastHit {
@@ -144,6 +159,13 @@ public:
                                         const hb::math::Vec3& displacement,
                                         float radius) const;
 
+    /** Swept-sphere against static world plus transformed dynamic prefab colliders. */
+    [[nodiscard]] SweepHit sweep_sphere_with_dynamics(
+        const hb::math::Vec3& origin,
+        const hb::math::Vec3& displacement,
+        float radius,
+        std::span<const DynamicColliderInstance> dynamics) const;
+
     /**
      * Double-sided raycast against solid triangles (and optionally E: triggers).
      * Returns std::nullopt on miss (clean C++20 alternative to Mesh_FindClosestCollision's 994-unit miss).
@@ -153,9 +175,23 @@ public:
                                                     float max_distance,
                                                     bool include_triggers = false) const;
 
+    /** Raycast against static world plus transformed dynamic prefab colliders. */
+    [[nodiscard]] std::optional<RaycastHit> raycast_with_dynamics(
+        const hb::math::Vec3& origin,
+        const hb::math::Vec3& direction,
+        float max_distance,
+        std::span<const DynamicColliderInstance> dynamics,
+        bool include_triggers = false) const;
+
     /** Finds all E: and N: trigger/interactive triangles overlapping the sphere at (center, radius). */
     [[nodiscard]] std::vector<TriggerOverlap> query_triggers(const hb::math::Vec3& center,
                                                              float radius) const;
+
+    /** Trigger query across static world plus transformed dynamic prefab colliders. */
+    [[nodiscard]] std::vector<TriggerOverlap> query_triggers_with_dynamics(
+        const hb::math::Vec3& center,
+        float radius,
+        std::span<const DynamicColliderInstance> dynamics) const;
 
     /**
      * Locates a START refpoint (e.g. "START1-1") and probes downward along gravity_dir
@@ -197,6 +233,7 @@ public:
     }
     [[nodiscard]] const std::vector<Safespot>& safespots() const { return safespots_; }
     [[nodiscard]] const hb::math::AABB& world_bounds() const { return world_bounds_; }
+    [[nodiscard]] float bounding_radius() const noexcept { return bounding_radius_; }
     [[nodiscard]] size_t octree_node_count() const { return nodes_.size(); }
     [[nodiscard]] const std::string& geom_name(uint32_t geom_index) const;
 
@@ -229,6 +266,7 @@ private:
     std::vector<Safespot> safespots_;
     std::vector<Safespot> named_ref_points_;
     hb::math::AABB world_bounds_{};
+    float bounding_radius_ = 0.0f;
     mutable std::vector<uint32_t> scratch_candidates_;
     mutable std::vector<uint32_t> visited_stamp_;
     mutable uint32_t current_stamp_ = 0;

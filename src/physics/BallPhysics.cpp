@@ -314,8 +314,11 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
 
 void BallPhysics::process_triggers(BallState& ball,
                                    const CollisionWorld& world,
-                                   std::vector<PhysicsEvent>* out_events) {
-    const auto overlaps = world.query_triggers(ball.position, ball.radius);
+                                   std::vector<PhysicsEvent>* out_events,
+                                   std::span<const DynamicColliderInstance> dynamic_colliders) {
+    const auto overlaps = dynamic_colliders.empty()
+        ? world.query_triggers(ball.position, ball.radius)
+        : world.query_triggers_with_dynamics(ball.position, ball.radius, dynamic_colliders);
     for (const auto& ov : overlaps) {
         // Skip already-consumed E:ACTION<ONCE>TRUE</ONCE> triggers without spamming events.
         if (ov.kind == TriggerKind::Action && ov.param_once &&
@@ -633,7 +636,8 @@ void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3
 
 void BallPhysics::step_fixed(BallState& ball,
                              const CollisionWorld& world,
-                             std::vector<PhysicsEvent>* out_events) {
+                             std::vector<PhysicsEvent>* out_events,
+                             std::span<const DynamicColliderInstance> dynamic_colliders) {
     ++ball.tick_count;
     constexpr float dt = BallState::kFixedDt;
     const hb::math::Vec3 g_dir = ball.gravity_dir();
@@ -777,7 +781,9 @@ void BallPhysics::step_fixed(BallState& ball,
     constexpr float kSkinEps = 0.02f;
 
     for (int iter = 0; iter < BallState::kMaxSlideIterations; ++iter) {
-        const SweepHit hit = world.sweep_sphere(pos, remaining, ball.radius);
+        const SweepHit hit = dynamic_colliders.empty()
+            ? world.sweep_sphere(pos, remaining, ball.radius)
+            : world.sweep_sphere_with_dynamics(pos, remaining, ball.radius, dynamic_colliders);
         if (!hit.hit) {
             pos += remaining;
             break;
@@ -795,8 +801,9 @@ void BallPhysics::step_fixed(BallState& ball,
             pos += n * kSkinEps;
         }
 
-        // Measure inward impact speed along contact normal
-        const float vn = ball.velocity.dot(n);
+        // Measure inward impact speed relative to moving surface normal
+        const hb::math::Vec3 rel_vel = hit.is_dynamic ? (ball.velocity - hit.surface_velocity) : ball.velocity;
+        const float vn = rel_vel.dot(n);
         const float impact_speed = (vn < 0.0f) ? -vn : 0.0f;
         max_impact_normal_speed = std::max(max_impact_normal_speed, impact_speed);
 
@@ -817,19 +824,33 @@ void BallPhysics::step_fixed(BallState& ball,
             out_events->push_back(PhysicsEvent{
                 is_floor_like ? PhysicsEvent::Type::FloorContact : PhysicsEvent::Type::WallBounce,
                 hit.trigger,
-                world.geom_name(hit.geom_index),
+                hit.is_dynamic ? "DYNAMIC_SURFACE" : world.geom_name(hit.geom_index),
                 hit.contact_point,
                 n,
                 impact_speed,
             });
         }
 
-        // Reflect / slide velocity along surface normal
+        // Reflect / slide relative velocity along surface normal
         if (vn < 0.0f) {
             const float restitution = is_floor_like
                 ? (impact_speed > 1.2f ? BallState::kFloorRestitution : 0.0f)
                 : (impact_speed > 0.35f ? BallState::kWallRestitution : 0.0f);
             ball.velocity -= n * ((1.0f + restitution) * vn);
+        }
+
+        // Dynamic platform carry: gentle tangential carry & rising-surface lift
+        if (hit.is_dynamic && is_floor_like) {
+            const hb::math::Vec3 surf_tan = hit.surface_velocity - n * hit.surface_velocity.dot(n);
+            const hb::math::Vec3 vel_tan = ball.velocity - n * ball.velocity.dot(n);
+            ball.velocity += (surf_tan - vel_tan) * 0.06f;
+            const float surf_vn = hit.surface_velocity.dot(n);
+            if (surf_vn > 0.0f) {
+                const float ball_vn = ball.velocity.dot(n);
+                if (ball_vn < surf_vn) {
+                    ball.velocity += n * (surf_vn - ball_vn);
+                }
+            }
         }
 
         // Two-regime slope climbing (Sweat Mode, SPEC_M2.md §1.4 & SWEAT_MODE.md)
@@ -977,7 +998,7 @@ void BallPhysics::step_fixed(BallState& ball,
     }
 
     // --- Phase 9: Evaluate E: and N: trigger volumes ---
-    process_triggers(ball, world, out_events);
+    process_triggers(ball, world, out_events, dynamic_colliders);
 
     // --- Phase 10: Visual rolling quaternion, hamster yaw/trot/pitch, & camera target ---
     update_visual_transforms(ball, displacement);

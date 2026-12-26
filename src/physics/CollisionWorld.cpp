@@ -572,6 +572,7 @@ void CollisionWorld::clear() {
     safespots_.clear();
     named_ref_points_.clear();
     world_bounds_ = {};
+    bounding_radius_ = 0.0f;
     visited_stamp_.clear();
     current_stamp_ = 0;
 }
@@ -729,6 +730,7 @@ void CollisionWorld::rebuild_octree() {
 
     if (solid_triangles_.empty()) {
         world_bounds_ = {};
+        bounding_radius_ = 0.0f;
         return;
     }
 
@@ -740,6 +742,11 @@ void CollisionWorld::rebuild_octree() {
         world_bounds_.max = hb::math::Vec3::max(world_bounds_.max, solid_triangles_[i].bounds.max);
         all_indices.push_back(i);
     }
+
+    const float max_x = std::max(std::abs(world_bounds_.min.x), std::abs(world_bounds_.max.x));
+    const float max_y = std::max(std::abs(world_bounds_.min.y), std::abs(world_bounds_.max.y));
+    const float max_z = std::max(std::abs(world_bounds_.min.z), std::abs(world_bounds_.max.z));
+    bounding_radius_ = std::sqrt(max_x * max_x + max_y * max_y + max_z * max_z);
 
     // Slight padding so boundary triangles sit comfortably inside the root.
     const hb::math::Vec3 pad{1.0f, 1.0f, 1.0f};
@@ -893,6 +900,78 @@ SweepHit CollisionWorld::sweep_sphere(const hb::math::Vec3& origin,
     return best;
 }
 
+SweepHit CollisionWorld::sweep_sphere_with_dynamics(
+    const hb::math::Vec3& origin,
+    const hb::math::Vec3& displacement,
+    float radius,
+    std::span<const DynamicColliderInstance> dynamics) const {
+    SweepHit best = sweep_sphere(origin, displacement, radius);
+    if (dynamics.empty() || radius <= 1e-4f) {
+        return best;
+    }
+
+    const hb::math::Vec3 end_world = origin + displacement;
+    const hb::math::Vec3 seg_mid = (origin + end_world) * 0.5f;
+    const float disp_len = displacement.length();
+
+    for (const auto& d : dynamics) {
+        if (!d.solid || d.local_world == nullptr || d.scale <= 1e-4f ||
+            d.local_world->solid_triangles().empty()) {
+            continue;
+        }
+        const float max_reach = d.bound_radius + radius + disp_len * 0.5f + 32.0f;
+        if ((seg_mid - d.curr_position).length_sq() > max_reach * max_reach) {
+            continue;
+        }
+
+        const float inv_scale = 1.0f / d.scale;
+        const hb::math::Quat prev_inv_r{d.prev_rotation.w, -d.prev_rotation.x,
+                                        -d.prev_rotation.y, -d.prev_rotation.z};
+        const hb::math::Quat curr_inv_r{d.curr_rotation.w, -d.curr_rotation.x,
+                                        -d.curr_rotation.y, -d.curr_rotation.z};
+
+        const hb::math::Vec3 p0_local = prev_inv_r.rotate(origin - d.prev_position) * inv_scale;
+        const hb::math::Vec3 p1_local = curr_inv_r.rotate(end_world - d.curr_position) * inv_scale;
+        const SweepHit lh = d.local_world->sweep_sphere(p0_local, p1_local - p0_local, radius * inv_scale);
+        if (!lh.hit) {
+            continue;
+        }
+
+        const float pen_world = lh.penetration * d.scale;
+        bool take = false;
+        if (!best.hit) {
+            take = true;
+        } else if (pen_world > 0.0f && best.penetration <= 0.0f) {
+            take = true;
+        } else if (pen_world > best.penetration + 1e-4f) {
+            take = true;
+        } else if (best.penetration <= 0.0f && pen_world <= 0.0f && lh.toi < best.toi) {
+            take = true;
+        }
+
+        if (take) {
+            const hb::math::Vec3 local_scaled = lh.contact_point * d.scale;
+            const hb::math::Vec3 surf_prev = d.prev_position + d.prev_rotation.rotate(local_scaled);
+            const hb::math::Vec3 surf_curr = d.curr_position + d.curr_rotation.rotate(local_scaled);
+            hb::math::Vec3 surf_vel = surf_curr - surf_prev;
+            const float sv_len = surf_vel.length();
+            if (sv_len > 25.0f && sv_len > 1e-4f) {
+                surf_vel *= (25.0f / sv_len);
+            }
+
+            best = lh;
+            best.hit = true;
+            best.penetration = pen_world;
+            best.normal = d.curr_rotation.rotate(lh.normal).normalized({0.0f, 1.0f, 0.0f});
+            best.contact_point = surf_curr;
+            best.surface_velocity = surf_vel;
+            best.is_dynamic = true;
+        }
+    }
+
+    return best;
+}
+
 std::optional<RaycastHit> CollisionWorld::raycast(const hb::math::Vec3& origin,
                                                   const hb::math::Vec3& direction,
                                                   float max_distance,
@@ -963,6 +1042,48 @@ std::optional<RaycastHit> CollisionWorld::raycast(const hb::math::Vec3& origin,
     return best;
 }
 
+std::optional<RaycastHit> CollisionWorld::raycast_with_dynamics(
+    const hb::math::Vec3& origin,
+    const hb::math::Vec3& direction,
+    float max_distance,
+    std::span<const DynamicColliderInstance> dynamics,
+    bool include_triggers) const {
+    std::optional<RaycastHit> best = raycast(origin, direction, max_distance, include_triggers);
+    if (dynamics.empty() || max_distance <= 0.0f) {
+        return best;
+    }
+
+    const hb::math::Vec3 dir_world = direction.normalized();
+    if (dir_world.length_sq() <= 1e-6f) {
+        return best;
+    }
+
+    for (const auto& d : dynamics) {
+        if (!d.solid || d.local_world == nullptr || d.scale <= 1e-4f) {
+            continue;
+        }
+        const float max_d = best.has_value() ? best->distance : max_distance;
+        const float inv_scale = 1.0f / d.scale;
+        const hb::math::Quat inv_r{d.curr_rotation.w, -d.curr_rotation.x,
+                                   -d.curr_rotation.y, -d.curr_rotation.z};
+        const hb::math::Vec3 orig_l = inv_r.rotate(origin - d.curr_position) * inv_scale;
+        const hb::math::Vec3 dir_l = inv_r.rotate(dir_world).normalized();
+        const auto lh = d.local_world->raycast(orig_l, dir_l, max_d * inv_scale, include_triggers);
+        if (lh.has_value()) {
+            const float dist_w = lh->distance * d.scale;
+            if (!best.has_value() || dist_w < best->distance) {
+                RaycastHit wh = *lh;
+                wh.distance = dist_w;
+                wh.point = d.curr_position + d.curr_rotation.rotate(lh->point * d.scale);
+                wh.normal = d.curr_rotation.rotate(lh->normal).normalized({0.0f, 1.0f, 0.0f});
+                best = wh;
+            }
+        }
+    }
+
+    return best;
+}
+
 std::vector<TriggerOverlap> CollisionWorld::query_triggers(const hb::math::Vec3& center,
                                                            float radius) const {
     std::vector<TriggerOverlap> overlaps;
@@ -1000,6 +1121,38 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers(const hb::math::Vec3&
                 ov.param_once = tri.param_once;
                 overlaps.push_back(std::move(ov));
             }
+        }
+    }
+    return overlaps;
+}
+
+std::vector<TriggerOverlap> CollisionWorld::query_triggers_with_dynamics(
+    const hb::math::Vec3& center,
+    float radius,
+    std::span<const DynamicColliderInstance> dynamics) const {
+    std::vector<TriggerOverlap> overlaps = query_triggers(center, radius);
+    if (dynamics.empty() || radius <= 0.0f) {
+        return overlaps;
+    }
+
+    for (const auto& d : dynamics) {
+        if (!d.solid || d.local_world == nullptr || d.scale <= 1e-4f ||
+            d.local_world->trigger_triangles().empty()) {
+            continue;
+        }
+        const float max_reach = d.bound_radius + radius + 32.0f;
+        if ((center - d.curr_position).length_sq() > max_reach * max_reach) {
+            continue;
+        }
+        const float inv_scale = 1.0f / d.scale;
+        const hb::math::Quat inv_r{d.curr_rotation.w, -d.curr_rotation.x,
+                                   -d.curr_rotation.y, -d.curr_rotation.z};
+        const hb::math::Vec3 p_local = inv_r.rotate(center - d.curr_position) * inv_scale;
+        auto local_ovs = d.local_world->query_triggers(p_local, radius * inv_scale);
+        for (auto& ov : local_ovs) {
+            ov.contact_point = d.curr_position + d.curr_rotation.rotate(ov.contact_point * d.scale);
+            ov.normal = d.curr_rotation.rotate(ov.normal).normalized({0.0f, 1.0f, 0.0f});
+            overlaps.push_back(std::move(ov));
         }
     }
     return overlaps;

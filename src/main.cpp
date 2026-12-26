@@ -564,13 +564,18 @@ int main(int argc, char** argv) {
         collision_world.build_from_meshworld(world_res.world);
         const std::string level_stem = std::filesystem::path(target_path).stem().string();
         dynamic_world.build_from_meshworld(world_res.world, level_stem);
+        const std::string coll_levels_dir = opts.levels_dir.empty()
+            ? std::filesystem::path(target_path).parent_path().string()
+            : opts.levels_dir;
+        dynamic_world.load_prefab_colliders(coll_levels_dir);
         for (const auto& asset_rel : dynamic_world.unique_asset_paths()) {
             (void)get_or_load_dynamic_model(asset_rel);
         }
-        SDL_Log("[DynamicWorld] level='%s' entities=%llu unique_assets=%llu",
+        SDL_Log("[DynamicWorld] level='%s' entities=%llu unique_assets=%llu colliders=%llu",
                 level_stem.c_str(),
                 static_cast<unsigned long long>(dynamic_world.size()),
-                static_cast<unsigned long long>(dynamic_world.unique_asset_paths().size()));
+                static_cast<unsigned long long>(dynamic_world.unique_asset_paths().size()),
+                static_cast<unsigned long long>(dynamic_world.loaded_collider_count()));
 
         const auto spawn_opt = collision_world.find_spawn_position(hb::physics::BallState::kNormalRadius);
         const hb::math::Vec3 spawn_pos = spawn_opt.value_or(hb::math::Vec3{0.0f, 50.0f, 0.0f});
@@ -745,6 +750,7 @@ int main(int argc, char** argv) {
         return instances;
     };
 
+    std::vector<hb::physics::DynamicColliderInstance> scratch_shadow_colliders;
     auto compute_ball_blob_shadow = [&](float interp_alpha) -> hb::render::BlobShadow {
         hb::render::BlobShadow sh;
         if (ball.needs_respawn || ball.alpha <= 0.05f) {
@@ -753,7 +759,10 @@ int main(int argc, char** argv) {
         const hb::math::Vec3 center = ball.interpolated_position(interp_alpha);
         const hb::math::Vec3 g_dir = ball.gravity_dir();
         constexpr float kMaxShadowDist = 420.0f;
-        const auto hit = collision_world.raycast(center, g_dir, kMaxShadowDist, false);
+        scratch_shadow_colliders.clear();
+        dynamic_world.collect_colliders(scratch_shadow_colliders);
+        const auto hit = collision_world.raycast_with_dynamics(
+            center, g_dir, kMaxShadowDist, scratch_shadow_colliders, false);
         if (!hit.has_value()) {
             return sh;
         }

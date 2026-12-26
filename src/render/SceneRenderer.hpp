@@ -39,6 +39,7 @@ struct GpuMeshSubObject {
     GLsizei index_count = 0;
     GLuint texture_id = 0;
     hb::core::Material material{};
+    bool is_decal = false;
 };
 
 /** GPU-uploaded dynamic .MESH asset (Sphere.MESH, Hamster-Waiting.MESH, Hamster-Trot1..3, etc.). */

@@ -703,6 +703,7 @@ bool SceneRenderer::upload_meshworld_as_model(const hb::core::MeshWorld& world,
 
         GpuMeshSubObject sub;
         sub.material = geom.material;
+        sub.is_decal = geom.flags.is_decal;
         sub.texture_id = (geom.material.has_texture && !geom.material.texture_filename.empty())
                              ? textures_.get_or_load(geom.material.texture_filename)
                              : textures_.white_texture();
@@ -819,7 +820,21 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
         gl_.BindTexture(GL_TEXTURE_2D, sub.texture_id);
 
         gl_.BindVertexArray(sub.vao);
-        gl_.DrawElements(GL_TRIANGLES, sub.index_count, GL_UNSIGNED_INT, nullptr);
+        if (sub.is_decal) {
+            gl_.Enable(GL_BLEND);
+            gl_.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            gl_.DepthMask(GL_FALSE);
+            gl_.Enable(GL_POLYGON_OFFSET_FILL);
+            gl_.PolygonOffset(-2.0f, -2.0f);
+            gl_.DrawElements(GL_TRIANGLES, sub.index_count, GL_UNSIGNED_INT, nullptr);
+            gl_.Disable(GL_POLYGON_OFFSET_FILL);
+            gl_.DepthMask(GL_TRUE);
+            if (!inst.translucent_glass && inst.alpha_multiplier >= 0.99f) {
+                gl_.Disable(GL_BLEND);
+            }
+        } else {
+            gl_.DrawElements(GL_TRIANGLES, sub.index_count, GL_UNSIGNED_INT, nullptr);
+        }
     }
 }
 

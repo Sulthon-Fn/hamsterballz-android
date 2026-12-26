@@ -309,6 +309,105 @@ void test_gear_z_fighting_micro_offset() {
     EXPECT_TRUE(std::abs(items[0].model_matrix.at(3, 0) - items[1].model_matrix.at(3, 0)) > 0.2f);
 }
 
+void test_dynamic_tilting_platform_collision_and_slide() {
+    // Build a synthetic 400x400 flat slab collider centered at local origin (y = 0 top face).
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+    auto slab_cw = std::make_shared<hb::physics::CollisionWorld>();
+    std::vector<hb::physics::CollisionTriangle> tris;
+    // Left-handed CW winding so geometric normal (v1 - v0) x (v2 - v0) points +Y upward.
+    tris.push_back(make_tri({-200.0f, 0.0f, -200.0f}, {200.0f, 0.0f, 200.0f}, {200.0f, 0.0f, -200.0f}));
+    tris.push_back(make_tri({-200.0f, 0.0f, -200.0f}, {-200.0f, 0.0f, 200.0f}, {200.0f, 0.0f, 200.0f}));
+    slab_cw->build_from_triangles(std::move(tris));
+
+    hb::core::MeshWorld world;
+    world.ref_points.push_back(make_ref("WOBBLY1", 0.0f, 0.0f, 0.0f));
+    hb::physics::CollisionWorld empty_world;
+
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(world, "Level7");
+    dw.register_prefab_collider("Levels/Level7-Wobbly1.MESHWORLD", slab_cw);
+    EXPECT_TRUE(dw.size() == 1);
+    EXPECT_TRUE(dw.loaded_collider_count() == 1);
+
+    hb::game::RaceDefinition dummy_race;
+    dummy_race.display_name = "SynthWobbly";
+    dummy_race.time_pool_sec = 60.0f;
+
+    hb::physics::BallState ball;
+    hb::game::RaceController rc;
+    rc.start_race(dummy_race, {0.0f, 45.0f, 0.0f}, ball, true);
+
+    bool ever_grounded = false;
+    float max_lateral_disp = 0.0f;
+    for (int t = 0; t < 150; ++t) {
+        rc.step_fixed(ball, empty_world, {0.0f, 0.0f, 0.0f}, 0.0f, nullptr, &dw);
+        EXPECT_TRUE(is_finite_vec3(ball.position));
+        EXPECT_TRUE(is_finite_vec3(ball.velocity));
+        if (ball.on_ground) {
+            ever_grounded = true;
+        }
+        max_lateral_disp = std::max(max_lateral_disp, std::hypot(ball.position.x, ball.position.z));
+    }
+
+    EXPECT_TRUE(ever_grounded);
+    EXPECT_TRUE(ball.position.y > -60.0f);  // Supported on wobbling slab (no fall-through)
+    EXPECT_TRUE(max_lateral_disp > 5.0f);   // Tilting slope slides the ball laterally
+}
+
+void test_wobbly_race_real_floor_collision() {
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    const fs::path level7_path = levels_dir / "Level7.MESHWORLD";
+    if (!fs::exists(level7_path)) {
+        std::cout << "[Skip] Level7.MESHWORLD not present; skipping real Wobbly Race collision test.\n";
+        return;
+    }
+
+    const auto wres = hb::core::MeshWorldLoader::load_from_file(level7_path.string());
+    EXPECT_TRUE(wres.ok);
+
+    hb::physics::CollisionWorld cw;
+    cw.build_from_meshworld(wres.world);
+
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(wres.world, "Level7");
+    dw.load_prefab_colliders(levels_dir.string());
+    EXPECT_TRUE(dw.loaded_collider_count() >= 8);
+
+    // Drop ball directly onto the center of WOBBLY1 (-181.0, -12.5, -402.0) — top face at ~0.0.
+    hb::game::RaceDefinition race;
+    race.display_name = "Wobbly Race";
+    race.time_pool_sec = 60.0f;
+
+    hb::physics::BallState ball;
+    hb::game::RaceController rc;
+    rc.start_race(race, {-181.0f, 40.0f, -402.0f}, ball, true);
+
+    bool ever_grounded = false;
+    for (int t = 0; t < 200; ++t) {
+        rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, nullptr, &dw);
+        EXPECT_TRUE(is_finite_vec3(ball.position));
+        EXPECT_TRUE(is_finite_vec3(ball.velocity));
+        if (ball.on_ground) {
+            ever_grounded = true;
+        }
+    }
+
+    std::cout << "[Wobbly] colliders=" << dw.loaded_collider_count()
+              << " final_pos=(" << ball.position.x << ", " << ball.position.y << ", "
+              << ball.position.z << ") grounded_seen=" << (ever_grounded ? 1 : 0) << "\n";
+    EXPECT_TRUE(ever_grounded);
+    EXPECT_TRUE(ball.position.y > -120.0f && ball.position.y < 140.0f);
+#endif
+}
+
 void test_all_15_races_smoke_with_dynamic_entities() {
 #if defined(HAMSTERBALL_ASSETS_DIR)
     namespace fs = std::filesystem;
@@ -339,6 +438,7 @@ void test_all_15_races_smoke_with_dynamic_entities() {
 
         hb::game::DynamicWorld dw;
         dw.build_from_meshworld(wres.world, level_path.stem().string());
+        dw.load_prefab_colliders(levels_dir.string());
         total_entities += dw.size();
 
         hb::physics::BallState ball;
@@ -376,6 +476,8 @@ int main() {
     test_mousetrap_launch();
     test_hamster_mesh_animations_and_ball_fx();
     test_gear_z_fighting_micro_offset();
+    test_dynamic_tilting_platform_collision_and_slide();
+    test_wobbly_race_real_floor_collision();
     test_all_15_races_smoke_with_dynamic_entities();
 
     if (g_failures > 0) {

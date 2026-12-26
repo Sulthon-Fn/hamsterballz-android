@@ -139,8 +139,15 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
         hb::physics::BallPhysics::apply_force_v2(ball, input_dir.normalized(), input_mag);
     }
 
+    scratch_dynamic_colliders_.clear();
+    if (dynamic_world != nullptr) {
+        dynamic_world->step_kinematics_pre_physics();
+        dynamic_world->collect_colliders(scratch_dynamic_colliders_);
+    }
+
     scratch_phys_events_.clear();
-    hb::physics::BallPhysics::step_fixed(ball, world, &scratch_phys_events_);
+    hb::physics::BallPhysics::step_fixed(
+        ball, world, &scratch_phys_events_, scratch_dynamic_colliders_);
 
     if (ball.needs_respawn) {
         hb::physics::BallPhysics::respawn_at_safespot(ball, world, &scratch_phys_events_);
@@ -151,7 +158,7 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
 
     int32_t bonus_ticks = 0;
     if (dynamic_world != nullptr) {
-        dynamic_world->step_fixed(ball, world, bonus_ticks, &scratch_game_events_);
+        dynamic_world->step_interactions_post_physics(ball, world, bonus_ticks, &scratch_game_events_);
     }
 
     for (const auto& ge : scratch_game_events_) {

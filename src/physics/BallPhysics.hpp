@@ -4,6 +4,7 @@
 #include "physics/CollisionWorld.hpp"
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -230,7 +231,8 @@ public:
      */
     static void step_fixed(BallState& ball,
                            const CollisionWorld& world,
-                           std::vector<PhysicsEvent>* out_events = nullptr);
+                           std::vector<PhysicsEvent>* out_events = nullptr,
+                           std::span<const DynamicColliderInstance> dynamic_colliders = {});
 
     /**
      * Fixed-timestep accumulator helper for variable-framerate loops (60/90/120/144 Hz).
@@ -257,7 +259,8 @@ private:
                                 std::vector<PhysicsEvent>* out_events);
     static void process_triggers(BallState& ball,
                                  const CollisionWorld& world,
-                                 std::vector<PhysicsEvent>* out_events);
+                                 std::vector<PhysicsEvent>* out_events,
+                                 std::span<const DynamicColliderInstance> dynamic_colliders = {});
     static void update_visual_transforms(BallState& ball, const hb::math::Vec3& displacement);
 };
 
