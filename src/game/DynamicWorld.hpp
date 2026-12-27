@@ -141,6 +141,16 @@ struct DynamicEntity {
     bool is_spinner_bridge = false;
     bool is_one_shot_drawbridge = false;
     bool is_border_only = false;
+    uint8_t bridge_pair_id = 0;  // Race 8 split-drop bridge pair (1 = BRIDGE1*, 2 = BRIDGE2*)
+    float drop_vel_y = 0.0f;     // downward gravity speed for dropping bridge half
+    bool bonk_requires_trigger = false;
+    bool bonk_revealed = true;
+    bool bonk_needs_retarget = false;
+    hb::math::Vec3 bonk_move_start{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 bonk_move_target{0.0f, 0.0f, 0.0f};
+    bool has_bonk_trigger_box = false;
+    hb::math::Vec3 bonk_trigger_min{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 bonk_trigger_max{0.0f, 0.0f, 0.0f};
 
     bool active = true;
     bool consumed = false;
@@ -212,6 +222,14 @@ public:
     static constexpr float kBonkChaseSpeed = 2.6f;             // units/tick tracking speed along HAMMERAREA corridor
     static constexpr float kBonkReturnSpeed = 2.0f;            // units/tick return speed when player leaves corridor
     static constexpr float kBonkSlamChaseSpeed = 0.6f;         // slowed tracking during active slam telegraph/impact
+    // Race 8 (Level5): hammer ambush phases & random split-drop bridges (BRIDGE1 & BRIDGE2)
+    static constexpr int32_t kBonkRaiseTicks = 55;             // 0.55 s raise & XZ relocation phase
+    static constexpr int32_t kBonkPeakHoldTicks = 25;          // 0.25 s peak telegraph (XZ locked)
+    static constexpr int32_t kBonkSlamTicks = 14;              // 0.14 s fast slam (XZ locked)
+    static constexpr int32_t kBonkImpactHoldTicks = 45;        // 0.45 s floor impact hold (XZ locked)
+    static constexpr int32_t kSplitBridgeDelayTicks = 100;     // 1.00 s delay @ 100 Hz before splitting/dropping
+    static constexpr float kSplitBridgeDropGravity = 0.18f;    // units/tick^2 downward fall acceleration
+    static constexpr float kSplitBridgeMaxDropDepth = 2500.0f; // hide fallen half after dropping far below track
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     static constexpr float kImpossibleLooperAngularSpeed = 0.0065f;  // rad/tick @ 100 Hz (0.65 rad/s, ~37.2 deg/s; rim v_tan ~0.90 u/tick)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
@@ -256,6 +274,12 @@ public:
 
     /** Sets the deterministic PRNG seed for Pokey Pipes (PopCylinder) wave selection. */
     void set_pokey_seed(uint32_t seed) noexcept;
+
+    /** Sets the deterministic PRNG seed for Race 8 split-drop bridge side selection. */
+    void set_bridge_seed(uint32_t seed) noexcept;
+
+    /** Configures an explicit ambush trigger AABB on all Bonk hammers (hides until crossed). */
+    void set_bonk_ambush_trigger(const hb::math::Vec3& trig_min, const hb::math::Vec3& trig_max);
 
     /** Populates dynamic entities from a loaded .MESHWORLD and its stem (e.g. "Level2"). */
     void build_from_meshworld(const hb::core::MeshWorld& world, std::string_view level_stem);
@@ -360,6 +384,8 @@ private:
     void rebuild_all_wavy_colliders();
     uint32_t next_pokey_rand() noexcept;
     void reset_pokey_scheduler() noexcept;
+    uint32_t next_bridge_rand() noexcept;
+    void reset_bridge_scheduler() noexcept;
     void advance_pop_cylinder_wave();
     static void clamp_vec_finite(hb::math::Vec3& v, float max_len);
 
@@ -377,6 +403,8 @@ private:
     int32_t pokey_cycle_ticks_ = 0;
     uint32_t pokey_wave_count_ = 0;
     bool pokey_wave_sfx_pending_ = false;
+    uint32_t bridge_rng_seed_ = 0xB81D9E51u;
+    uint32_t bridge_rng_state_ = 0xB81D9E51u;
 };
 
 }  // namespace hb::game

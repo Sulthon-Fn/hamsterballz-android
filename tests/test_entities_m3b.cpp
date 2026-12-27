@@ -2103,7 +2103,7 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
         return t;
     };
 
-    // 1. Synthetic Bonk chase, HAMMERAREA corridor clamp, instant kill, & reset (CI-safe)
+    // 1. Synthetic Bonk ambush trigger, raise-phase-only targeting, corridor clamp, instant kill, & reset (CI-safe)
     {
         hb::core::MeshWorld mw;
         hb::core::RefPoint bonk_rp = make_ref("Bonk", 470.90f, -547.93f, -499.57f);
@@ -2117,29 +2117,80 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
         hb::physics::CollisionWorld empty_world;
         hb::game::DynamicWorld dw;
         dw.build_from_meshworld(mw, "Level5");
+        dw.set_bonk_ambush_trigger({800.0f, -640.0f, -840.0f}, {880.0f, -540.0f, -760.0f});
         EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Bonk) == 1);
         EXPECT_TRUE(dw.entities()[0].path_points.size() == 4);
+        EXPECT_TRUE(dw.entities()[0].bonk_requires_trigger && !dw.entities()[0].bonk_revealed);
 
-        const hb::math::Vec3 target_ball{1050.0f, -595.8f, -1080.0f};
+        // Hidden before crossing ambush trigger: not rendered & head hit cannot shatter player
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.empty());
         hb::physics::BallState ball;
-        hb::physics::BallPhysics::reset(ball, target_ball);
-        const float start_dist =
-            (hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]) - ball.position).length();
-
         int32_t bonus = 0;
-        for (int t = 0; t < 80; ++t) {
+        const auto hidden_head = hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]);
+        hb::physics::BallPhysics::reset(ball, hidden_head);
+        dw.step_kinematics_pre_physics();
+        dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        EXPECT_TRUE(!dw.entities()[0].bonk_revealed && !ball.needs_respawn);
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0 && dw.entities()[0].state_ticks == 0);
+
+        // Cross ambush trigger zone -> hammer reveals & starts Raise (sub_state == 0)
+        hb::physics::BallPhysics::reset(ball, {840.0f, -595.8f, -800.0f});
+        dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[0].bonk_revealed && dw.entities()[0].sub_state == 0);
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.size() == 1);
+
+        // First Raise retarget: let hammer complete Raise toward corridor target (1050, -595.8, -1080)
+        const hb::math::Vec3 target_ball{1050.0f, -595.8f, -1080.0f};
+        hb::physics::BallPhysics::reset(ball, target_ball);
+        // Run through Peak Hold -> Slam -> Impact Hold -> next Raise retarget
+        while (dw.entities()[0].sub_state == 0) {
             dw.step_kinematics_pre_physics();
             dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
         }
-        const float after_dist =
-            (hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]) - ball.position).length();
+        // Finish first cycle (1->2->3->0)
+        while (dw.entities()[0].sub_state != 0) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        // Now at start of second Raise aimed at target_ball
+        const float raise_start_dist =
+            (hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]) - target_ball).length();
+        for (int t = 0; t < hb::game::DynamicWorld::kBonkRaiseTicks; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        }
+        EXPECT_TRUE(dw.entities()[0].sub_state == 1);
         EXPECT_TRUE(dw.entities()[0].flag_up);
-        EXPECT_TRUE(after_dist < start_dist - 100.0f);
+        const float raise_end_dist =
+            (hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]) - target_ball).length();
+        EXPECT_TRUE(raise_end_dist < raise_start_dist - 100.0f);
 
-        // Moving ball far outside the corridor makes hammer return toward home_pos (never leaves corridor)
+        // Move ball FAR away during Peak Hold (1), Slam (2), and Impact Hold (3):
+        // hammer XZ MUST stay 100% locked across every single tick of phases 1, 2, and 3.
+        const float locked_x = dw.entities()[0].position.x;
+        const float locked_z = dw.entities()[0].position.z;
         const float moved_from_home = (dw.entities()[0].position - dw.entities()[0].home_pos).length();
         hb::physics::BallPhysics::reset(ball, {3000.0f, -595.8f, -3000.0f});
-        for (int t = 0; t < 60; ++t) {
+        bool saw_slam = false;
+        bool saw_impact = false;
+        for (int t = 0; t < 200 && dw.entities()[0].sub_state != 0; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+            if (dw.entities()[0].sub_state == 2) saw_slam = true;
+            if (dw.entities()[0].sub_state == 3) saw_impact = true;
+            if (dw.entities()[0].sub_state != 0) {
+                EXPECT_TRUE(std::abs(dw.entities()[0].position.x - locked_x) < 1e-4f);
+                EXPECT_TRUE(std::abs(dw.entities()[0].position.z - locked_z) < 1e-4f);
+            }
+        }
+        EXPECT_TRUE(saw_slam && saw_impact && dw.entities()[0].sub_state == 0);
+
+        // During the new Raise phase, hammer retargets toward home_pos (ball outside corridor)
+        for (int t = 0; t < hb::game::DynamicWorld::kBonkRaiseTicks; ++t) {
             dw.step_kinematics_pre_physics();
             dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
         }
@@ -2147,7 +2198,7 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
         EXPECT_TRUE(!dw.entities()[0].flag_up);
         EXPECT_TRUE(returned_from_home < moved_from_home);
 
-        // Head hit triggers instant shatter / death
+        // Head hit while revealed triggers instant shatter / death
         dw.entities_mut()[0].cooldown_ticks = 0;
         const auto head_now = hb::game::DynamicWorld::bonk_head_world_pos(dw.entities()[0]);
         hb::physics::BallPhysics::reset(ball, head_now);
@@ -2160,13 +2211,14 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
         EXPECT_TRUE(saw_shatter);
         EXPECT_TRUE(ball.needs_respawn && ball.death_pending && ball.shatter_fx_ticks > 0);
 
-        // Reset restores hammer back to home_pos and idle state
+        // Reset restores hammer back to home_pos and hidden ambush state
         dw.reset_ball_interactions();
         EXPECT_TRUE((dw.entities()[0].position - dw.entities()[0].home_pos).length() < 1e-4f);
         EXPECT_TRUE(!dw.entities()[0].flag_up && dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(!dw.entities()[0].bonk_revealed);
     }
 
-    // 2. Synthetic static Level5 Bridge test (CP C / CP D locked flat, RH yaw aligned)
+    // 2. Synthetic split-drop Level5 Bridges (BRIDGE1 & BRIDGE2): 1.0s delay -> drop 1 of 2 randomly
     {
         auto plank_cw = std::make_shared<hb::physics::CollisionWorld>();
         std::vector<hb::physics::CollisionTriangle> tris;
@@ -2175,46 +2227,122 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
         plank_cw->build_from_triangles(std::move(tris));
 
         hb::core::MeshWorld mw;
-        hb::core::RefPoint b1 = make_ref("BRIDGE1(NEG)", 0.0f, 0.0f, 0.0f);
-        hb::core::RefPoint b2 = make_ref("BRIDGE2(POS)", 200.0f, 0.0f, 0.0f);
-        b2.rotation = {0.0f, 90.0f, 0.0f};
-        mw.ref_points.push_back(b1);
-        mw.ref_points.push_back(b2);
+        hb::core::RefPoint b1a = make_ref("BRIDGE1(NEG)", -45.12f, 0.0f, 0.0f);
+        hb::core::RefPoint b1b = make_ref("BRIDGE1(POS)", 45.12f, 0.0f, 0.0f);
+        hb::core::RefPoint b2a = make_ref("BRIDGE2(POS)", 400.0f, 0.0f, 45.12f);
+        hb::core::RefPoint b2b = make_ref("BRIDGE2(NEG)", 400.0f, 0.0f, -45.12f);
+        b2a.rotation = {0.0f, 90.0f, 0.0f};
+        b2b.rotation = {0.0f, 90.0f, 0.0f};
+        mw.ref_points.push_back(b1a);
+        mw.ref_points.push_back(b1b);
+        mw.ref_points.push_back(b2a);
+        mw.ref_points.push_back(b2b);
 
         hb::physics::CollisionWorld empty_world;
         hb::game::DynamicWorld dw;
         dw.build_from_meshworld(mw, "Level5");
         dw.register_prefab_collider("Levels/Level5-Bridge.MESHWORLD", plank_cw);
-        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Bridge) == 2);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Bridge) == 4);
 
-        const hb::math::Quat init_rot0 = dw.entities()[0].world_rot;
-        const hb::math::Quat init_rot1 = dw.entities()[1].world_rot;
-        const hb::math::Vec3 b2_far_end = init_rot1.rotate({0.0f, 0.0f, -541.50f});
+        const hb::math::Vec3 b2_far_end = dw.entities()[2].world_rot.rotate({0.0f, 0.0f, -541.50f});
         EXPECT_TRUE(b2_far_end.x > 540.0f && std::abs(b2_far_end.z) < 0.5f);
 
-        for (int t = 0; t < 200; ++t) {
+        // step_idle() keeps both pairs completely intact
+        for (int t = 0; t < 150; ++t) {
             dw.step_idle();
-            EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
-            EXPECT_TRUE(dw.entities()[1].anim_angle == 0.0f);
         }
-        auto quat_dot = [](const hb::math::Quat& a, const hb::math::Quat& b) {
-            return a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
-        };
-        EXPECT_TRUE(std::abs(quat_dot(dw.entities()[0].world_rot, init_rot0)) > 0.99999f);
-        EXPECT_TRUE(std::abs(quat_dot(dw.entities()[1].world_rot, init_rot1)) > 0.99999f);
+        for (size_t i = 0; i < 4; ++i) {
+            EXPECT_TRUE(dw.entities()[i].sub_state == 0 && dw.entities()[i].anim_angle == 0.0f);
+        }
 
-        hb::physics::BallState ball;
-        hb::physics::BallPhysics::reset(ball, {0.0f, 45.0f, -20.0f});
+        // Verify different seeds can drop either side (0 or 1) deterministically
+        bool saw_drop_idx0 = false;
+        bool saw_drop_idx1 = false;
+        for (uint32_t seed = 1; seed <= 32 && !(saw_drop_idx0 && saw_drop_idx1); ++seed) {
+            dw.set_bridge_seed(seed);
+            dw.reset();
+            hb::physics::BallState tb;
+            int32_t bonus = 0;
+            hb::physics::BallPhysics::reset(tb, {0.0f, 44.0f, -30.0f});
+            dw.step_interactions_post_physics(tb, empty_world, bonus, nullptr);
+            for (int t = 0; t < hb::game::DynamicWorld::kSplitBridgeDelayTicks; ++t) {
+                dw.step_kinematics_pre_physics();
+            }
+            if (dw.entities()[0].sub_state == 2) saw_drop_idx0 = true;
+            if (dw.entities()[1].sub_state == 2) saw_drop_idx1 = true;
+        }
+        EXPECT_TRUE(saw_drop_idx0 && saw_drop_idx1);
+
+        // Full timing & physics test for BRIDGE1 (while BRIDGE2 stays untouched)
+        dw.set_bridge_seed(42u);
+        dw.reset();
         std::vector<hb::physics::DynamicColliderInstance> cols;
+        hb::physics::BallState ball;
+        int32_t bonus = 0;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 44.0f, -30.0f});
+        dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[0].sub_state == 1 && dw.entities()[1].sub_state == 1);
+        EXPECT_TRUE(dw.entities()[2].sub_state == 0 && dw.entities()[3].sub_state == 0);
+
+        // Ticks 1..99 (< 1.0s): both halves of BRIDGE1 stay flush & solid
+        for (int t = 1; t < hb::game::DynamicWorld::kSplitBridgeDelayTicks; ++t) {
+            dw.step_kinematics_pre_physics();
+            EXPECT_TRUE(dw.entities()[0].sub_state == 1 && dw.entities()[1].sub_state == 1);
+            EXPECT_TRUE(dw.entities()[0].position.y == dw.entities()[0].home_pos.y);
+            EXPECT_TRUE(dw.entities()[1].position.y == dw.entities()[1].home_pos.y);
+            cols.clear();
+            dw.collect_colliders(cols);
+            EXPECT_TRUE(cols.size() == 4);
+        }
+
+        // Tick 100 (1.0s): EXACTLY 1 drops (sub_state == 2), 1 survives (sub_state == 3)
+        dw.step_kinematics_pre_physics();
+        const int b1_drop_i = (dw.entities()[0].sub_state == 2) ? 0 : 1;
+        const int b1_stay_i = 1 - b1_drop_i;
+        EXPECT_TRUE(dw.entities()[static_cast<size_t>(b1_drop_i)].sub_state == 2);
+        EXPECT_TRUE(dw.entities()[static_cast<size_t>(b1_stay_i)].sub_state == 3);
+        EXPECT_TRUE(dw.entities()[2].sub_state == 0 && dw.entities()[3].sub_state == 0);
+
+        cols.clear();
+        dw.collect_colliders(cols);
+        EXPECT_TRUE(cols.size() == 3);  // dropping half removed, surviving half + BRIDGE2 remain solid
+
+        // Ball over dropping half falls through; ball along surviving half stays solid to far end
+        hb::physics::BallState drop_ball;
+        hb::physics::BallPhysics::reset(
+            drop_ball, {dw.entities()[static_cast<size_t>(b1_drop_i)].home_pos.x, 45.0f, -200.0f});
+        hb::physics::BallState stay_ball;
+        hb::physics::BallPhysics::reset(
+            stay_ball, {dw.entities()[static_cast<size_t>(b1_stay_i)].home_pos.x, 45.0f, -20.0f});
         for (int t = 0; t < 130; ++t) {
             cols.clear();
             dw.step_kinematics_pre_physics();
             dw.collect_colliders(cols);
-            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, -1.0f}, 0.12f);
-            hb::physics::BallPhysics::step_fixed(ball, empty_world, nullptr, cols);
+            hb::physics::BallPhysics::step_fixed(drop_ball, empty_world, nullptr, cols);
+            hb::physics::BallPhysics::apply_force_v2(stay_ball, {0.0f, 0.0f, -1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(stay_ball, empty_world, nullptr, cols);
         }
-        EXPECT_TRUE(ball.on_ground && std::abs(ball.position.y - (18.05f + 26.0f)) < 1.5f);
-        EXPECT_TRUE(ball.position.z < -200.0f);
+        EXPECT_TRUE(dw.entities()[static_cast<size_t>(b1_drop_i)].position.y < -100.0f);
+        EXPECT_TRUE(drop_ball.position.y < -10.0f);
+        EXPECT_TRUE(stay_ball.on_ground && std::abs(stay_ball.position.y - (18.05f + 26.0f)) < 1.5f);
+        EXPECT_TRUE(stay_ball.position.z < -200.0f);
+
+        // Trigger BRIDGE2 independently
+        hb::physics::BallPhysics::reset(ball, {430.0f, 44.0f, 0.0f});
+        dw.step_interactions_post_physics(ball, empty_world, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[2].sub_state == 1 && dw.entities()[3].sub_state == 1);
+        for (int t = 0; t < hb::game::DynamicWorld::kSplitBridgeDelayTicks; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        EXPECT_TRUE((dw.entities()[2].sub_state == 2 && dw.entities()[3].sub_state == 3) ||
+                    (dw.entities()[2].sub_state == 3 && dw.entities()[3].sub_state == 2));
+
+        // Reset restores all 4 halves to intact solid state
+        dw.reset_ball_interactions();
+        for (size_t i = 0; i < 4; ++i) {
+            EXPECT_TRUE(dw.entities()[i].sub_state == 0 && dw.entities()[i].state_ticks == 0);
+            EXPECT_TRUE((dw.entities()[i].position - dw.entities()[i].home_pos).length() < 1e-4f);
+        }
     }
 
 #if defined(HAMSTERBALL_ASSETS_DIR)
@@ -2232,7 +2360,7 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
     dw.build_from_meshworld(wres.world, "Level5");
     dw.load_prefab_colliders(levels_dir.string());
 
-    // 3. Real Level5 Bonk chase, shatter, and reset
+    // 3. Real Level5 Bonk ambush (E:HAMMERCHASE), raise-phase targeting, shatter, & reset
     {
         const hb::game::DynamicEntity* bonk = nullptr;
         for (const auto& e : dw.entities()) {
@@ -2242,17 +2370,50 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
             }
         }
         EXPECT_TRUE(bonk != nullptr && bonk->path_points.size() == 4);
+        EXPECT_TRUE(bonk->bonk_requires_trigger && !bonk->bonk_revealed);
 
+        // Respawn at SAFESPOT(B) must NOT prematurely reveal hammer
         hb::physics::BallState ball;
-        hb::physics::BallPhysics::reset(ball, {1050.0f, -595.8f, -1080.0f});
-        const float d0 = (hb::game::DynamicWorld::bonk_head_world_pos(*bonk) - ball.position).length();
         int32_t bonus = 0;
-        for (int t = 0; t < 80; ++t) {
+        hb::physics::BallPhysics::reset(ball, {607.4f, -580.9f, -409.0f});
+        dw.step_kinematics_pre_physics();
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(!bonk->bonk_revealed);
+
+        // Cross E:HAMMERCHASE doorway -> reveals hammer
+        hb::physics::BallPhysics::reset(ball, {625.0f, -595.8f, -655.0f});
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(bonk->bonk_revealed);
+
+        // Complete one cycle then verify Raise moves toward (1050, -595.8, -1080) & Peak/Slam/Impact stay locked
+        hb::physics::BallPhysics::reset(ball, {1050.0f, -595.8f, -1080.0f});
+        while (bonk->sub_state == 0) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        while (bonk->sub_state != 0) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        const float d0 = (hb::game::DynamicWorld::bonk_head_world_pos(*bonk) - ball.position).length();
+        for (int t = 0; t < hb::game::DynamicWorld::kBonkRaiseTicks; ++t) {
             dw.step_kinematics_pre_physics();
             dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
         }
         const float d1 = (hb::game::DynamicWorld::bonk_head_world_pos(*bonk) - ball.position).length();
         EXPECT_TRUE(d1 < d0 - 100.0f);
+
+        const float lx = bonk->position.x;
+        const float lz = bonk->position.z;
+        hb::physics::BallPhysics::reset(ball, {650.0f, -595.8f, -700.0f});
+        while (bonk->sub_state != 0) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            if (bonk->sub_state != 0) {
+                EXPECT_TRUE(std::abs(bonk->position.x - lx) < 1e-4f);
+                EXPECT_TRUE(std::abs(bonk->position.z - lz) < 1e-4f);
+            }
+        }
 
         const auto head_pos = hb::game::DynamicWorld::bonk_head_world_pos(*bonk);
         hb::physics::BallPhysics::reset(ball, head_pos);
@@ -2261,34 +2422,62 @@ void test_race8_bonk_chase_instant_kill_and_static_bridge() {
 
         dw.reset_ball_interactions();
         EXPECT_TRUE((bonk->position - bonk->home_pos).length() < 1e-4f);
+        EXPECT_TRUE(!bonk->bonk_revealed);
     }
 
-    // 4. Real Level5 CP (C)/(D) bridges remain static and carry ball across gap cleanly
+    // 4. Real Level5 CP (C)/(D) split-drop bridges: safe on respawn, 1.0s delay -> 1 drops / 1 solid
     {
+        dw.set_bridge_seed(1337u);
         dw.reset();
-        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Bridge) == 4);
-        for (int t = 0; t < 200; ++t) {
-            dw.step_idle();
-        }
-        for (const auto& e : dw.entities()) {
-            if (e.kind == hb::game::DynamicEntityKind::Bridge) {
-                EXPECT_TRUE(e.anim_angle == 0.0f);
+        std::vector<size_t> b1, b2;
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            const auto& e = dw.entities()[i];
+            if (e.kind == hb::game::DynamicEntityKind::Bridge && e.is_spinner_bridge) {
+                if (e.bridge_pair_id == 1) b1.push_back(i);
+                if (e.bridge_pair_id == 2) b2.push_back(i);
             }
         }
+        EXPECT_TRUE(b1.size() == 2 && b2.size() == 2);
 
+        // Respawn at SAFESPOT(C) / SAFESPOT(D) must NOT prematurely trigger either bridge
         hb::physics::BallState ball;
-        hb::physics::BallPhysics::reset(ball, {3898.3f, -1807.0f, -2120.0f});
-        std::vector<hb::physics::DynamicColliderInstance> cols;
-        for (int t = 0; t < 220; ++t) {
-            cols.clear();
+        int32_t bonus = 0;
+        hb::physics::BallPhysics::reset(ball, {4032.6f, -1833.0f, -2083.8f});
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[b1[0]].sub_state == 0 && dw.entities()[b1[1]].sub_state == 0);
+        hb::physics::BallPhysics::reset(ball, {4034.9f, -1833.0f, -2715.3f});
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[b2[0]].sub_state == 0 && dw.entities()[b2[1]].sub_state == 0);
+
+        // Trigger BRIDGE1 at entry (E:ACTIVATESAW1 / lip)
+        hb::physics::BallPhysics::reset(ball, {3898.3f, -1807.0f, -2146.0f});
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[b1[0]].sub_state == 1 && dw.entities()[b1[1]].sub_state == 1);
+        for (int t = 0; t < hb::game::DynamicWorld::kSplitBridgeDelayTicks - 1; ++t) {
             dw.step_kinematics_pre_physics();
-            dw.collect_colliders(cols);
-            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, -1.0f}, 0.12f);
-            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            EXPECT_TRUE(dw.entities()[b1[0]].sub_state == 1 && dw.entities()[b1[1]].sub_state == 1);
         }
-        EXPECT_TRUE(!ball.death_pending && ball.on_ground);
-        EXPECT_TRUE(ball.position.z < -2690.0f);
-        EXPECT_TRUE(std::abs(ball.position.y - (-1807.0f)) < 2.5f);
+        dw.step_kinematics_pre_physics();
+        EXPECT_TRUE((dw.entities()[b1[0]].sub_state == 2 && dw.entities()[b1[1]].sub_state == 3) ||
+                    (dw.entities()[b1[0]].sub_state == 3 && dw.entities()[b1[1]].sub_state == 2));
+        EXPECT_TRUE(dw.entities()[b2[0]].sub_state == 0 && dw.entities()[b2[1]].sub_state == 0);
+
+        // Trigger BRIDGE2 independently
+        hb::physics::BallPhysics::reset(ball, {4098.0f, -1807.0f, -2897.0f});
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(dw.entities()[b2[0]].sub_state == 1 && dw.entities()[b2[1]].sub_state == 1);
+        for (int t = 0; t < hb::game::DynamicWorld::kSplitBridgeDelayTicks; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        EXPECT_TRUE((dw.entities()[b2[0]].sub_state == 2 && dw.entities()[b2[1]].sub_state == 3) ||
+                    (dw.entities()[b2[0]].sub_state == 3 && dw.entities()[b2[1]].sub_state == 2));
+
+        // Reset restores all 4 halves to intact
+        dw.reset();
+        for (size_t idx : {b1[0], b1[1], b2[0], b2[1]}) {
+            EXPECT_TRUE(dw.entities()[idx].sub_state == 0);
+            EXPECT_TRUE((dw.entities()[idx].position - dw.entities()[idx].home_pos).length() < 1e-4f);
+        }
     }
 #endif
 }

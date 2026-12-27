@@ -140,7 +140,10 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
             return hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle1);
         case DynamicEntityKind::Bridge: {
             if (e.is_spinner_bridge) {
-                return hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1);
+                // Dropping half pitches local -Z downward toward -Y around +X with subtle outward roll around Z.
+                return (hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, -angle1) *
+                        hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle2))
+                    .normalized();
             }
             const bool is_x_hinge =
                 (e.primary_asset.find("Level10-Bridge") != std::string::npos);
@@ -340,6 +343,7 @@ void DynamicWorld::clear() {
     prefab_colliders_.clear();
     wavy_colliders_.clear();
     reset_pokey_scheduler();
+    reset_bridge_scheduler();
 }
 
 void DynamicWorld::add_vanishing_floor_segment(const VanishingFloorSegment& seg) {
@@ -466,6 +470,49 @@ void DynamicWorld::reset_pokey_scheduler() noexcept {
     pokey_wave_sfx_pending_ = false;
 }
 
+void DynamicWorld::set_bridge_seed(uint32_t seed) noexcept {
+    bridge_rng_seed_ = (seed != 0u) ? seed : 0xB81D9E51u;
+    bridge_rng_state_ = bridge_rng_seed_;
+}
+
+uint32_t DynamicWorld::next_bridge_rand() noexcept {
+    uint32_t x = (bridge_rng_state_ != 0u) ? bridge_rng_state_ : 0xB81D9E51u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    bridge_rng_state_ = x;
+    return x;
+}
+
+void DynamicWorld::reset_bridge_scheduler() noexcept {
+    bridge_rng_state_ = (bridge_rng_seed_ != 0u) ? bridge_rng_seed_ : 0xB81D9E51u;
+}
+
+void DynamicWorld::set_bonk_ambush_trigger(const hb::math::Vec3& trig_min,
+                                           const hb::math::Vec3& trig_max) {
+    auto apply = [&](std::vector<DynamicEntity>& list) {
+        for (auto& e : list) {
+            if (e.kind != DynamicEntityKind::Bonk) {
+                continue;
+            }
+            e.bonk_requires_trigger = true;
+            e.bonk_revealed = false;
+            e.bonk_needs_retarget = false;
+            e.has_bonk_trigger_box = true;
+            e.bonk_trigger_min = trig_min;
+            e.bonk_trigger_max = trig_max;
+            e.bonk_move_start = e.home_pos;
+            e.bonk_move_target = e.home_pos;
+            e.sub_state = 0;
+            e.state_ticks = 0;
+            e.anim_angle = -0.05f;
+            e.prev_anim_angle = -0.05f;
+        }
+    };
+    apply(initial_entities_);
+    apply(entities_);
+}
+
 void DynamicWorld::advance_pop_cylinder_wave() {
     std::vector<size_t> pop_indices;
     for (size_t i = 0; i < entities_.size(); ++i) {
@@ -559,6 +606,7 @@ void DynamicWorld::reset() {
     vanishing_segments_ = initial_vanishing_segments_;
     trode_sfx_cooldown_ticks_ = 0;
     reset_pokey_scheduler();
+    reset_bridge_scheduler();
     rebuild_all_wavy_colliders();
 }
 
@@ -618,11 +666,17 @@ void DynamicWorld::reset_ball_interactions() {
                 }
                 e.sub_state = 0;
                 e.state_ticks = 0;
+                e.drop_vel_y = 0.0f;
                 e.cooldown_ticks = 0;
                 e.phase = e.initial_phase;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
                 e.anim_angle = 0.0f;
                 e.prev_anim_angle = 0.0f;
-                e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
+                e.anim_angle_secondary = 0.0f;
+                e.prev_anim_angle_secondary = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, 0.0f);
                 e.prev_world_rot = e.world_rot;
                 break;
             case DynamicEntityKind::Trapdoor:
@@ -652,12 +706,16 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_position = e.home_pos;
                 e.velocity = {};
                 e.flag_up = false;
+                e.bonk_revealed = !e.bonk_requires_trigger;
+                e.bonk_needs_retarget = e.bonk_revealed;
+                e.bonk_move_start = e.home_pos;
+                e.bonk_move_target = e.home_pos;
                 e.sub_state = 0;
                 e.state_ticks = 0;
                 e.cooldown_ticks = 0;
                 e.anim_angle = -0.05f;
                 e.prev_anim_angle = -0.05f;
-                e.world_rot = compute_entity_world_rot(e, -0.05f, e.anim_angle_secondary);
+                e.world_rot = compute_entity_world_rot(e, -0.05f, 0.0f);
                 e.prev_world_rot = e.world_rot;
                 break;
             case DynamicEntityKind::Lifter:
@@ -1132,6 +1190,16 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             if (e.is_spinner_bridge) {
                 // Convert DX LH yaw to OpenGL RH so BRIDGE1 spans -Z and BRIDGE2 (rotY=+90) spans +X across gap.
                 e.base_rot_rad.y = -rp.rotation.y * hb::math::kDegToRad;
+                if (contains(upper_name, "BRIDGE2")) {
+                    e.bridge_pair_id = 2;
+                } else if (contains(upper_name, "BRIDGE1")) {
+                    e.bridge_pair_id = 1;
+                }
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.drop_vel_y = 0.0f;
+                e.anim_angle = 0.0f;
+                e.anim_angle_secondary = 0.0f;
             }
             e.radius = 90.0f;
             e.hinge_open_sign = -1.0f;  // -X deck lifts to +Y under -angle around Z
@@ -1521,12 +1589,19 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         initial_entities_.push_back(std::move(e));
     }
 
-    // Attach optional HAMMERSAFESMACK target and HAMMERAREA1..4 corridor bounds to Bonk hammers (Level5).
+    // Attach optional HAMMERSAFESMACK target and HAMMERAREA1..4 corridor bounds to Bonk hammers (Level5/Level10).
     const auto smack_opt = find_ref_by_upper("HAMMERSAFESMACK");
     const auto ha1 = find_ref_by_upper("HAMMERAREA1");
     const auto ha2 = find_ref_by_upper("HAMMERAREA2");
     const auto ha3 = find_ref_by_upper("HAMMERAREA3");
     const auto ha4 = find_ref_by_upper("HAMMERAREA4");
+    bool has_hammer_chase_geom = false;
+    for (const auto& g : world.geoms) {
+        if (starts_with(trim_upper(g.name), "E:HAMMERCHASE")) {
+            has_hammer_chase_geom = true;
+            break;
+        }
+    }
     for (auto& e : initial_entities_) {
         if (e.kind == DynamicEntityKind::Bonk) {
             if (smack_opt.has_value()) {
@@ -1535,6 +1610,17 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             }
             if (ha1.has_value() && ha2.has_value() && ha3.has_value() && ha4.has_value()) {
                 e.path_points = {*ha1, *ha2, *ha3, *ha4};
+            }
+            e.bonk_move_start = e.home_pos;
+            e.bonk_move_target = e.home_pos;
+            if (has_hammer_chase_geom) {
+                e.bonk_requires_trigger = true;
+                e.bonk_revealed = false;
+                e.bonk_needs_retarget = false;
+            } else {
+                e.bonk_requires_trigger = false;
+                e.bonk_revealed = true;
+                e.bonk_needs_retarget = true;
             }
         }
     }
@@ -1568,6 +1654,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
 
     entities_ = initial_entities_;
     reset_pokey_scheduler();
+    reset_bridge_scheduler();
 }
 
 void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
@@ -1657,33 +1744,54 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle += 0.18f * e.direction_sign;
             break;
         case DynamicEntityKind::Bonk:
-            // 4-phase mallet slam cycle (139 ticks = 1.39s): wind-up -> hold -> fast slam -> rest.
+            // Stay hidden/frozen at home_pos until ambush doorway trigger reveals the hammer.
+            if (e.bonk_requires_trigger && !e.bonk_revealed) {
+                e.position = e.home_pos;
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.anim_angle = -0.05f;
+                break;
+            }
+            // 4-phase mallet slam cycle (139 ticks = 1.39s):
+            //   0 (Raise, 55 ticks): ONLY phase where hammer XZ moves toward target.
+            //   1 (Peak hold, 25 ticks): XZ locked.
+            //   2 (Slam, 14 ticks): XZ locked.
+            //   3 (Impact hold, 45 ticks): XZ locked; schedules fresh target sample on 3->0.
             ++e.state_ticks;
             if (e.sub_state == 0) {
-                const float u = std::clamp(static_cast<float>(e.state_ticks) / 55.0f, 0.0f, 1.0f);
+                const float u = std::clamp(
+                    static_cast<float>(e.state_ticks) / static_cast<float>(kBonkRaiseTicks), 0.0f, 1.0f);
+                const float s = u * u * (3.0f - 2.0f * u);
                 e.anim_angle = -0.05f + 0.90f * u;
-                if (e.state_ticks >= 55) {
+                e.position.x = e.bonk_move_start.x + (e.bonk_move_target.x - e.bonk_move_start.x) * s;
+                e.position.z = e.bonk_move_start.z + (e.bonk_move_target.z - e.bonk_move_start.z) * s;
+                e.position.y = e.home_pos.y;
+                if (e.state_ticks >= kBonkRaiseTicks) {
+                    e.position.x = e.bonk_move_target.x;
+                    e.position.z = e.bonk_move_target.z;
                     e.sub_state = 1;
                     e.state_ticks = 0;
                 }
             } else if (e.sub_state == 1) {
                 e.anim_angle = 0.85f;
-                if (e.state_ticks >= 25) {
+                if (e.state_ticks >= kBonkPeakHoldTicks) {
                     e.sub_state = 2;
                     e.state_ticks = 0;
                 }
             } else if (e.sub_state == 2) {
-                const float u = std::clamp(static_cast<float>(e.state_ticks) / 14.0f, 0.0f, 1.0f);
+                const float u = std::clamp(
+                    static_cast<float>(e.state_ticks) / static_cast<float>(kBonkSlamTicks), 0.0f, 1.0f);
                 e.anim_angle = 0.85f - 0.90f * (u * u);
-                if (e.state_ticks >= 14) {
+                if (e.state_ticks >= kBonkSlamTicks) {
                     e.sub_state = 3;
                     e.state_ticks = 0;
                 }
             } else {
                 e.anim_angle = -0.05f;
-                if (e.state_ticks >= 45) {
+                if (e.state_ticks >= kBonkImpactHoldTicks) {
                     e.sub_state = 0;
                     e.state_ticks = 0;
+                    e.bonk_needs_retarget = true;
                 }
             }
             break;
@@ -1746,10 +1854,23 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         case DynamicEntityKind::Bridge:
             if (e.is_spinner_bridge) {
-                // TODO(race8): Temporarily locked static flush on the CP (C)/(D) track in Level5
-                // so the sawblade bridge remains cleanly crossable until E:ACTIVATESAW1/2 split
-                // dynamics are implemented. Isolated strictly to Level5-Bridge.
-                e.anim_angle = 0.0f;
+                // Race 8 split-drop bridge halves (BRIDGE1* & BRIDGE2*):
+                //   0 = intact idle, 1 = 1.0s delay countdown (still flush & solid),
+                //   2 = randomly chosen dropping half, 3 = surviving solid half.
+                if (e.sub_state == 2) {
+                    ++e.state_ticks;
+                    e.drop_vel_y += kSplitBridgeDropGravity;
+                    e.position.y = std::max(
+                        e.home_pos.y - kSplitBridgeMaxDropDepth,
+                        e.position.y - e.drop_vel_y);
+                    e.anim_angle = std::min(1.15f, e.anim_angle + 0.024f);
+                    e.anim_angle_secondary = e.direction_sign * std::min(0.32f, e.anim_angle * 0.28f);
+                } else {
+                    e.position = e.home_pos;
+                    e.drop_vel_y = 0.0f;
+                    e.anim_angle = 0.0f;
+                    e.anim_angle_secondary = 0.0f;
+                }
             } else if (e.is_one_shot_drawbridge) {
                 if (e.sub_state == 0) {
                     e.anim_angle = e.hinge_open_sign * kDrawbridgeClosedRad;
@@ -1942,6 +2063,39 @@ void DynamicWorld::step_idle() {
 
 void DynamicWorld::step_kinematics_pre_physics() {
     advance_pop_cylinder_wave();
+    // Advance Race 8 split-drop bridge 1.0s countdowns & split 1-of-2 randomly per pair.
+    for (uint8_t pid : {uint8_t{1}, uint8_t{2}}) {
+        std::vector<size_t> pair_idx;
+        bool counting = false;
+        int32_t max_ticks = 0;
+        for (size_t i = 0; i < entities_.size(); ++i) {
+            auto& be = entities_[i];
+            if (be.active && be.kind == DynamicEntityKind::Bridge &&
+                be.is_spinner_bridge && be.bridge_pair_id == pid) {
+                pair_idx.push_back(i);
+                if (be.sub_state == 1) {
+                    counting = true;
+                    max_ticks = std::max(max_ticks, be.state_ticks);
+                }
+            }
+        }
+        if (counting && !pair_idx.empty()) {
+            const int32_t next_ticks = max_ticks + 1;
+            if (next_ticks >= kSplitBridgeDelayTicks) {
+                const size_t drop_pick = static_cast<size_t>(next_bridge_rand()) % pair_idx.size();
+                for (size_t k = 0; k < pair_idx.size(); ++k) {
+                    auto& be = entities_[pair_idx[k]];
+                    be.state_ticks = 0;
+                    be.drop_vel_y = 0.0f;
+                    be.sub_state = (k == drop_pick) ? 2 : 3;
+                }
+            } else {
+                for (size_t idx : pair_idx) {
+                    entities_[idx].state_ticks = next_ticks;
+                }
+            }
+        }
+    }
     for (size_t i = 0; i < entities_.size(); ++i) {
         auto& e = entities_[i];
         if (!e.active) {
@@ -1993,6 +2147,12 @@ void DynamicWorld::collect_colliders(
         if (e.kind == DynamicEntityKind::DFloor && !is_dfloor_solid(e)) {
             continue;
         }
+        if (e.kind == DynamicEntityKind::Bonk && e.bonk_requires_trigger && !e.bonk_revealed) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::Bridge && e.is_spinner_bridge && e.sub_state == 2) {
+            continue;
+        }
         const hb::physics::CollisionWorld* cw_ptr = nullptr;
         if (e.kind == DynamicEntityKind::Wavy) {
             const auto wit = wavy_colliders_.find(i);
@@ -2037,6 +2197,61 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                                                   std::vector<GameEvent>* out_events) {
     out_bonus_ticks = 0;
     const bool ball_interactable = !ball.needs_respawn && !ball.goal_reached;
+
+    bool hit_hammer_chase_trigger = false;
+    bool hit_activate_saw1 = false;
+    bool hit_activate_saw2 = false;
+    if (ball_interactable && !ball.is_stunned) {
+        const auto trig_hits = world.query_triggers(ball.position, ball.radius);
+        for (const auto& ov : trig_hits) {
+            if (ov.kind == hb::physics::TriggerKind::HammerChase) {
+                hit_hammer_chase_trigger = true;
+            } else if (ov.kind == hb::physics::TriggerKind::ActivateSaw1) {
+                hit_activate_saw1 = true;
+            } else if (ov.kind == hb::physics::TriggerKind::ActivateSaw2) {
+                hit_activate_saw2 = true;
+            }
+        }
+
+        // Check entry triggers for Race 8 split-drop bridges (pair 1 = BRIDGE1*, pair 2 = BRIDGE2*).
+        for (uint8_t pid : {uint8_t{1}, uint8_t{2}}) {
+            std::vector<size_t> pair_idx;
+            bool any_idle = false;
+            hb::math::Vec3 mid{};
+            hb::math::Vec3 rot{};
+            for (size_t i = 0; i < entities_.size(); ++i) {
+                const auto& be = entities_[i];
+                if (be.active && be.kind == DynamicEntityKind::Bridge &&
+                    be.is_spinner_bridge && be.bridge_pair_id == pid) {
+                    pair_idx.push_back(i);
+                    mid += be.home_pos;
+                    rot = be.base_rot_rad;
+                    if (be.sub_state == 0) {
+                        any_idle = true;
+                    }
+                }
+            }
+            if (!any_idle || pair_idx.empty()) {
+                continue;
+            }
+            mid = mid * (1.0f / static_cast<float>(pair_idx.size()));
+            const hb::math::Quat base_q = base_rotation_quat(rot);
+            const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+            const hb::math::Vec3 local = inv_base_q.rotate(ball.position - mid);
+            const bool local_entry =
+                (local.z <= -8.0f && local.z >= -85.0f &&
+                 std::abs(local.x) <= 105.0f &&
+                 local.y >= -30.0f && local.y <= 110.0f);
+            const bool hit_trig = (pid == 1) ? hit_activate_saw1 : hit_activate_saw2;
+            if (hit_trig || local_entry) {
+                for (size_t idx : pair_idx) {
+                    entities_[idx].sub_state = 1;
+                    entities_[idx].state_ticks = 0;
+                }
+                push_event(out_events, GameEvent::Kind::BumperHit, "", 0, mid, "SawStartup");
+            }
+        }
+    }
 
     if (trode_sfx_cooldown_ticks_ > 0) {
         --trode_sfx_cooldown_ticks_;
@@ -2717,6 +2932,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 const hb::math::Vec3 head_offset_xz{head_offset.x, 0.0f, head_offset.z};
 
                 bool in_corridor = false;
+                float corridor_bv = -9999.0f;
                 hb::math::Vec3 desired_pivot = e.home_pos;
                 if (e.path_points.size() == 4) {
                     const hb::math::Vec3& a1 = e.path_points[0];
@@ -2731,6 +2947,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     const hb::math::Vec3 rel{ball.position.x - a1.x, 0.0f, ball.position.z - a1.z};
                     const float bu = rel.dot(u_hat);
                     const float bv = rel.dot(v_hat);
+                    corridor_bv = bv;
                     in_corridor = (bu >= -40.0f && bu <= u_len + 40.0f &&
                                    bv >= -120.0f && bv <= v_len + 40.0f &&
                                    std::abs(ball.position.y - a1.y) <= 180.0f);
@@ -2765,20 +2982,45 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     }
                 }
 
-                e.flag_up = in_corridor;
-                const bool in_slam_window =
-                    (e.sub_state == 2) || (e.sub_state == 3 && e.state_ticks <= 15);
-                const float move_speed = in_corridor
-                                             ? (in_slam_window ? kBonkSlamChaseSpeed : kBonkChaseSpeed)
-                                             : kBonkReturnSpeed;
-                const hb::math::Vec3 to_target{desired_pivot.x - e.position.x, 0.0f,
-                                               desired_pivot.z - e.position.z};
-                const float target_dist = to_target.length();
-                if (target_dist > 1e-3f) {
-                    const float step = std::min(move_speed, target_dist);
-                    e.position.x += (to_target.x / target_dist) * step;
-                    e.position.z += (to_target.z / target_dist) * step;
-                    e.position.y = e.home_pos.y;
+                // Ambush reveal gate: stay hidden & non-lethal until player crosses doorway trigger.
+                if (e.bonk_requires_trigger && !e.bonk_revealed) {
+                    bool triggered = hit_hammer_chase_trigger;
+                    if (!triggered && e.has_bonk_trigger_box) {
+                        const float r = ball.radius;
+                        triggered =
+                            (ball.position.x >= e.bonk_trigger_min.x - r &&
+                             ball.position.x <= e.bonk_trigger_max.x + r &&
+                             ball.position.y >= e.bonk_trigger_min.y - r &&
+                             ball.position.y <= e.bonk_trigger_max.y + r &&
+                             ball.position.z >= e.bonk_trigger_min.z - r &&
+                             ball.position.z <= e.bonk_trigger_max.z + r);
+                    }
+                    if (!triggered && !e.has_bonk_trigger_box && e.path_points.size() == 4 &&
+                        in_corridor && corridor_bv >= 0.0f) {
+                        triggered = true;
+                    }
+                    if (triggered && !ball.is_stunned) {
+                        e.bonk_revealed = true;
+                        e.sub_state = 0;
+                        e.state_ticks = 0;
+                        e.anim_angle = -0.05f;
+                        e.prev_anim_angle = -0.05f;
+                        e.bonk_move_start = e.home_pos;
+                        e.bonk_move_target = desired_pivot;
+                        e.bonk_needs_retarget = false;
+                        e.flag_up = in_corridor;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "popup");
+                    }
+                    break;
+                }
+
+                // Phase-gated targeting: ONLY capture a new XZ target at the start of Raise (sub_state == 0).
+                // XZ stays completely locked throughout Peak Hold (1), Slam (2), and Impact Hold (3).
+                if (e.bonk_needs_retarget && e.sub_state == 0) {
+                    e.bonk_move_start = e.position;
+                    e.bonk_move_target = desired_pivot;
+                    e.flag_up = in_corridor;
+                    e.bonk_needs_retarget = false;
                 }
 
                 const hb::math::Vec3 head_pos = bonk_head_world_pos(e);
@@ -2802,7 +3044,11 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 break;
             }
             case DynamicEntityKind::Bridge: {
-                if (e.is_one_shot_drawbridge) {
+                if (e.is_spinner_bridge) {
+                    if (e.sub_state == 2 && e.state_ticks == 1) {
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.home_pos, "BreakBridge");
+                    }
+                } else if (e.is_one_shot_drawbridge) {
                     if (e.sub_state == 0) {
                         const float dx = ball.position.x - e.position.x;
                         const float dy = ball.position.y - e.position.y;
@@ -2950,6 +3196,13 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             continue;
         }
         if (e.kind == DynamicEntityKind::DFloor && !is_dfloor_visible(e)) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::Bonk && e.bonk_requires_trigger && !e.bonk_revealed) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::Bridge && e.is_spinner_bridge &&
+            e.sub_state == 2 && e.position.y <= e.home_pos.y - kSplitBridgeMaxDropDepth + 1.0f) {
             continue;
         }
 

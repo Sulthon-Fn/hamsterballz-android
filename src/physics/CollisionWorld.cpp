@@ -508,6 +508,18 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "E:LIGHTSON")) {
             return TriggerKind::LightsOn;
         }
+        if (starts_with(upper, "E:CALLHAMMER")) {
+            return TriggerKind::CallHammer;
+        }
+        if (starts_with(upper, "E:HAMMERCHASE")) {
+            return TriggerKind::HammerChase;
+        }
+        if (starts_with(upper, "E:ACTIVATESAW1")) {
+            return TriggerKind::ActivateSaw1;
+        }
+        if (starts_with(upper, "E:ACTIVATESAW2")) {
+            return TriggerKind::ActivateSaw2;
+        }
         if (starts_with(upper, "E:BRANCH")) {
             if (out_tag != nullptr) {
                 const size_t paren = upper.find('(');
