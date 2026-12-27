@@ -145,6 +145,11 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
                         hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle2))
                     .normalized();
             }
+            if (e.is_break_bridge) {
+                return (hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1) *
+                        hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle2))
+                    .normalized();
+            }
             const bool is_x_hinge =
                 (e.primary_asset.find("Level10-Bridge") != std::string::npos);
             return is_x_hinge
@@ -1274,6 +1279,15 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level10-Bridge1.MESHWORLD";
             e.radius = 90.0f;
+            e.is_break_bridge = true;
+            e.direction_sign = 1.0f;  // right half
+            e.sub_state = 0;
+            e.state_ticks = 0;
+            e.drop_vel_y = 0.0f;
+            e.anim_angle = 0.0f;
+            e.prev_anim_angle = 0.0f;
+            e.anim_angle_secondary = 0.0f;
+            e.prev_anim_angle_secondary = 0.0f;
             e.hinge_open_sign = 1.0f;  // -Z deck lifts to +Y under +angle around X
             e.phase = 0.0f;
             e.initial_phase = 0.0f;
@@ -1281,6 +1295,15 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level10-Bridge2.MESHWORLD";
             e.radius = 90.0f;
+            e.is_break_bridge = true;
+            e.direction_sign = -1.0f;  // left half
+            e.sub_state = 0;
+            e.state_ticks = 0;
+            e.drop_vel_y = 0.0f;
+            e.anim_angle = 0.0f;
+            e.prev_anim_angle = 0.0f;
+            e.anim_angle_secondary = 0.0f;
+            e.prev_anim_angle_secondary = 0.0f;
             e.hinge_open_sign = 1.0f;  // -Z deck lifts to +Y under +angle around X
             e.phase = 0.0f;
             e.initial_phase = 0.0f;
@@ -1492,8 +1515,14 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "BONK")) {
             e.kind = DynamicEntityKind::Bonk;
             e.primary_asset = "Levels/Level5-Bonk.MESHWORLD";
+            // Bonk_ctor (0x00438850) ignores 3dsMax RefPoint pitch/roll; keep hammer upright.
+            const bool tilted_ref =
+                (std::abs(rp.rotation.x) > 1.0f || std::abs(rp.rotation.z) > 1.0f);
+            e.base_rot_rad.x = 0.0f;
+            e.base_rot_rad.z = 0.0f;
             // Align local -Z mallet head forward from DX LH ref yaw (Level5 rotY=-135 -> -45 deg).
-            e.base_rot_rad.y = hb::math::kPi - e.base_rot_rad.y;
+            e.base_rot_rad.y = tilted_ref ? 0.0f : (hb::math::kPi - e.base_rot_rad.y);
+            e.bonk_trigger_on_call_hammer = (stem_upper == "LEVEL10");
             e.radius = 66.0f;
             e.flag_up = false;
             e.anim_angle = -0.05f;
@@ -1763,12 +1792,21 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             if (smack_opt.has_value()) {
                 e.aux_pos = *smack_opt;
                 e.aux_start = e.home_pos;
+                if (stem_upper == "LEVEL10" || std::abs(e.base_rot_rad.y) < 1e-4f) {
+                    const float dx = smack_opt->x - e.home_pos.x;
+                    const float dz = smack_opt->z - e.home_pos.z;
+                    if (dx * dx + dz * dz > 1e-4f) {
+                        e.base_rot_rad.y = std::atan2(-dx, -dz);
+                    }
+                }
             }
             if (ha1.has_value() && ha2.has_value() && ha3.has_value() && ha4.has_value()) {
                 e.path_points = {*ha1, *ha2, *ha3, *ha4};
             }
             e.bonk_move_start = e.home_pos;
             e.bonk_move_target = e.home_pos;
+            e.world_rot = compute_entity_world_rot(e, e.anim_angle, 0.0f);
+            e.prev_world_rot = e.world_rot;
             if (has_hammer_chase_geom) {
                 e.bonk_requires_trigger = true;
                 e.bonk_revealed = false;
@@ -2064,6 +2102,33 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                     e.anim_angle = 0.0f;
                     e.anim_angle_secondary = 0.0f;
                 }
+            } else if (e.is_break_bridge) {
+                // Race 14 (Level10 / Master): CP (A) one-shot break bridge (500 ms collapse, stays broken).
+                if (e.sub_state == 0) {
+                    e.position = e.home_pos;
+                    e.anim_angle = 0.0f;
+                    e.anim_angle_secondary = 0.0f;
+                    e.state_ticks = 0;
+                } else if (e.sub_state == 1) {
+                    ++e.state_ticks;
+                    const float u = std::clamp(
+                        static_cast<float>(e.state_ticks) / static_cast<float>(kBreakBridgeDurTicks),
+                        0.0f, 1.0f);
+                    e.position.x = e.home_pos.x + e.direction_sign * 32.0f * u;
+                    e.position.y = e.home_pos.y - kBreakBridgeDropDepth * (u * u);
+                    e.position.z = e.home_pos.z;
+                    e.anim_angle = -1.15f * (u * u);
+                    e.anim_angle_secondary = -e.direction_sign * 0.65f * u;
+                    if (e.state_ticks >= kBreakBridgeDurTicks) {
+                        e.sub_state = 2;
+                    }
+                } else {
+                    e.position.x = e.home_pos.x + e.direction_sign * 32.0f;
+                    e.position.y = e.home_pos.y - kBreakBridgeDropDepth;
+                    e.position.z = e.home_pos.z;
+                    e.anim_angle = -1.15f;
+                    e.anim_angle_secondary = -e.direction_sign * 0.65f;
+                }
             } else if (e.is_one_shot_drawbridge) {
                 if (e.sub_state == 0) {
                     e.anim_angle = e.hinge_open_sign * kDrawbridgeClosedRad;
@@ -2346,6 +2411,9 @@ void DynamicWorld::collect_colliders(
         if (e.kind == DynamicEntityKind::Bridge && e.is_spinner_bridge && e.sub_state == 2) {
             continue;
         }
+        if (e.kind == DynamicEntityKind::Bridge && e.is_break_bridge && e.sub_state >= 2) {
+            continue;
+        }
         const hb::physics::CollisionWorld* cw_ptr = nullptr;
         if (e.kind == DynamicEntityKind::Wavy) {
             const auto wit = wavy_colliders_.find(i);
@@ -2394,6 +2462,8 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
     const bool ball_interactable = !ball.needs_respawn && !ball.goal_reached;
 
     bool hit_hammer_chase_trigger = false;
+    bool hit_call_hammer_trigger = false;
+    bool hit_safeswitch_a_trigger = false;
     bool hit_activate_saw1 = false;
     bool hit_activate_saw2 = false;
     if (ball_interactable && !ball.is_stunned) {
@@ -2401,6 +2471,10 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
         for (const auto& ov : trig_hits) {
             if (ov.kind == hb::physics::TriggerKind::HammerChase) {
                 hit_hammer_chase_trigger = true;
+            } else if (ov.kind == hb::physics::TriggerKind::CallHammer) {
+                hit_call_hammer_trigger = true;
+            } else if (ov.kind == hb::physics::TriggerKind::SafeSwitch && ov.param_tag == "(A") {
+                hit_safeswitch_a_trigger = true;
             } else if (ov.kind == hb::physics::TriggerKind::ActivateSaw1) {
                 hit_activate_saw1 = true;
             } else if (ov.kind == hb::physics::TriggerKind::ActivateSaw2) {
@@ -2444,6 +2518,34 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     entities_[idx].state_ticks = 0;
                 }
                 push_event(out_events, GameEvent::Kind::BumperHit, "", 0, mid, "SawStartup");
+            }
+        }
+
+        // Check CP (A) entry trigger for Race 14 one-shot break bridge (BBRIDGE1 & BBRIDGE2).
+        std::vector<size_t> break_idx;
+        for (size_t i = 0; i < entities_.size(); ++i) {
+            const auto& be = entities_[i];
+            if (be.active && be.kind == DynamicEntityKind::Bridge &&
+                be.is_break_bridge && be.sub_state == 0) {
+                break_idx.push_back(i);
+            }
+        }
+        if (!break_idx.empty()) {
+            const auto& ref = entities_[break_idx.front()];
+            const hb::math::Vec3 ref_home = ref.home_pos;
+            const hb::math::Quat base_q = base_rotation_quat(ref.base_rot_rad);
+            const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+            const hb::math::Vec3 local = inv_base_q.rotate(ball.position - ref_home);
+            const bool in_cp_a_platform =
+                (local.z <= -225.0f && local.z >= -760.0f &&
+                 local.x >= -380.0f && local.x <= 820.0f &&
+                 local.y >= -40.0f && local.y <= 150.0f);
+            if (hit_call_hammer_trigger || hit_safeswitch_a_trigger || in_cp_a_platform) {
+                for (size_t idx : break_idx) {
+                    entities_[idx].sub_state = 1;
+                    entities_[idx].state_ticks = 0;
+                }
+                push_event(out_events, GameEvent::Kind::BumperHit, "", 0, ref_home, "BreakBridge");
             }
         }
     }
@@ -3179,7 +3281,9 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
 
                 // Ambush reveal gate: stay hidden & non-lethal until player crosses doorway trigger.
                 if (e.bonk_requires_trigger && !e.bonk_revealed) {
-                    bool triggered = hit_hammer_chase_trigger;
+                    bool triggered =
+                        hit_hammer_chase_trigger ||
+                        (e.bonk_trigger_on_call_hammer && hit_call_hammer_trigger);
                     if (!triggered && e.has_bonk_trigger_box) {
                         const float r = ball.radius;
                         triggered =
@@ -3442,6 +3546,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
         }
         if (e.kind == DynamicEntityKind::Bridge && e.is_spinner_bridge &&
             e.sub_state == 2 && e.position.y <= e.home_pos.y - kSplitBridgeMaxDropDepth + 1.0f) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::Bridge && e.is_break_bridge && e.sub_state >= 2) {
             continue;
         }
 

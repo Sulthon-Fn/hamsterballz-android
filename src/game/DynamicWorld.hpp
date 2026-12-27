@@ -142,10 +142,12 @@ struct DynamicEntity {
     bool is_walkable_collider = false;
     bool is_spinner_bridge = false;
     bool is_one_shot_drawbridge = false;
+    bool is_break_bridge = false;
     bool is_border_only = false;
     uint8_t bridge_pair_id = 0;  // Race 8 split-drop bridge pair (1 = BRIDGE1*, 2 = BRIDGE2*)
     float drop_vel_y = 0.0f;     // downward gravity speed for dropping bridge half
     bool bonk_requires_trigger = false;
+    bool bonk_trigger_on_call_hammer = false;
     bool bonk_revealed = true;
     bool bonk_needs_retarget = false;
     hb::math::Vec3 bonk_move_start{0.0f, 0.0f, 0.0f};
@@ -233,6 +235,9 @@ public:
     static constexpr int32_t kSplitBridgeDelayTicks = 100;     // 1.00 s delay @ 100 Hz before splitting/dropping
     static constexpr float kSplitBridgeDropGravity = 0.18f;    // units/tick^2 downward fall acceleration
     static constexpr float kSplitBridgeMaxDropDepth = 2500.0f; // hide fallen half after dropping far below track
+    // Race 14 (Level10 / Master): CP (A) one-shot breakable bridge (BBRIDGE1 & BBRIDGE2)
+    static constexpr int32_t kBreakBridgeDurTicks = 50;        // 500 ms one-shot collapse @ 100 Hz
+    static constexpr float kBreakBridgeDropDepth = 420.0f;     // full downward drop distance over 500 ms
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     // Race 10 (Level8 / Toob): reciprocating handsaws (SAW on SawPath, SAW2 on SmallSawPath)
     static constexpr float kHandsawStrokeAmp = 24.0f;            // +/-24u vertical reciprocating cut stroke along local Y
