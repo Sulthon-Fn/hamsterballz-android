@@ -1644,21 +1644,19 @@ void test_race5_catapult_and_90deg_trapdoor() {
         EXPECT_TRUE(dw.entities()[1].anim_angle == 0.0f && dw.entities()[1].phase == 0.0f);
     }
 
-    // 2. Synthetic Level9 TRAPDOOR spawns 1 leaf opening 90 deg downward (-Z leaf -> -angle)
+    // 2. Synthetic Level9 TRAPDOOR spawns 1 upward-popping E:TRAPPOP hatch (closed flat until triggered)
     {
         hb::core::MeshWorld mw9;
         mw9.ref_points.push_back(make_ref("TRAPDOOR", 0.0f, 0.0f, 0.0f));
         hb::game::DynamicWorld dw9;
         dw9.build_from_meshworld(mw9, "Level9");
         EXPECT_TRUE(dw9.count_kind(hb::game::DynamicEntityKind::Trapdoor) == 1);
-        EXPECT_TRUE(dw9.entities()[0].hinge_open_sign < 0.0f);
+        EXPECT_TRUE(dw9.entities()[0].trapdoor_pop_spawner);
+        EXPECT_TRUE(dw9.entities()[0].hinge_open_sign > 0.0f);
         for (int t = 0; t < 300; ++t) {
             dw9.step_idle();
         }
-        EXPECT_TRUE(std::abs(dw9.entities()[0].anim_angle - (-hb::math::kPi * 0.5f)) < 0.01f);
-        const hb::math::Vec3 tip =
-            dw9.entities()[0].position + dw9.entities()[0].world_rot.rotate({0.0f, 0.0f, -100.0f});
-        EXPECT_TRUE(tip.y < -95.0f);
+        EXPECT_TRUE(dw9.entities()[0].sub_state == 0 && dw9.entities()[0].anim_angle == 0.0f);
     }
 
 #if defined(HAMSTERBALL_ASSETS_DIR)
@@ -6750,6 +6748,266 @@ void test_race11_wobbly3_l_seam_and_crossing() {
 #endif
 }
 
+void test_race13_sky_cp_h_chaser_ball() {
+    auto add_quad_geom = [](hb::core::MeshWorld& mw,
+                            const std::string& name,
+                            const hb::math::Vec3& a,
+                            const hb::math::Vec3& b,
+                            const hb::math::Vec3& c,
+                            const hb::math::Vec3& d,
+                            bool no_render) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        for (const auto& p : {a, b, c, d}) {
+            hb::core::MeshVertex v;
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            v.ny = 1.0f;
+            mw.vertices.push_back(v);
+        }
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.no_render = no_render;
+        g.indices = {base, base + 2, base + 1, base, base + 3, base + 2};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. CI-safe synthetic verification of E:TRAPPOP hatch + FollowBallSpot chaser + BALLPATH
+    {
+        hb::core::MeshWorld mw;
+        // Track leaving a drop-off edge beyond Z = -700 so lured ball can fall off.
+        add_quad_geom(mw, "Deck",
+                      {-250.0f, 0.0f, -700.0f}, {250.0f, 0.0f, -700.0f},
+                      {250.0f, 0.0f, 200.0f}, {-250.0f, 0.0f, 200.0f}, false);
+        add_quad_geom(mw, "E:TRAPPOP",
+                      {-150.0f, 0.0f, -320.0f}, {150.0f, 0.0f, -320.0f},
+                      {150.0f, 80.0f, -280.0f}, {-150.0f, 80.0f, -280.0f}, true);
+
+        mw.ref_points.push_back(make_ref("TRAPDOOR", 0.0f, 0.0f, 50.0f, 0.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("FollowBallSpot", 0.0f, -10.0f, 0.0f));
+
+        hb::core::Spline bp;
+        bp.name = "BALLPATH";
+        bp.points = {
+            {0.0f, 0.0f, -40.0f},
+            {0.0f, 0.0f, -160.0f},
+            {0.0f, 0.0f, -320.0f},
+            {0.0f, 0.0f, -520.0f},
+        };
+        mw.splines.push_back(bp);
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level9");
+
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Trapdoor) == 1);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::FollowBall) == 1);
+        size_t td_idx = dw.size();
+        size_t fb_idx = dw.size();
+        for (size_t i = 0; i < dw.size(); ++i) {
+            if (dw.entities()[i].kind == hb::game::DynamicEntityKind::Trapdoor) td_idx = i;
+            if (dw.entities()[i].kind == hb::game::DynamicEntityKind::FollowBall) fb_idx = i;
+        }
+        if (td_idx >= dw.size() || fb_idx >= dw.size()) return;
+        const auto& td = dw.entities()[td_idx];
+        const auto& fb = dw.entities()[fb_idx];
+
+        // (1) Before E:TRAPPOP: FollowBall dormant & hidden, hatch flat closed.
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 100.0f});
+        std::vector<hb::game::DynamicRenderItem> items;
+        std::vector<hb::game::GameEvent> events;
+        int32_t bonus = 0;
+        for (int t = 0; t < 20; ++t) {
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            EXPECT_TRUE(events.empty());
+        }
+        EXPECT_TRUE(td.sub_state == 0 && td.anim_angle == 0.0f);
+        EXPECT_TRUE(fb.sub_state == 0);
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        bool fb_rendered = false;
+        for (const auto& it : items) {
+            if (it.asset_path == "Meshes/8Ball.MESH") fb_rendered = true;
+        }
+        EXPECT_TRUE(!fb_rendered);
+
+        // (2) Cross E:TRAPPOP -> hatch pops to +120 deg (Trapdoor SFX), FollowBall launches (Popout SFX) and chases!
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -300.0f});
+        bool saw_trapdoor_sfx = false;
+        bool saw_popout_sfx = false;
+        float max_td_deg = 0.0f;
+        bool saw_chasing = false;
+        float d_at_chase_start = 0.0f;
+        for (int t = 0; t < 140; ++t) {
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            max_td_deg = std::max(max_td_deg, td.anim_angle / hb::math::kDegToRad);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "Trapdoor") saw_trapdoor_sfx = true;
+                if (ev.sfx_hint == "Popout") saw_popout_sfx = true;
+            }
+            if (!saw_chasing && fb.sub_state == 2) {
+                saw_chasing = true;
+                d_at_chase_start = std::hypot(ball.position.x - fb.position.x,
+                                              ball.position.z - fb.position.z);
+            }
+            if (t == 5) {
+                hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -520.0f});
+            }
+        }
+        EXPECT_TRUE(saw_trapdoor_sfx && saw_popout_sfx);
+        EXPECT_TRUE(max_td_deg >= 119.0f);
+        EXPECT_TRUE(saw_chasing && fb.sub_state == 2);
+        const float d_after = std::hypot(ball.position.x - fb.position.x,
+                                         ball.position.z - fb.position.z);
+        EXPECT_TRUE(d_after < d_at_chase_start - 40.0f);
+        // Rolling visual quaternion updated away from identity
+        EXPECT_TRUE(std::abs(fb.roll_quat.w - 1.0f) > 1e-3f);
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        fb_rendered = false;
+        for (const auto& it : items) {
+            if (it.asset_path == "Meshes/8Ball.MESH") fb_rendered = true;
+        }
+        EXPECT_TRUE(fb_rendered);
+
+        // (3) Player collision emits Billiard SFX + 8-BALL BUMP! + strong knockback with cooldown
+        int billiard_hits = 0;
+        hb::physics::BallPhysics::reset(ball, {fb.position.x, fb.position.y, fb.position.z - 25.0f});
+        ball.velocity = {0.0f, 0.0f, 0.5f};
+        for (int t = 0; t < 5; ++t) {
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "Billiard" && ev.message == "8-BALL BUMP!") ++billiard_hits;
+            }
+        }
+        EXPECT_TRUE(billiard_hits == 1);
+        EXPECT_TRUE(ball.velocity.length() >= 3.0f);
+
+        // (4) Luring FollowBall past Z = -700 drops it with real gravity into sub_state == 3 (FALLEN)
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -900.0f});
+        for (int t = 0; t < 350; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            if (fb.sub_state == 3) break;
+        }
+        EXPECT_TRUE(fb.sub_state == 3);
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        fb_rendered = false;
+        for (const auto& it : items) {
+            if (it.asset_path == "Meshes/8Ball.MESH") fb_rendered = true;
+        }
+        EXPECT_TRUE(!fb_rendered);
+
+        // (5) Both mid-race respawn reset_ball_interactions() and full reset() restore DORMANT/CLOSED
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(fb.sub_state == 0 && td.sub_state == 0 && td.anim_angle == 0.0f);
+        dw.reset();
+        EXPECT_TRUE(fb.sub_state == 0 && td.sub_state == 0 && td.anim_angle == 0.0f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level9.MESHWORLD (SKY RACE) CP (H) FollowBallSpot + TRAPDOOR + BALLPATH verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path level9_path = levels_dir / "Level9.MESHWORLD";
+        if (!fs::exists(level9_path)) {
+            return;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level9_path.string());
+        EXPECT_TRUE(wres.ok);
+        if (!wres.ok) return;
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level9");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        size_t td_idx = dw.size();
+        size_t fb_idx = dw.size();
+        for (size_t i = 0; i < dw.size(); ++i) {
+            const auto& e = dw.entities()[i];
+            if (e.kind == hb::game::DynamicEntityKind::Trapdoor && e.trapdoor_pop_spawner) td_idx = i;
+            if (e.kind == hb::game::DynamicEntityKind::FollowBall) fb_idx = i;
+        }
+        EXPECT_TRUE(td_idx < dw.size() && fb_idx < dw.size());
+        if (td_idx >= dw.size() || fb_idx >= dw.size()) return;
+
+        const auto& td = dw.entities()[td_idx];
+        const auto& fb = dw.entities()[fb_idx];
+        EXPECT_TRUE(fb.path_points.size() == 56);
+        EXPECT_TRUE(td.sub_state == 0 && fb.sub_state == 0);
+
+        // Pass real E:TRAPPOP plane at (-60, -750, -1940)
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {-60.0f, -750.0f, -1940.0f});
+        std::vector<hb::game::GameEvent> events;
+        int32_t bonus = 0;
+        bool saw_popout = false;
+        bool saw_trapdoor = false;
+        bool cleared_hole = false;
+        bool reached_chase = false;
+        bool saw_grounded_chase = false;
+        bool saw_billiard_hit = false;
+        float max_td_deg = 0.0f;
+        float d_chase_start = 0.0f;
+
+        for (int t = 0; t < 180; ++t) {
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            max_td_deg = std::max(max_td_deg, td.anim_angle / hb::math::kDegToRad);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "Trapdoor") saw_trapdoor = true;
+                if (ev.sfx_hint == "Popout") saw_popout = true;
+                if (ev.sfx_hint == "Billiard") saw_billiard_hit = true;
+            }
+            if (t == 1) {
+                // Move player forward to SAFESPOT(H) area on the curved track
+                hb::physics::BallPhysics::reset(ball, {-34.2f, -754.9f, -2064.2f});
+            }
+            if (fb.sub_state >= 1 && fb.position.z < -1720.0f) {
+                cleared_hole = true;
+            }
+            if (!reached_chase && fb.sub_state == 2) {
+                reached_chase = true;
+                d_chase_start = std::hypot(ball.position.x - fb.position.x,
+                                           ball.position.z - fb.position.z);
+            }
+            if (t == 115 && fb.sub_state == 2 && fb.flag_up) {
+                saw_grounded_chase = true;
+            }
+        }
+        EXPECT_TRUE(saw_trapdoor && saw_popout && saw_billiard_hit);
+        EXPECT_TRUE(max_td_deg >= 119.0f);
+        EXPECT_TRUE(cleared_hole && reached_chase && saw_grounded_chase);
+        EXPECT_TRUE(fb.sub_state == 2);
+        const float d_end = std::hypot(ball.position.x - fb.position.x,
+                                       ball.position.z - fb.position.z);
+        EXPECT_TRUE(d_end < d_chase_start - 30.0f);
+
+        // Anti spawn-camp: mid-race respawn resets both FollowBall & TRAPDOOR
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(fb.sub_state == 0 && td.sub_state == 0 && td.anim_angle == 0.0f);
+        dw.reset();
+        EXPECT_TRUE(fb.sub_state == 0 && td.sub_state == 0 && td.anim_angle == 0.0f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -6792,6 +7050,7 @@ int main() {
     test_race9_piston_lifter_and_pipe_exit_grow();
     test_race10_fallout_4s_permanent_hole();
     test_race11_wobbly3_l_seam_and_crossing();
+    test_race13_sky_cp_h_chaser_ball();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

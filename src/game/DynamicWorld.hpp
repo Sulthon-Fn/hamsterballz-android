@@ -18,6 +18,7 @@ namespace hb::game {
 
 enum class DynamicEntityKind : uint8_t {
     BadBall = 0,
+    FollowBall,
     MouseTrap,
     Bridge,
     Tipper,
@@ -142,6 +143,7 @@ struct DynamicEntity {
     bool flag_slow = false;
     bool lifter_fast_drop = false;
     bool lifter_player_triggered = false;
+    bool trapdoor_pop_spawner = false;
     bool is_walkable_collider = false;
     bool is_spinner_bridge = false;
     bool is_one_shot_drawbridge = false;
@@ -310,6 +312,20 @@ public:
     static constexpr int32_t kSeg1BlinkTicks = 50;             // 500 ms blink before hiding visually
     static constexpr int32_t kSeg2DelayTicks = 50;             // Seg 2 (CP A) waits 500 ms before blinking
     static constexpr int32_t kSeg2BlinkTicks = 50;             // 500 ms blink before hiding visually
+    // Race 13 (Level9 / Sky): E:TRAPPOP hatch (120 deg upward pop) + FollowBallSpot chaser along BALLPATH
+    static constexpr float kSkyTrapdoorPopMaxDeg = 120.0f;       // BounceBall_Update (0x440840): 0x42F00000 = 120 deg
+    static constexpr float kSkyTrapdoorPopGrowth = 1.5f;         // exponential snap open multiplier per tick
+    static constexpr float kSkyTrapdoorCloseDecay = 0.95f;       // smooth close decay multiplier per tick
+    static constexpr float kFollowBallRadius = 30.0f;            // 60u diameter fits cleanly inside 100x100 hatch
+    static constexpr float kFollowBallLaunchHorizSpeed = 2.4f;   // clears square hatch rim onto BALLPATH[1]
+    static constexpr float kFollowBallLaunchUpSpeed = 4.2f;      // upward pop velocity out of FollowBallSpot
+    static constexpr float kFollowBallGravity = 0.14f;           // real gravity so chaser falls off edges/holes
+    static constexpr float kFollowBallAccel = 0.22f;             // pursuit acceleration per 100 Hz tick
+    static constexpr float kFollowBallDrag = 0.960f;             // horizontal rolling drag per tick
+    static constexpr float kFollowBallMaxSpeed = 4.6f;           // competitive chase speed (~92% player top speed)
+    static constexpr float kFollowBallDirectChaseDist = 240.0f;  // switch from BALLPATH lookahead to direct player pursuit
+    static constexpr float kFollowBallMinKnockback = 3.2f;       // strong elastic billiard knockback on player hit
+    static constexpr float kFollowBallFallDespawnDepth = 600.0f; // mark fallen once deep below spawn Y
 
     void clear();
 
