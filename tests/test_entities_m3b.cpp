@@ -5409,6 +5409,147 @@ void test_race14_cpa_breakbridge_and_bonk() {
 #endif
 }
 
+void test_race1_no_stray_pink_chomper_and_goal_passable() {
+    // 1. CI-safe synthetic check mirroring tampered Level1.MESHWORLD refpoint
+    {
+        hb::core::MeshWorld synth;
+        synth.ref_points.push_back(make_ref("START1-1", 1326.7f, -230.4f, -561.7f));
+        synth.ref_points.push_back(make_ref("SAFESPOT", 253.2f, -40.4f, -485.2f));
+        synth.ref_points.push_back(make_ref("FLAG02", 1503.7f, -197.9f, -1045.3f));
+        synth.ref_points.push_back(make_ref("cEnt_001 <ENTITY>Chomper</ENTITY>", 750.0f, -135.375f, -522.5f));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(synth, "Level1");
+        EXPECT_TRUE(dw.size() == 0);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Chomper) == 0);
+
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.empty());
+
+        hb::physics::CollisionWorld empty_cw;
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {750.0f, -109.0f, -522.5f});
+        ball.velocity = {2.5f, 0.0f, 0.0f};
+        const hb::math::Vec3 initial_vel = ball.velocity;
+        int32_t bonus_ticks = 0;
+        std::vector<hb::game::GameEvent> events;
+        dw.step_fixed(ball, empty_cw, bonus_ticks, &events);
+        EXPECT_TRUE(events.empty());
+        EXPECT_TRUE(ball.impact_count == 0);
+        EXPECT_TRUE(ball.dizzy_total_count == 0);
+        EXPECT_TRUE((ball.velocity - initial_vel).length() < 1e-4f);
+
+        // Ensure legitimate CHOMPER on Level4 (Tower Race) is NOT filtered out.
+        hb::core::MeshWorld tower_synth;
+        tower_synth.ref_points.push_back(make_ref("CHOMPER", 5080.91f, -2659.58f, -3410.77f));
+        hb::game::DynamicWorld tower_dw;
+        tower_dw.build_from_meshworld(tower_synth, "Level4");
+        EXPECT_TRUE(tower_dw.count_kind(hb::game::DynamicEntityKind::Chomper) == 1);
+    }
+
+#ifdef HAMSTERBALL_ASSETS_DIR
+    // 2. Real Level1.MESHWORLD & Level4.MESHWORLD verification when local assets exist
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path level1_path = levels_dir / "Level1.MESHWORLD";
+        if (!fs::exists(level1_path)) {
+            return;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level1_path.string());
+        EXPECT_TRUE(wres.ok);
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level1");
+        EXPECT_TRUE(dw.size() == 0);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Chomper) == 0);
+
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.empty());
+
+        // Verify trigger geoms are hidden while visible track/goal/decal geoms remain visible.
+        bool saw_limit = false;
+        bool saw_nodizzy = false;
+        bool saw_flooring = false;
+        bool saw_goal = false;
+        bool saw_start_decal = false;
+        bool saw_goal_decal = false;
+        for (const auto& g : wres.world.geoms) {
+            if (g.name == "E:LIMIT") {
+                saw_limit = true;
+                EXPECT_TRUE(g.flags.is_hidden());
+            } else if (g.name.rfind("E:NODIZZY", 0) == 0) {
+                saw_nodizzy = true;
+                EXPECT_TRUE(g.flags.is_hidden());
+            } else if (g.name == "Flooring") {
+                saw_flooring = true;
+                EXPECT_TRUE(!g.flags.is_hidden());
+            } else if (g.name == "N:GOAL") {
+                saw_goal = true;
+                EXPECT_TRUE(!g.flags.is_hidden());
+            } else if (g.name == "T:StartSpot(NOCOLLIDE)") {
+                saw_start_decal = true;
+                EXPECT_TRUE(!g.flags.is_hidden());
+            } else if (g.name == "T:GoalImage(NOCOLLIDE)") {
+                saw_goal_decal = true;
+                EXPECT_TRUE(!g.flags.is_hidden());
+            }
+        }
+        EXPECT_TRUE(saw_limit && saw_nodizzy && saw_flooring && saw_goal && saw_start_decal && saw_goal_decal);
+
+        // Passing through the old stray Chomper coordinate causes no hazard or dizzy event.
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {750.0f, -109.0f, -522.5f});
+        int32_t bonus_ticks = 0;
+        std::vector<hb::game::GameEvent> events;
+        dw.step_fixed(ball, cw, bonus_ticks, &events);
+        EXPECT_TRUE(events.empty());
+        EXPECT_TRUE(ball.impact_count == 0);
+        EXPECT_TRUE(ball.dizzy_total_count == 0);
+
+        // Verify N:GOAL remains passable and triggers GoalReached.
+        hb::math::Vec3 goal_center{2310.0f, -975.0f, -1480.0f};
+        size_t goal_tri_count = 0;
+        hb::math::Vec3 goal_sum{};
+        for (const auto& tri : cw.trigger_triangles()) {
+            if (tri.trigger == hb::physics::TriggerKind::Goal) {
+                goal_sum += (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
+                ++goal_tri_count;
+            }
+        }
+        EXPECT_TRUE(goal_tri_count > 0);
+        if (goal_tri_count > 0) {
+            goal_center = goal_sum * (1.0f / static_cast<float>(goal_tri_count));
+        }
+
+        const auto cat = hb::game::RaceCatalog::built_in_defaults();
+        const auto* race1 = cat.at(0);
+        EXPECT_TRUE(race1 != nullptr);
+        hb::game::RaceController rc;
+        rc.start_race(*race1, goal_center + hb::math::Vec3{0.0f, 10.0f, 0.0f}, ball, true);
+        for (int t = 0; t < 20 && rc.phase() != hb::game::RacePhase::GoalReached; ++t) {
+            rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, nullptr, &dw);
+        }
+        EXPECT_TRUE(rc.phase() == hb::game::RacePhase::GoalReached);
+
+        // Verify Race 5 (Level4.MESHWORLD) retains its legitimate CHOMPER.
+        const fs::path level4_path = levels_dir / "Level4.MESHWORLD";
+        if (fs::exists(level4_path)) {
+            const auto r4 = hb::core::MeshWorldLoader::load_from_file(level4_path.string());
+            EXPECT_TRUE(r4.ok);
+            hb::game::DynamicWorld dw4;
+            dw4.build_from_meshworld(r4.world, "Level4");
+            EXPECT_TRUE(dw4.count_kind(hb::game::DynamicEntityKind::Chomper) == 1);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -5446,6 +5587,7 @@ int main() {
     test_race10_handsaw_motion_mild_bounce_and_slow();
     test_race11_wobbly_seams_and_cpb_diagonal_lock();
     test_race14_cpa_breakbridge_and_bonk();
+    test_race1_no_stray_pink_chomper_and_goal_passable();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

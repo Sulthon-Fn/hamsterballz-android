@@ -1226,8 +1226,16 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         const auto tags = TagParser::parse_tags(rp.name);
         std::string match_name = upper_name;
         if (const auto ent_tag = TagParser::find_child_value(tags, "ENTITY")) {
+            // Vanilla Level1.MESHWORLD has 0 dynamic objects (refs/hamsterball-re/docs/S1_COMPLETE_LIST.md);
+            // skip tampered custom-mod entries like "cEnt_001 <ENTITY>Chomper</ENTITY>" completely.
+            if (stem_upper == "LEVEL1" && starts_with(upper_name, "CENT_")) {
+                continue;
+            }
             match_name = to_upper(*ent_tag);
         } else if (is_ignored_marker(upper_name)) {
+            continue;
+        }
+        if (stem_upper == "LEVEL1" && starts_with(match_name, "CHOMPER")) {
             continue;
         }
 
