@@ -204,6 +204,9 @@ bool read_octree_node(BinaryReader& reader,
         if (!read_material(reader, geom.material, error)) {
             return false;
         }
+        if (geom.material.diffuse.a <= 0.01f) {
+            geom.flags.is_invisible_material = true;
+        }
 
         int32_t strip_count = 0;
         if (!reader.read_i32(strip_count)) {

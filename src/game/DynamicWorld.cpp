@@ -503,6 +503,20 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_world_rot = e.world_rot;
                 break;
             case DynamicEntityKind::Bridge:
+                if (e.is_one_shot_drawbridge) {
+                    // One-shot drawbridge stays open across mid-race SAFESPOT respawns;
+                    // only full DynamicWorld::reset() closes it on RESET / level reload.
+                    break;
+                }
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.phase = e.initial_phase;
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                break;
             case DynamicEntityKind::Trapdoor:
                 e.sub_state = 0;
                 e.state_ticks = 0;
@@ -512,6 +526,18 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_anim_angle = 0.0f;
                 e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
                 e.prev_world_rot = e.world_rot;
+                break;
+            case DynamicEntityKind::Mace:
+                e.phase = e.initial_phase;
+                e.prev_phase = e.initial_phase;
+                e.anim_angle = eval_mace_angle(e.initial_phase);
+                e.prev_anim_angle = e.anim_angle;
+                e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                e.cooldown_ticks = 0;
+                break;
+            case DynamicEntityKind::Windmill:
+                e.cooldown_ticks = 0;
                 break;
             case DynamicEntityKind::Bonk:
                 e.position = e.home_pos;
@@ -773,6 +799,35 @@ hb::math::Vec3 DynamicWorld::speed_cylinder_boost_dir(const DynamicEntity& e) {
         .normalized({0.0f, 0.0f, 1.0f});
 }
 
+float DynamicWorld::eval_mace_angle(float phase) noexcept {
+    const float t_mod = std::fmod(std::max(0.0f, phase), kMaceCycleSec);
+    constexpr float t_top = kMaceRaiseDurSec;                    // 1.50 s
+    constexpr float t_slam = t_top + kMaceTopHoldSec;            // 1.70 s
+    constexpr float t_bot = t_slam + kMaceSlamDurSec;            // 1.92 s
+    if (t_mod < t_top) {
+        // Slow wind-up raise with smooth ease
+        const float u = std::clamp(t_mod / kMaceRaiseDurSec, 0.0f, 1.0f);
+        const float s = u * u * (3.0f - 2.0f * u);
+        return kMaceRaisedAngleRad * s;
+    }
+    if (t_mod < t_slam) {
+        // Brief pause at peak before heavy drop
+        return kMaceRaisedAngleRad;
+    }
+    if (t_mod < t_bot) {
+        // Fast accelerating slam down to track surface
+        const float u = std::clamp((t_mod - t_slam) / kMaceSlamDurSec, 0.0f, 1.0f);
+        return kMaceRaisedAngleRad * (1.0f - u * u);
+    }
+    // Brief rest on floor before next slow raise
+    return 0.0f;
+}
+
+hb::math::Vec3 DynamicWorld::mace_head_world_pos(const DynamicEntity& e) {
+    // Level4-Mace.MESHWORLD spiked head / BREAKER refpoint center along local +X.
+    return e.position + e.world_rot.rotate({98.1f, 18.0f, 0.0f}) * e.scale;
+}
+
 void DynamicWorld::clamp_vec_finite(hb::math::Vec3& v, float max_len) {
     if (!is_finite_vec(v)) {
         v = {};
@@ -860,6 +915,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
     }
 
     int tarbubble_idx = 0;
+    size_t mace_idx = 0;
     int entity_idx = 0;
 
     for (const auto& rp : world.ref_points) {
@@ -924,8 +980,13 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.primary_asset = "Levels/Level4-Drawbridge.MESHWORLD";
             e.radius = 90.0f;
             e.hinge_open_sign = 1.0f;  // +X deck lifts to +Y under +angle around Z
+            e.is_one_shot_drawbridge = true;
+            e.sub_state = 0;           // 0=closed upright, 1=lowering, 2=permanently open flat
+            e.state_ticks = 0;
             e.phase = 0.0f;
             e.initial_phase = 0.0f;
+            e.anim_angle = e.hinge_open_sign * kDrawbridgeClosedRad;
+            e.prev_anim_angle = e.anim_angle;
         } else if (starts_with(match_name, "BBRIDGE1")) {
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level10-Bridge1.MESHWORLD";
@@ -986,10 +1047,18 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "MACE")) {
             e.kind = DynamicEntityKind::Mace;
             e.primary_asset = "Levels/Level4-Mace.MESHWORLD";
-            e.radius = 55.0f;
+            e.initial_phase = static_cast<float>(mace_idx++) * 0.80f;
+            e.phase = e.initial_phase;
+            e.prev_phase = e.initial_phase;
+            e.anim_angle = eval_mace_angle(e.initial_phase);
+            e.prev_anim_angle = e.anim_angle;
+            e.radius = 48.0f;
         } else if (starts_with(match_name, "WINDMILL")) {
             e.kind = DynamicEntityKind::Windmill;
             e.primary_asset = "Levels/Level4-Windmill.MESHWORLD";
+            e.param_speed = (stem_upper == "LEVEL4")
+                                ? kRace5WindmillAngularSpeed
+                                : kWindmillDefaultAngularSpeed;
             e.radius = 85.0f;
         } else if (starts_with(match_name, "TRAPDOOR")) {
             const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
@@ -1426,10 +1495,10 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle = std::sin(e.phase * 3.6f) * 0.45f;
             break;
         case DynamicEntityKind::Mace:
-            e.anim_angle = std::sin(e.phase * 2.1f) * 0.85f;
+            e.anim_angle = eval_mace_angle(e.phase);
             break;
         case DynamicEntityKind::Windmill:
-            e.anim_angle += 0.028f * e.direction_sign;
+            e.anim_angle += e.param_speed * e.direction_sign;
             break;
         case DynamicEntityKind::Sawblade:
             e.anim_angle += 0.18f * e.direction_sign;
@@ -1528,6 +1597,23 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 // so the sawblade bridge remains cleanly crossable until E:ACTIVATESAW1/2 split
                 // dynamics are implemented. Isolated strictly to Level5-Bridge.
                 e.anim_angle = 0.0f;
+            } else if (e.is_one_shot_drawbridge) {
+                if (e.sub_state == 0) {
+                    e.anim_angle = e.hinge_open_sign * kDrawbridgeClosedRad;
+                } else if (e.sub_state == 1) {
+                    ++e.state_ticks;
+                    const float u = std::clamp(
+                        static_cast<float>(e.state_ticks) / static_cast<float>(kDrawbridgeOpenTicks),
+                        0.0f, 1.0f);
+                    const float s = u * u * (3.0f - 2.0f * u);
+                    e.anim_angle = e.hinge_open_sign * kDrawbridgeClosedRad * (1.0f - s);
+                    if (e.state_ticks >= kDrawbridgeOpenTicks) {
+                        e.sub_state = 2;
+                        e.anim_angle = 0.0f;
+                    }
+                } else {
+                    e.anim_angle = 0.0f;
+                }
             } else {
                 // Automatic upward-opening cycle: closed hold (2.0s) -> open UP (+Y, 0.8s) ->
                 // open hold (1.8s) -> fast close (0.25s = 250ms).
@@ -2458,8 +2544,44 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
+            case DynamicEntityKind::Bridge: {
+                if (e.is_one_shot_drawbridge) {
+                    if (e.sub_state == 0) {
+                        const float dx = ball.position.x - e.position.x;
+                        const float dy = ball.position.y - e.position.y;
+                        const float dz = ball.position.z - e.position.z;
+                        if (dx >= -280.0f && dx <= 120.0f &&
+                            dy >= -60.0f && dy <= 320.0f &&
+                            std::abs(dz) <= 140.0f) {
+                            e.sub_state = 1;
+                            e.state_ticks = 0;
+                            push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "Trapdoor");
+                        }
+                    } else if (e.sub_state == 2 && e.state_ticks == kDrawbridgeOpenTicks) {
+                        ++e.state_ticks;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "Thwomp");
+                    }
+                }
+                break;
+            }
+            case DynamicEntityKind::Mace: {
+                const hb::math::Vec3 head_pos = mace_head_world_pos(e);
+                const float head_dist = (ball.position - head_pos).length();
+                constexpr float kSlamImpactT =
+                    kMaceRaiseDurSec + kMaceTopHoldSec + kMaceSlamDurSec;
+                const float prev_tm = std::fmod(std::max(0.0f, e.prev_phase), kMaceCycleSec);
+                const float curr_tm = std::fmod(std::max(0.0f, e.phase), kMaceCycleSec);
+                if (prev_tm < kSlamImpactT && curr_tm >= kSlamImpactT && head_dist <= 1200.0f) {
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
+                }
+                if (e.cooldown_ticks == 0 && head_dist <= (ball.radius + e.radius)) {
+                    e.cooldown_ticks = 30;
+                    apply_radial_knockback(ball, head_pos, 5.2f, 2.6f, true);
+                    push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, head_pos, "Thwomp");
+                }
+                break;
+            }
             case DynamicEntityKind::Chomper:
-            case DynamicEntityKind::Mace:
             case DynamicEntityKind::Windmill:
             case DynamicEntityKind::Sawblade:
             case DynamicEntityKind::Trode:
@@ -2468,8 +2590,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 if (e.cooldown_ticks == 0 && dist <= (ball.radius + e.radius * 0.65f)) {
                     e.cooldown_ticks = 30;
                     const bool is_sharp = (e.kind == DynamicEntityKind::Sawblade ||
-                                           e.kind == DynamicEntityKind::Chomper ||
-                                           e.kind == DynamicEntityKind::Mace);
+                                           e.kind == DynamicEntityKind::Chomper);
                     std::string sfx = "GearClank";
                     switch (e.kind) {
                         case DynamicEntityKind::Chomper: sfx = "Chomp"; break;

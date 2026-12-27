@@ -3444,6 +3444,216 @@ void test_race3_hinged_bridge_250ms_close_and_2s_hold() {
 #endif
 }
 
+void test_race5_drawbridge_mace_and_windmill_75pct() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Synthetic one-shot drawbridge
+    {
+        auto deck_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({0.0f, 0.0f, -75.0f}, {300.0f, 0.0f, 75.0f}, {300.0f, 0.0f, -75.0f}));
+        tris.push_back(make_tri({0.0f, 0.0f, -75.0f}, {0.0f, 0.0f, 75.0f}, {300.0f, 0.0f, 75.0f}));
+        deck_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("DRAWBRIDGE", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level4");
+        dw.register_prefab_collider("Levels/Level4-Drawbridge.MESHWORLD", deck_cw);
+
+        hb::physics::CollisionWorld empty_cw;
+        hb::physics::BallState far_ball;
+        hb::physics::BallPhysics::reset(far_ball, {-900.0f, 25.5f, 0.0f});
+        int32_t bonus = 0;
+
+        // Before player arrives: stays closed upright
+        for (int t = 0; t < 300; ++t) {
+            dw.step_fixed(far_ball, empty_cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle - hb::game::DynamicWorld::kDrawbridgeClosedRad) < 1e-4f);
+
+        // Player enters trigger area: opens one time to flat
+        hb::physics::BallState trigger_ball;
+        hb::physics::BallPhysics::reset(trigger_ball, {-120.0f, 25.5f, 0.0f});
+        for (int t = 0; t < 100; ++t) {
+            dw.step_fixed(trigger_ball, empty_cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(dw.entities()[0].sub_state == 2);
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+
+        // Player moves away & respawns at SAFESPOT: remains permanently open
+        hb::physics::BallState away_ball;
+        hb::physics::BallPhysics::reset(away_ball, {1200.0f, 25.5f, 0.0f});
+        dw.reset_ball_interactions();
+        for (int t = 0; t < 600; ++t) {
+            dw.step_fixed(away_ball, empty_cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(dw.entities()[0].sub_state == 2);
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f);
+
+        // Full RESET closes gate again
+        dw.reset();
+        EXPECT_TRUE(dw.entities()[0].sub_state == 0);
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle - hb::game::DynamicWorld::kDrawbridgeClosedRad) < 1e-4f);
+    }
+
+    // 2. Invisible alpha==0 GeomFlags helper + asymmetric slow-raise / fast-slam Mace
+    {
+        hb::core::GeomFlags gf;
+        gf.is_invisible_material = true;
+        EXPECT_TRUE(gf.is_hidden());
+        EXPECT_TRUE(!gf.no_render);
+
+        EXPECT_TRUE(hb::game::DynamicWorld::kMaceRaiseDurSec >
+                    hb::game::DynamicWorld::kMaceSlamDurSec * 4.0f);
+
+        float max_raise_vel = 0.0f;
+        float max_slam_vel = 0.0f;
+        float prev_a = hb::game::DynamicWorld::eval_mace_angle(0.0f);
+        for (int t = 1; t <= 240; ++t) {
+            const float a = hb::game::DynamicWorld::eval_mace_angle(static_cast<float>(t) * 0.01f);
+            const float da = a - prev_a;
+            if (da > max_raise_vel) max_raise_vel = da;
+            if (-da > max_slam_vel) max_slam_vel = -da;
+            prev_a = a;
+        }
+        EXPECT_TRUE(max_slam_vel > max_raise_vel * 4.0f);
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("MACE", 0.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("MACE01", 0.0f, 0.0f, -190.0f));
+        mw.ref_points.push_back(make_ref("MACE02", 0.0f, 0.0f, -380.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level4");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Mace) == 3);
+        EXPECT_TRUE(std::abs(dw.entities()[0].initial_phase - 0.0f) < 1e-4f);
+        EXPECT_TRUE(std::abs(dw.entities()[1].initial_phase - 0.80f) < 1e-4f);
+        EXPECT_TRUE(std::abs(dw.entities()[2].initial_phase - 1.60f) < 1e-4f);
+
+        // Head hit knockback + Thwomp SFX
+        hb::physics::CollisionWorld empty_cw;
+        const hb::math::Vec3 head = hb::game::DynamicWorld::mace_head_world_pos(dw.entities()[0]);
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, head + hb::math::Vec3{0.0f, 0.0f, 20.0f});
+        std::vector<hb::game::GameEvent> events;
+        int32_t bonus = 0;
+        dw.step_fixed(ball, empty_cw, bonus, &events);
+        EXPECT_TRUE(has_event(events, hb::game::GameEvent::Kind::BumperHit));
+        EXPECT_TRUE(ball.velocity.length() > 3.0f);
+
+        dw.reset();
+        EXPECT_TRUE(std::abs(dw.entities()[0].phase - 0.0f) < 1e-6f);
+        EXPECT_TRUE(std::abs(dw.entities()[1].phase - 0.80f) < 1e-6f);
+        EXPECT_TRUE(std::abs(dw.entities()[2].phase - 1.60f) < 1e-6f);
+    }
+
+    // 3. Windmill 75% angular speed isolated strictly to Race 5 (Level4)
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("WINDMILL", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw_l4, dw_other;
+        dw_l4.build_from_meshworld(mw, "Level4");
+        dw_other.build_from_meshworld(mw, "Level9");
+
+        for (int t = 0; t < 100; ++t) {
+            dw_l4.step_idle();
+            dw_other.step_idle();
+        }
+        const float ratio = dw_l4.entities()[0].anim_angle / dw_other.entities()[0].anim_angle;
+        EXPECT_TRUE(std::abs(ratio - 0.75f) < 1e-4f);
+        EXPECT_TRUE(std::abs(dw_l4.entities()[0].anim_angle - 2.10f) < 1e-3f);
+        EXPECT_TRUE(std::abs(dw_other.entities()[0].anim_angle - 2.80f) < 1e-3f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 4. Real Level4-Mace.MESHWORLD & Level4.MESHWORLD verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+
+        const auto mace_res =
+            hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level4-Mace.MESHWORLD").string());
+        EXPECT_TRUE(mace_res.ok);
+        if (mace_res.ok) {
+            bool found_hidden_proxy = false;
+            for (const auto& g : mace_res.world.geoms) {
+                if (g.material.diffuse.a <= 0.01f) {
+                    found_hidden_proxy = true;
+                    EXPECT_TRUE(g.flags.is_invisible_material);
+                    EXPECT_TRUE(g.flags.is_hidden());
+                    EXPECT_TRUE(!g.flags.no_render);
+                }
+            }
+            EXPECT_TRUE(found_hidden_proxy);
+            hb::physics::CollisionWorld mace_cw;
+            mace_cw.build_from_meshworld(mace_res.world);
+            EXPECT_TRUE(mace_cw.solid_triangles().size() >= 70);
+        }
+
+        const auto mw_res =
+            hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level4.MESHWORLD").string());
+        EXPECT_TRUE(mw_res.ok);
+        if (mw_res.ok) {
+            hb::physics::CollisionWorld cw;
+            cw.build_from_meshworld(mw_res.world);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(mw_res.world, "Level4");
+            dw.load_prefab_colliders(levels_dir.string());
+
+            size_t db_idx = dw.entities().size();
+            size_t wm_idx = dw.entities().size();
+            size_t mace_count = 0;
+            for (size_t i = 0; i < dw.entities().size(); ++i) {
+                const auto& e = dw.entities()[i];
+                if (e.is_one_shot_drawbridge) db_idx = i;
+                if (e.kind == hb::game::DynamicEntityKind::Windmill) wm_idx = i;
+                if (e.kind == hb::game::DynamicEntityKind::Mace) ++mace_count;
+            }
+            EXPECT_TRUE(db_idx < dw.entities().size());
+            EXPECT_TRUE(wm_idx < dw.entities().size());
+            EXPECT_TRUE(mace_count == 3);
+
+            // Real DRAWBRIDGE one-shot trigger at E:OPENSESAME zone (2100, -760, -1190)
+            if (db_idx < dw.entities().size()) {
+                EXPECT_TRUE(dw.entities()[db_idx].sub_state == 0);
+                hb::physics::BallState b;
+                hb::physics::BallPhysics::reset(b, {2100.0f, -760.0f, -1190.0f});
+                int32_t bonus = 0;
+                for (int t = 0; t < 100; ++t) {
+                    dw.step_fixed(b, cw, bonus, nullptr);
+                }
+                EXPECT_TRUE(dw.entities()[db_idx].sub_state == 2 &&
+                            dw.entities()[db_idx].anim_angle == 0.0f);
+                hb::physics::BallPhysics::reset(b, {5000.0f, -1000.0f, -1000.0f});
+                for (int t = 0; t < 500; ++t) {
+                    dw.step_fixed(b, cw, bonus, nullptr);
+                }
+                EXPECT_TRUE(dw.entities()[db_idx].sub_state == 2 &&
+                            dw.entities()[db_idx].anim_angle == 0.0f);
+                dw.reset();
+                EXPECT_TRUE(dw.entities()[db_idx].sub_state == 0);
+            }
+
+            // Real WINDMILL rotates at exact 0.021 rad/tick (75%)
+            if (wm_idx < dw.entities().size()) {
+                dw.reset();
+                for (int t = 0; t < 100; ++t) {
+                    dw.step_idle();
+                }
+                EXPECT_TRUE(std::abs(dw.entities()[wm_idx].anim_angle - 2.10f) < 1e-3f);
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3473,6 +3683,7 @@ int main() {
     test_race13_pokey_pipes_16_independent_cycle_and_collision();
     test_race15_looper_hollow_drum_rotation_and_collision();
     test_race3_hinged_bridge_250ms_close_and_2s_hold();
+    test_race5_drawbridge_mace_and_windmill_75pct();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

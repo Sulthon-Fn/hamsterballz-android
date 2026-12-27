@@ -96,9 +96,12 @@ struct GeomFlags {
     bool is_decal = false;          // T: prefix
     bool is_alpha_test = false;     // N:GLASS prefix
     bool is_translucent = false;    // O: prefix
-    bool no_render = false;         // E: prefix (invisible trigger zone)
-    bool no_collide = false;        // (NOCOLLIDE) or NOCOLLIDE
-    bool want_z = false;            // (WANTZ)
+    bool no_render = false;              // E: prefix (invisible trigger zone)
+    bool is_invisible_material = false;  // diffuse.a <= 0.01 (invisible collision/trigger proxy)
+    bool no_collide = false;             // (NOCOLLIDE) or NOCOLLIDE
+    bool want_z = false;                 // (WANTZ)
+
+    [[nodiscard]] bool is_hidden() const noexcept { return no_render || is_invisible_material; }
 };
 
 /** Geometry submesh stored inside an octree leaf node. */

@@ -119,6 +119,7 @@ struct DynamicEntity {
     bool flag_slow = false;
     bool is_walkable_collider = false;
     bool is_spinner_bridge = false;
+    bool is_one_shot_drawbridge = false;
 
     bool active = true;
     bool consumed = false;
@@ -166,6 +167,18 @@ public:
     static constexpr float kTrapdoorMaxOpenRad = hb::math::kPi * 0.5f; // exact 90 deg downward floor opening
     static constexpr float kTowerTrapdoorHalfSpan = 47.5f;             // Level4-Trapdoor1/2 half-width along Z
     static constexpr float kTowerTrapdoorFloorOffsetY = 9.5f;          // RefPoint midpoint -> flush floor surface
+    static constexpr float kDrawbridgeClosedRad = 1.35f;               // upright closed gate angle (~77 deg)
+    static constexpr int32_t kDrawbridgeOpenTicks = 65;                // 0.65 s one-shot lowering to flat
+    static constexpr float kMaceRaisedAngleRad = 1.25f;                // ~71.6 deg raised high above corridor
+    static constexpr float kMaceRaiseDurSec = 1.50f;                   // 1.50 s slow wind-up raise
+    static constexpr float kMaceTopHoldSec = 0.20f;                    // 0.20 s brief pause at peak
+    static constexpr float kMaceSlamDurSec = 0.22f;                    // 0.22 s fast accelerating heavy slam down
+    static constexpr float kMaceBottomHoldSec = 0.48f;                 // 0.48 s rest on floor before re-raising
+    static constexpr float kMaceCycleSec =
+        kMaceRaiseDurSec + kMaceTopHoldSec + kMaceSlamDurSec + kMaceBottomHoldSec;  // 2.40 s total
+    static constexpr float kWindmillDefaultAngularSpeed = 0.028f;      // rad/tick @ 100 Hz (2.80 rad/s)
+    static constexpr float kRace5WindmillAngularSpeed =
+        kWindmillDefaultAngularSpeed * 0.75f;                          // 0.021 rad/tick (75% speed for Race 5)
     static constexpr hb::math::Vec3 kCatapultLaunchLocalVel{0.0f, 14.0f, -8.0f};
     static constexpr float kLifterCycleSec = 7.0f;           // 1.5s bottom -> 2.0s rise -> 1.5s top -> 2.0s lower
     static constexpr float kLifterDefaultTravel = 150.0f;    // Rotator_ctor_sound (0x436920): default 0x96 = 150
@@ -266,6 +279,8 @@ public:
     [[nodiscard]] static hb::math::Vec3 fan_forward_dir(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 bonk_head_world_pos(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 speed_cylinder_boost_dir(const DynamicEntity& e);
+    [[nodiscard]] static float eval_mace_angle(float phase) noexcept;
+    [[nodiscard]] static hb::math::Vec3 mace_head_world_pos(const DynamicEntity& e);
     [[nodiscard]] static float eval_wavy_offset_y(float local_z,
                                                   float phase,
                                                   float min_z = -700.0f,

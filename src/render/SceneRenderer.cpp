@@ -580,7 +580,7 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world, std::string& 
         DrawBatch batch;
         batch.material = geom.material;
         batch.is_alpha_test = geom.flags.is_alpha_test;
-        if (geom.flags.no_render) {
+        if (geom.flags.is_hidden() || geom.material.diffuse.a <= 0.01f) {
             batch.bucket = PassBucket::Trigger;
         } else if (geom.flags.is_decal) {
             batch.bucket = PassBucket::Decal;
@@ -701,7 +701,7 @@ bool SceneRenderer::upload_meshworld_as_model(const hb::core::MeshWorld& world,
 
     constexpr GLsizei stride = static_cast<GLsizei>(sizeof(hb::core::MeshVertex));
     for (const auto& geom : world.geoms) {
-        if (geom.flags.no_render || geom.indices.empty()) {
+        if (geom.flags.is_hidden() || geom.material.diffuse.a <= 0.01f || geom.indices.empty()) {
             continue;
         }
 
