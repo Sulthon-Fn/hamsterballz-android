@@ -1621,11 +1621,13 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                     e.wobbly_min_tilt_z = 0.0f;
                     e.wobbly_max_tilt_z = 0.0f;
                     break;
-                case 3:  // Stepped X-aligned platform after red arrow: single-axis Z only (diag NW-SE)
+                case 3:  // Stepped L-shaped X-aligned platform after FLAG04/05: single-axis Z only,
+                         // exact -25.0 deg flush at g[25] sloped track lip (FLAG07/08) and ~0 deg flush at g[56] entry
                     e.wobbly_min_tilt_x = 0.0f;
                     e.wobbly_max_tilt_x = 0.0f;
-                    e.wobbly_min_tilt_z = -0.22f;
-                    e.wobbly_max_tilt_z = 0.10f;
+                    e.wobbly_min_tilt_z = -25.0f * hb::math::kDegToRad;
+                    e.wobbly_max_tilt_z = 0.02f;
+                    e.wobbly_torque_gain = kWobbly3TorqueGain;
                     break;
                 case 4:  // First block left of GO! arrow: single-axis X only (diag NE-SW)
                     e.wobbly_min_tilt_x = -0.262f;
@@ -3345,7 +3347,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             case DynamicEntityKind::Wobbly: {
-                if (ball_interactable && (ball.on_ground || std::abs(ball.velocity.y) < 1.5f)) {
+                if (ball_interactable && (ball.on_ground || std::abs(ball.velocity.y) < 2.5f)) {
                     const hb::math::Quat inv_q{
                         e.world_rot.w, -e.world_rot.x, -e.world_rot.y, -e.world_rot.z};
                     const hb::math::Vec3 local_p = inv_q.rotate(ball.position - e.position);
@@ -3365,11 +3367,13 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                             120.0f, std::max(std::abs(e.local_bounds_min.z), std::abs(e.local_bounds_max.z)));
                         const float norm_x = std::clamp(local_p.x / span_x, -1.0f, 1.0f);
                         const float norm_z = std::clamp(local_p.z / span_z, -1.0f, 1.0f);
+                        const float torque_gain =
+                            (e.wobbly_torque_gain > 0.0f) ? e.wobbly_torque_gain : kWobblyTorqueGain;
                         if (allow_x) {
-                            e.ang_vel_primary += kWobblyTorqueGain * norm_z;     // +Z lever tilts +Z edge down
+                            e.ang_vel_primary += torque_gain * norm_z;     // +Z lever tilts +Z edge down
                         }
                         if (allow_z) {
-                            e.ang_vel_secondary -= kWobblyTorqueGain * norm_x;   // +X lever tilts +X edge down
+                            e.ang_vel_secondary -= torque_gain * norm_x;   // +X lever tilts +X edge down
                         }
                         if (ball.on_ground) {
                             // Responsive downhill acceleration matching active wobbly tilt (don't fight uphill crossing)

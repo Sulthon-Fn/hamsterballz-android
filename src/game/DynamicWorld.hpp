@@ -126,6 +126,7 @@ struct DynamicEntity {
     float wobbly_max_tilt_x = 0.14f;
     float wobbly_min_tilt_z = -0.14f;
     float wobbly_max_tilt_z = 0.14f;
+    float wobbly_torque_gain = 0.0f;  // 0 = use kWobblyTorqueGain default
 
     hb::math::Vec3 local_floor_center{0.0f, 0.0f, 0.0f};
     hb::math::Vec3 local_bounds_min{-150.0f, -20.0f, -150.0f};
@@ -274,6 +275,7 @@ public:
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.960f;            // angular damping per tick
     static constexpr float kWobblyTorqueGain = 0.00034f;       // torque gain from player lever arm
+    static constexpr float kWobbly3TorqueGain = 0.00062f;      // stronger lever torque so WOBBLY3 reaches -25 deg from exit lane center
     static constexpr float kWobblyMaxTiltRad = 0.14f;          // default safe cap (~8.0 deg) for connecting '!' wobblies
     static constexpr float kWobblySlopeAccel = 0.065f;         // responsive downhill tilt acceleration on wobblies
     static constexpr float kWavyAmplitude = 26.0f;             // cloth wave crest amplitude (world units)

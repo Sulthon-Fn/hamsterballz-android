@@ -6500,6 +6500,256 @@ void test_race10_fallout_4s_permanent_hole() {
 #endif
 }
 
+void test_race11_wobbly3_l_seam_and_crossing() {
+    auto add_quad_tris = [](std::vector<hb::physics::CollisionTriangle>& tris,
+                            const hb::math::Vec3& a,
+                            const hb::math::Vec3& b,
+                            const hb::math::Vec3& c,
+                            const hb::math::Vec3& d) {
+        hb::physics::CollisionTriangle t0;
+        t0.v0 = a;
+        t0.v1 = c;
+        t0.v2 = b;
+        hb::physics::CollisionTriangle t1;
+        t1.v0 = a;
+        t1.v1 = d;
+        t1.v2 = c;
+        tris.push_back(t0);
+        tris.push_back(t1);
+    };
+
+    const hb::math::Vec3 w3_home{-55.9844f, -791.3948f, -1616.1133f};
+    const hb::math::Vec3 entry_lip{-280.9844f, -410.9430f, -1466.1130f};
+    const hb::math::Vec3 exit_lip_mid{277.7004f, -608.2007f, -1541.1130f};
+    const float target_tilt_z = -25.0f * hb::math::kDegToRad;
+
+    // 1. CI-safe synthetic verification of WOBBLY3 L-shaped deck -> 25 deg sloped track seam
+    {
+        hb::core::MeshWorld host;
+        host.ref_points.push_back(make_ref("WOBBLY3", w3_home.x, w3_home.y, w3_home.z, 25.0f, 0.0f, 0.0f));
+
+        std::vector<hb::physics::CollisionTriangle> static_tris;
+        // Entry pad g[56] flush with WOBBLY3 entry lip at 0 deg
+        add_quad_tris(static_tris,
+                      {-280.9844f, -410.9430f, -1466.1130f},
+                      {-130.9844f, -410.9430f, -1466.1130f},
+                      {-130.9844f, -410.9430f, -1350.0f},
+                      {-280.9844f, -410.9430f, -1350.0f});
+        // Sloped 25 deg exit track g[25]->g[23] starting at (277.7004, -608.2007, -1616.113..-1466.113)
+        const float slope_len = 250.0f;
+        const float slope_dx = slope_len * std::cos(25.0f * hb::math::kDegToRad);
+        const float slope_dy = -slope_len * std::sin(25.0f * hb::math::kDegToRad);
+        add_quad_tris(static_tris,
+                      {277.7004f, -608.2007f, -1616.1130f},
+                      {277.7004f + slope_dx, -608.2007f + slope_dy, -1616.1130f},
+                      {277.7004f + slope_dx, -608.2007f + slope_dy, -1466.1130f},
+                      {277.7004f, -608.2007f, -1466.1130f});
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_triangles(std::move(static_tris));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(host, "Level7");
+
+        // Actual Level7-Wobbly3 walkable deck geometry
+        auto w3_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> w3_tris;
+        add_quad_tris(w3_tris,
+                      {-225.0f, 380.4520f, -150.0f}, {-75.0f, 380.4520f, -150.0f},
+                      {-75.0f, 380.4520f, 150.0f}, {-225.0f, 380.4520f, 150.0f});
+        add_quad_tris(w3_tris,
+                      {-75.0f, 380.4520f, -150.0f}, {75.0f, 307.0515f, -150.0f},
+                      {75.0f, 307.0515f, 0.0f}, {-75.0f, 380.4520f, 0.0f});
+        add_quad_tris(w3_tris,
+                      {75.0f, 307.0515f, -150.0f}, {225.0f, 307.0515f, -150.0f},
+                      {225.0f, 307.0515f, 150.0f}, {75.0f, 307.0515f, 150.0f});
+        w3_cw->build_from_triangles(std::move(w3_tris));
+        dw.register_prefab_collider("Levels/Level7-Wobbly3.MESHWORLD", w3_cw);
+
+        EXPECT_TRUE(dw.size() == 1);
+        if (dw.size() != 1) return;
+        const auto& w3 = dw.entities()[0];
+        EXPECT_TRUE(w3.anim_angle == 0.0f && w3.anim_angle_secondary == 0.0f);
+        EXPECT_TRUE(std::abs(w3.wobbly_min_tilt_z - target_tilt_z) < 1e-4f);
+        EXPECT_TRUE(w3.wobbly_max_tilt_z <= 0.02f + 1e-5f);
+        EXPECT_TRUE(w3.wobbly_torque_gain > hb::game::DynamicWorld::kWobblyTorqueGain);
+
+        // (d) Entry seam flushness at 0 deg and cap when weighted on entry arm (X_local = -150)
+        const hb::math::Vec3 entry_w0 = w3.home_pos + hb::math::Vec3{-225.0f, 380.4520f, 150.0f};
+        EXPECT_TRUE(std::abs(entry_w0.x - entry_lip.x) <= 0.5f &&
+                    std::abs(entry_w0.y - entry_lip.y) <= 0.5f &&
+                    std::abs(entry_w0.z - entry_lip.z) <= 0.5f);
+
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, w3.home_pos + hb::math::Vec3{-150.0f, 380.4520f + 26.5f, 75.0f});
+        float max_pos_tilt = 0.0f;
+        for (int t = 0; t < 120; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            b.on_ground = true;
+            b.position = w3.home_pos + w3.world_rot.rotate({-150.0f, 380.4520f + 26.5f, 75.0f});
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            max_pos_tilt = std::max(max_pos_tilt, w3.anim_angle_secondary);
+        }
+        EXPECT_TRUE(w3.anim_angle == 0.0f);
+        EXPECT_TRUE(max_pos_tilt <= 0.02f + 1e-4f);
+        const hb::math::Vec3 entry_w_max =
+            w3.home_pos + w3.world_rot.rotate({-225.0f, 380.4520f, 150.0f});
+        EXPECT_TRUE(std::abs(entry_w_max.y - entry_lip.y) <= 5.0f);
+
+        // (a)+(b) Ball held at exit lane center (X_local=+150, Z_local=+75) drives WOBBLY3 to -25 deg in <= 120 ticks
+        dw.reset();
+        hb::physics::BallPhysics::reset(b, w3.home_pos + hb::math::Vec3{150.0f, 307.0515f + 26.5f, 75.0f});
+        int hit_tick = -1;
+        for (int t = 1; t <= 120; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            b.on_ground = true;
+            b.position = w3.home_pos + w3.world_rot.rotate({150.0f, 307.0515f + 26.5f, 75.0f});
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            EXPECT_TRUE(w3.anim_angle == 0.0f);
+            if (hit_tick < 0 && std::abs(w3.anim_angle_secondary - target_tilt_z) < 0.005f) {
+                hit_tick = t;
+            }
+        }
+        EXPECT_TRUE(hit_tick > 0 && hit_tick <= 120);
+        EXPECT_TRUE(std::abs(w3.anim_angle_secondary - target_tilt_z) < 0.005f);
+        const hb::math::Vec3 exit_w =
+            w3.home_pos + w3.world_rot.rotate({225.0f, 307.0515f, 75.0f});
+        EXPECT_TRUE(std::abs(exit_w.x - exit_lip_mid.x) <= 0.5f);
+        EXPECT_TRUE(std::abs(exit_w.y - exit_lip_mid.y) <= 0.5f);
+        EXPECT_TRUE(std::abs(exit_w.z - exit_lip_mid.z) <= 0.5f);
+
+        // (c) Ball rolls smoothly across the tilted seam onto the 25 deg sloped static track
+        hb::physics::BallPhysics::reset(
+            b, w3.home_pos + w3.world_rot.rotate({150.0f, 307.0515f + 26.5f, 75.0f}));
+        bool crossed = false;
+        for (int t = 0; t < 160; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(b, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            if (b.position.x > 340.0f && b.position.y > -670.0f && b.on_ground) {
+                crossed = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(crossed && !b.needs_respawn && !b.death_pending);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level7.MESHWORLD verification for WOBBLY3 entry (g[56]) and exit (g[25]/g[23])
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path level7_path = levels_dir / "Level7.MESHWORLD";
+        if (!fs::exists(level7_path)) {
+            return;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level7_path.string());
+        EXPECT_TRUE(wres.ok);
+        if (!wres.ok) return;
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level7");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        const hb::game::DynamicEntity* w3 = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Wobbly &&
+                e.primary_asset.find("Wobbly3") != std::string::npos) {
+                w3 = &e;
+                break;
+            }
+        }
+        EXPECT_TRUE(w3 != nullptr);
+        if (w3 == nullptr) return;
+
+        // Entry seam at 0 deg matches static g[56] within 0.5 u
+        const hb::math::Vec3 entry_w0 = w3->home_pos + hb::math::Vec3{-225.0f, 380.4520f, 150.0f};
+        EXPECT_TRUE(std::abs(entry_w0.x - entry_lip.x) <= 0.5f &&
+                    std::abs(entry_w0.y - entry_lip.y) <= 0.5f &&
+                    std::abs(entry_w0.z - entry_lip.z) <= 0.5f);
+
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+
+        // Roll ball from static g[56] in -Z onto WOBBLY3
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {-205.0f, -410.94f + 26.5f, -1410.0f});
+        bool boarded = false;
+        for (int t = 0; t < 180; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(b, {0.0f, 0.0f, -1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            if (b.position.z < -1520.0f && b.on_ground && !b.needs_respawn && !b.death_pending) {
+                boarded = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(boarded && !b.needs_respawn && !b.death_pending);
+
+        // Reset, weight exit lane center (X_local=+150, Z_local=+75) -> exact -25.0 deg flush at g[25]
+        dw.reset();
+        int hit_tick = -1;
+        for (int t = 1; t <= 120; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            b.on_ground = true;
+            b.position = w3->home_pos + w3->world_rot.rotate({150.0f, 307.0515f + 26.5f, 75.0f});
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            EXPECT_TRUE(w3->anim_angle == 0.0f);
+            if (hit_tick < 0 && w3->anim_angle_secondary <= target_tilt_z + 0.005f) {
+                hit_tick = t;
+            }
+        }
+        EXPECT_TRUE(hit_tick > 0 && hit_tick <= 120);
+        EXPECT_TRUE(w3->anim_angle_secondary <= target_tilt_z + 0.005f);
+        EXPECT_TRUE(w3->anim_angle_secondary >= target_tilt_z - 1e-4f);
+        const hb::math::Vec3 exit_w =
+            w3->home_pos + w3->world_rot.rotate({225.0f, 307.0515f, 75.0f});
+        EXPECT_TRUE(std::abs(exit_w.x - exit_lip_mid.x) <= 0.5f);
+        EXPECT_TRUE(std::abs(exit_w.y - exit_lip_mid.y) <= 0.5f);
+        EXPECT_TRUE(std::abs(exit_w.z - exit_lip_mid.z) <= 0.5f);
+
+        // Roll ball smoothly across the real WOBBLY3 -> g[25] -> g[23] seam
+        hb::physics::BallPhysics::reset(
+            b, w3->home_pos + w3->world_rot.rotate({150.0f, 307.0515f + 26.5f, 75.0f}));
+        bool crossed = false;
+        for (int t = 0; t < 200; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(b, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            if (b.position.x > 360.0f && b.position.y > -710.0f && b.on_ground &&
+                !b.death_pending && !b.needs_respawn) {
+                crossed = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(crossed && !b.death_pending && !b.needs_respawn);
+
+        // Full reset returns WOBBLY3 cleanly to 0 deg
+        dw.reset();
+        EXPECT_TRUE(w3->anim_angle == 0.0f && w3->anim_angle_secondary == 0.0f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -6541,6 +6791,7 @@ int main() {
     test_race8_cpb_respawn_outside_hammer_zone();
     test_race9_piston_lifter_and_pipe_exit_grow();
     test_race10_fallout_4s_permanent_hole();
+    test_race11_wobbly3_l_seam_and_crossing();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
