@@ -547,6 +547,9 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "E:SHRINK")) {
             return TriggerKind::Shrink;
         }
+        if (starts_with(upper, "E:GROWSOUND")) {
+            return TriggerKind::None;
+        }
         if (starts_with(upper, "E:GROW")) {
             return TriggerKind::Grow;
         }
@@ -725,6 +728,50 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
                     trigger_triangles_.push_back(tri);
                 }
             }
+        }
+    }
+
+    // Race 9 (Level6) orange pipe: place Grow triggers strictly OUTSIDE both exit mouths
+    // (derived from E:SAFESWITCH(B) / E:SAFESWITCH(C) pushed outward away from PIPERANDOM1 / PIPERANDOM2)
+    // so the ball stays shrunk throughout the pipe and only regrows after exiting.
+    const auto pr1 = find_ref_point("PIPERANDOM1");
+    const auto pr2 = find_ref_point("PIPERANDOM2");
+    if (pr1.has_value() && pr2.has_value()) {
+        const auto grow_exit_geom_idx = static_cast<uint32_t>(geom_names_.size());
+        geom_names_.push_back("E:GROW(PIPE_EXIT)");
+        std::vector<CollisionTriangle> grow_exits;
+        for (const auto& tri : trigger_triangles_) {
+            if (tri.trigger != TriggerKind::SafeSwitch) {
+                continue;
+            }
+            const hb::math::Vec3* src_rp = nullptr;
+            if (tri.param_tag == "(B") {
+                src_rp = &(*pr1);
+            } else if (tri.param_tag == "(C") {
+                src_rp = &(*pr2);
+            }
+            if (src_rp == nullptr) {
+                continue;
+            }
+            const hb::math::Vec3 centroid = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
+            const hb::math::Vec3 out_xz{centroid.x - src_rp->x, 0.0f, centroid.z - src_rp->z};
+            const float out_len = out_xz.length();
+            if (out_len < 1e-4f) {
+                continue;
+            }
+            const hb::math::Vec3 shift = out_xz * (28.0f / out_len);
+            CollisionTriangle gtri = tri;
+            gtri.v0 += shift;
+            gtri.v1 += shift;
+            gtri.v2 += shift;
+            gtri.bounds = hb::math::AABB::from_triangle(gtri.v0, gtri.v1, gtri.v2);
+            gtri.geom_index = grow_exit_geom_idx;
+            gtri.trigger = TriggerKind::Grow;
+            gtri.param_tag.clear();
+            grow_exits.push_back(std::move(gtri));
+        }
+        for (auto& gtri : grow_exits) {
+            trigger_triangles_.push_back(std::move(gtri));
         }
     }
 
@@ -932,6 +979,50 @@ void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangl
             }
         }
     }
+    // Race 9 (Level6) orange pipe: place Grow triggers strictly OUTSIDE both exit mouths
+    // (derived from E:SAFESWITCH(B) / E:SAFESWITCH(C) pushed outward away from PIPERANDOM1 / PIPERANDOM2)
+    // so the ball stays shrunk throughout the pipe and only regrows after exiting.
+    const auto pr1 = find_ref_point("PIPERANDOM1");
+    const auto pr2 = find_ref_point("PIPERANDOM2");
+    if (pr1.has_value() && pr2.has_value()) {
+        const auto grow_exit_geom_idx = static_cast<uint32_t>(geom_names_.size());
+        geom_names_.push_back("E:GROW(PIPE_EXIT)");
+        std::vector<CollisionTriangle> grow_exits;
+        for (const auto& tri : trigger_triangles_) {
+            if (tri.trigger != TriggerKind::SafeSwitch) {
+                continue;
+            }
+            const hb::math::Vec3* src_rp = nullptr;
+            if (tri.param_tag == "(B") {
+                src_rp = &(*pr1);
+            } else if (tri.param_tag == "(C") {
+                src_rp = &(*pr2);
+            }
+            if (src_rp == nullptr) {
+                continue;
+            }
+            const hb::math::Vec3 centroid = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
+            const hb::math::Vec3 out_xz{centroid.x - src_rp->x, 0.0f, centroid.z - src_rp->z};
+            const float out_len = out_xz.length();
+            if (out_len < 1e-4f) {
+                continue;
+            }
+            const hb::math::Vec3 shift = out_xz * (28.0f / out_len);
+            CollisionTriangle gtri = tri;
+            gtri.v0 += shift;
+            gtri.v1 += shift;
+            gtri.v2 += shift;
+            gtri.bounds = hb::math::AABB::from_triangle(gtri.v0, gtri.v1, gtri.v2);
+            gtri.geom_index = grow_exit_geom_idx;
+            gtri.trigger = TriggerKind::Grow;
+            gtri.param_tag.clear();
+            grow_exits.push_back(std::move(gtri));
+        }
+        for (auto& gtri : grow_exits) {
+            trigger_triangles_.push_back(std::move(gtri));
+        }
+    }
+
     rebuild_octree();
     min_valid_floor_y_ = world_bounds_.min.y;
     dead_border_y_ = world_bounds_.min.y - 450.0f;

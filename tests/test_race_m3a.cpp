@@ -2255,15 +2255,35 @@ void test_race9_shrunk_respawn_preservation() {
                     expect_true(!ball.is_stunned && ball.is_shrunk && ball.on_ground && !ball.needs_respawn,
                                 "Level6 shrunk ball stays grounded cleanly through stun recovery after respawn");
 
-                    // Pass through g[86] E:GROWSOUND at (-280, -1550, -2600)
+                    // Pass through g[86] E:GROWSOUND at orange pipe top (-280, -1550, -2600):
+                    // must remain SHRUNK (sound-only at entrance; grow moved to pipe exits).
                     ball.position = {-280.0f, -1550.0f, -2600.0f};
                     ball.prev_position = {-280.0f, -1535.0f, -2600.0f};
                     ball.velocity = {};
                     rc.step_fixed(ball, world, {}, 0.0f, nullptr);
-                    expect_true(!ball.is_shrunk &&
-                                    std::abs(ball.radius - kNormalR) < 1e-4f &&
-                                    std::abs(ball.max_speed - hb::physics::BallState::kDefaultMaxSpeed) < 1e-4f,
-                                "Level6 E:GROWSOUND restores normal ball size (radius=26)");
+                    expect_true(ball.is_shrunk &&
+                                    std::abs(ball.radius - kShrunkR) < 1e-4f &&
+                                    ball.safespot_filter == "(A",
+                                "Level6 E:GROWSOUND keeps ball shrunk and preserves CP (A) inside pipe");
+
+                    // Slide out of PIPERANDOM1 left exit mouth -> crosses E:SAFESWITCH(B) then E:GROW(PIPE_EXIT)
+                    if (const auto pr1 = world.find_ref_point("PIPERANDOM1")) {
+                        ball.position = *pr1;
+                        ball.prev_position = *pr1;
+                        ball.velocity = {0.0f, -1.0f, 0.0f};
+                        ball.on_ground = false;
+                        ball.air_peak_height = ball.position.y;
+                        ball.has_air_peak = true;
+                        ball.fall_distance = 0.0f;
+                        for (int t = 0; t < 100; ++t) {
+                            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+                        }
+                        expect_true(!ball.is_shrunk &&
+                                        std::abs(ball.radius - kNormalR) < 1e-4f &&
+                                        std::abs(ball.max_speed - hb::physics::BallState::kDefaultMaxSpeed) < 1e-4f &&
+                                        !ball.death_pending && !ball.needs_respawn,
+                                    "Level6 PIPERANDOM1 exit mouth restores normal ball size (radius=26) safely");
+                    }
 
                     // Re-shrink then full retry_race() -> normal at start
                     hb::physics::BallPhysics::shrink(ball);

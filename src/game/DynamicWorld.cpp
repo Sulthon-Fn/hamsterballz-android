@@ -827,6 +827,8 @@ void DynamicWorld::reset_ball_interactions() {
                 break;
             case DynamicEntityKind::Lifter:
                 e.phase = e.initial_phase;
+                e.sub_state = 0;
+                e.state_ticks = 0;
                 e.position = e.home_pos;
                 e.prev_position = e.home_pos;
                 e.velocity = {};
@@ -1446,10 +1448,16 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.phase = 0.0f;
             e.initial_phase = 0.0f;
             e.lifter_fast_drop = (stem_upper == "LEVELUP");
-            if (stem_upper == "LEVEL6" || stem_upper == "LEVELIMPOSSIBLE") {
+            if (stem_upper == "LEVEL6") {
+                // Race 9 (Odd Race) spring/piston platform: starts flush at top (rp.y = -1322.93),
+                // descends only when player lands on it, holds 3.0s at bottom, then returns to top.
                 e.primary_asset = "Levels/Level6-Lifter.MESHWORLD";
-                // Level6-Lifter top sits at local +6.25; drop home_pos.y so bottom is flush with lower floor (-1421.7)
-                // and top returns flush to upper ledge (-1317.0) at rp.y.
+                e.lifter_player_triggered = true;
+                e.param_home = kLevel6LifterTravel;
+                e.sub_state = 0;  // 0=IDLE_TOP, 1=DESCENDING, 2=HOLD_BOTTOM, 3=ASCENDING
+                e.state_ticks = 0;
+            } else if (stem_upper == "LEVELIMPOSSIBLE") {
+                e.primary_asset = "Levels/Level6-Lifter.MESHWORLD";
                 e.home_pos.y -= kLevel6LifterTravel;
                 e.position = e.home_pos;
                 e.prev_position = e.home_pos;
@@ -1930,10 +1938,62 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.scale = 0.14f + 0.14f * (0.5f + 0.5f * std::sin(e.phase * 3.2f));
             break;
         case DynamicEntityKind::Lifter: {
-            // Elevator cycle [home_pos.y, home_pos.y + travel]:
+            const float travel = (e.param_home > 1.0f) ? e.param_home : kLifterDefaultTravel;
+            if (e.lifter_player_triggered) {
+                // Race 9 player-triggered piston platform:
+                // 0=IDLE_TOP -> 1=DESCENDING (0.90s) -> 2=HOLD_BOTTOM (3.00s) -> 3=ASCENDING (1.00s) -> 0=IDLE_TOP.
+                switch (e.sub_state) {
+                    case 0:
+                        e.position.y = e.home_pos.y;
+                        break;
+                    case 1: {
+                        ++e.state_ticks;
+                        const float s = std::clamp(
+                            static_cast<float>(e.state_ticks) / static_cast<float>(kLevel6LifterDescendTicks),
+                            0.0f, 1.0f);
+                        const float u = s * s * (3.0f - 2.0f * s);
+                        e.position.y = e.home_pos.y - travel * u;
+                        if (e.state_ticks >= kLevel6LifterDescendTicks) {
+                            e.position.y = e.home_pos.y - travel;
+                            e.sub_state = 2;
+                            e.state_ticks = 0;
+                        }
+                        break;
+                    }
+                    case 2:
+                        e.position.y = e.home_pos.y - travel;
+                        ++e.state_ticks;
+                        if (e.state_ticks >= kLevel6LifterBottomHoldTicks) {
+                            e.sub_state = 3;
+                            e.state_ticks = 0;
+                        }
+                        break;
+                    case 3: {
+                        ++e.state_ticks;
+                        const float s = std::clamp(
+                            static_cast<float>(e.state_ticks) / static_cast<float>(kLevel6LifterAscendTicks),
+                            0.0f, 1.0f);
+                        const float u = s * s * (3.0f - 2.0f * s);
+                        e.position.y = (e.home_pos.y - travel) + travel * u;
+                        if (e.state_ticks >= kLevel6LifterAscendTicks) {
+                            e.position.y = e.home_pos.y;
+                            e.sub_state = 0;
+                            e.state_ticks = 0;
+                            e.cooldown_ticks = 20;  // brief 0.20s window to roll off before re-triggering
+                        }
+                        break;
+                    }
+                    default:
+                        e.position.y = e.home_pos.y;
+                        e.sub_state = 0;
+                        e.state_ticks = 0;
+                        break;
+                }
+                break;
+            }
+            // Oscillating elevator cycle [home_pos.y, home_pos.y + travel]:
             // [0.0..1.5s) dwell flush at bottom -> [1.5..3.5s) smooth rise ->
             // [3.5..5.0s) dwell flush at top -> [5.0..5.0+drop_dur) lower (50 ms on Race 6, 2.0 s default).
-            const float travel = (e.param_home > 1.0f) ? e.param_home : kLifterDefaultTravel;
             const float drop_dur = e.lifter_fast_drop ? kLevelUpLifterDropDurSec : kLifterDefaultDropDurSec;
             constexpr float t_rise_start = kLifterBottomHoldSec;
             constexpr float t_rise_end = kLifterBottomHoldSec + kLifterRiseDurSec;
@@ -3199,6 +3259,15 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             case DynamicEntityKind::Lifter: {
+                if (e.lifter_player_triggered && e.sub_state == 0 && e.cooldown_ticks == 0) {
+                    const float horiz = std::hypot(delta.x, delta.z);
+                    if (horiz <= 40.0f && delta.y >= -6.0f &&
+                        delta.y <= 6.25f + ball.radius + 14.0f && ball.on_ground) {
+                        e.sub_state = 1;
+                        e.state_ticks = 0;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "PlatformTick");
+                    }
+                }
                 // Only apply legacy proximity lift when no real mesh collider is attached.
                 if (prefab_colliders_.find(to_lower(e.primary_asset)) == prefab_colliders_.end()) {
                     const float horiz = std::hypot(delta.x, delta.z);

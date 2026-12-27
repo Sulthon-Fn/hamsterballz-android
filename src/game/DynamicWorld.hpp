@@ -140,6 +140,7 @@ struct DynamicEntity {
     bool flag_super = false;
     bool flag_slow = false;
     bool lifter_fast_drop = false;
+    bool lifter_player_triggered = false;
     bool is_walkable_collider = false;
     bool is_spinner_bridge = false;
     bool is_one_shot_drawbridge = false;
@@ -228,6 +229,9 @@ public:
         kLifterBottomHoldSec + kLifterRiseDurSec + kLifterTopHoldSec + kLevelUpLifterDropDurSec;  // 5.05 s Race 6
     static constexpr float kLifterDefaultTravel = 150.0f;    // Rotator_ctor_sound (0x436920): default 0x96 = 150
     static constexpr float kLevel6LifterTravel = 104.0f;     // Level6-Lifter lower floor (-1421.7) -> upper ledge (-1317.0)
+    static constexpr int32_t kLevel6LifterDescendTicks = 90;      // 0.90 s smooth descent on player landing
+    static constexpr int32_t kLevel6LifterBottomHoldTicks = 300;  // 3.00 s hold at bottom before returning up
+    static constexpr int32_t kLevel6LifterAscendTicks = 100;      // 1.00 s smooth ascent back to IDLE_TOP
     static constexpr float kSpeedCylinderLaunchSpeed = 26.5f;  // clears both LevelUp curved ramps cleanly
     static constexpr int32_t kSpeedCylinderChargeTicks = 300;  // 3.00 s pre-launch charging delay @ 100 Hz
     static constexpr int32_t kSpeedCylinderPostLaunchLockoutTicks = 50;  // 0.50 s anti-retrigger lockout after launch

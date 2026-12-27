@@ -1861,11 +1861,11 @@ void test_race6_lifter_and_speed_cylinder() {
         EXPECT_TRUE(!ball.death_pending && !ball.needs_respawn);
         EXPECT_TRUE(ball.on_ground && std::abs(ball.position.y - (-74.0f)) < 4.0f);
 
-        // Verify Level6 LIFTER (Race 9) keeps its original 7.0s cycle (2.0s drop, NOT 50 ms)
+        // Verify non-Race6/non-Race9 Level6-Lifter (LevelImpossible) keeps its original 7.0s cycle (2.0s drop, NOT 50 ms)
         hb::core::MeshWorld mw6;
         mw6.ref_points.push_back(make_ref("LIFTER", 0.0f, -1322.93f, 0.0f));
         hb::game::DynamicWorld dw6;
-        dw6.build_from_meshworld(mw6, "Level6");
+        dw6.build_from_meshworld(mw6, "LevelImpossible");
         EXPECT_TRUE(!dw6.entities()[0].lifter_fast_drop);
         const float l6_min_expected = -1322.93f - hb::game::DynamicWorld::kLevel6LifterTravel;
         EXPECT_TRUE(std::abs(dw6.entities()[0].position.y - l6_min_expected) < 1e-2f);
@@ -5937,6 +5937,249 @@ void test_race8_cpb_respawn_outside_hammer_zone() {
 #endif
 }
 
+void test_race9_piston_lifter_and_pipe_exit_grow() {
+    auto add_quad_geom = [](hb::core::MeshWorld& mw,
+                            const std::string& name,
+                            const hb::math::Vec3& a,
+                            const hb::math::Vec3& b,
+                            const hb::math::Vec3& c,
+                            const hb::math::Vec3& d,
+                            bool no_render) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        for (const auto& p : {a, b, c, d}) {
+            hb::core::MeshVertex v;
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            v.ny = 1.0f;
+            mw.vertices.push_back(v);
+        }
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.no_render = no_render;
+        g.indices = {base, base + 2, base + 1, base, base + 3, base + 2};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. CI-safe synthetic player-triggered piston platform (Level6)
+    {
+        auto deck_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        hb::physics::CollisionTriangle t0, t1;
+        t0.v0 = {-36.0f, 6.25f, -36.0f}; t0.v1 = {36.0f, 6.25f, 36.0f}; t0.v2 = {36.0f, 6.25f, -36.0f};
+        t1.v0 = {-36.0f, 6.25f, -36.0f}; t1.v1 = {-36.0f, 6.25f, 36.0f}; t1.v2 = {36.0f, 6.25f, 36.0f};
+        tris.push_back(t0);
+        tris.push_back(t1);
+        deck_cw->build_from_triangles(std::move(tris));
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("LIFTER", 0.0f, -100.0f, 0.0f));
+        hb::physics::CollisionWorld empty_cw;
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level6");
+        dw.register_prefab_collider("Levels/Level6-Lifter.MESHWORLD", deck_cw);
+
+        const auto& lifter = dw.entities()[0];
+        EXPECT_TRUE(lifter.lifter_player_triggered && lifter.sub_state == 0);
+        EXPECT_TRUE(std::abs(lifter.position.y - (-100.0f)) < 1e-3f);
+
+        // Stays stationary at top for 200 idle ticks when empty
+        for (int t = 0; t < 200; ++t) {
+            dw.step_idle();
+            EXPECT_TRUE(lifter.sub_state == 0 && std::abs(lifter.position.y - (-100.0f)) < 1e-3f);
+        }
+
+        // Player lands on top -> DESCENDING -> HOLD_BOTTOM (300 ticks / 3.0s) -> ASCENDING -> IDLE_TOP
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, -100.0f + 6.25f + 13.5f, 0.0f});
+        hb::physics::BallPhysics::shrink(ball);
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        bool saw_descend = false;
+        int hold_ticks = 0;
+        bool saw_ascend = false;
+        bool returned_top = false;
+        const float bottom_y = -100.0f - hb::game::DynamicWorld::kLevel6LifterTravel;
+
+        for (int t = 0; t < 600; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, empty_cw, bonus, nullptr);
+            if (lifter.sub_state == 1) saw_descend = true;
+            if (lifter.sub_state == 2) {
+                ++hold_ticks;
+                EXPECT_TRUE(std::abs(lifter.position.y - bottom_y) < 0.1f);
+            }
+            if (lifter.sub_state == 3) saw_ascend = true;
+            if (saw_ascend && lifter.sub_state == 0) {
+                returned_top = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_descend && saw_ascend && returned_top);
+        EXPECT_TRUE(hold_ticks == hb::game::DynamicWorld::kLevel6LifterBottomHoldTicks);
+        EXPECT_TRUE(std::abs(lifter.position.y - (-100.0f)) < 0.1f);
+        EXPECT_TRUE(!ball.death_pending && !ball.needs_respawn);
+
+        // Reset mid-descent immediately snaps back to IDLE_TOP (wait out 20-tick top roll-off window first)
+        for (int t = 0; t < 20; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        hb::physics::BallPhysics::reset(ball, {0.0f, -100.0f + 6.25f + 13.5f, 0.0f});
+        hb::physics::BallPhysics::shrink(ball);
+        ball.on_ground = true;
+        dw.step_interactions_post_physics(ball, empty_cw, bonus, nullptr);
+        EXPECT_TRUE(lifter.sub_state == 1);
+        dw.step_kinematics_pre_physics();
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(lifter.sub_state == 0 && lifter.state_ticks == 0 &&
+                    std::abs(lifter.position.y - (-100.0f)) < 1e-3f);
+    }
+
+    // 2. CI-safe synthetic orange pipe: E:GROWSOUND & E:PIPERANDOM keep shrunk, exit mouth grows safely
+    {
+        hb::core::MeshWorld mw;
+        add_quad_geom(mw, "LowerFloor",
+                      {-300.0f, -100.0f, -300.0f}, {300.0f, -100.0f, -300.0f},
+                      {300.0f, -100.0f, 300.0f}, {-300.0f, -100.0f, 300.0f}, false);
+        add_quad_geom(mw, "E:GROWSOUND",
+                      {-40.0f, 100.0f, -40.0f}, {40.0f, 100.0f, -40.0f},
+                      {40.0f, 100.0f, 40.0f}, {-40.0f, 100.0f, 40.0f}, true);
+        add_quad_geom(mw, "E:PIPERANDOM",
+                      {-40.0f, 40.0f, -40.0f}, {40.0f, 40.0f, -40.0f},
+                      {40.0f, 40.0f, 40.0f}, {-40.0f, 40.0f, 40.0f}, true);
+        add_quad_geom(mw, "E:SAFESWITCH(B)",
+                      {-100.0f, -100.0f, -40.0f}, {-100.0f, -50.0f, -40.0f},
+                      {-100.0f, -50.0f, 40.0f}, {-100.0f, -100.0f, 40.0f}, true);
+        add_quad_geom(mw, "E:SAFESWITCH(C)",
+                      {100.0f, -100.0f, -40.0f}, {100.0f, -50.0f, -40.0f},
+                      {100.0f, -50.0f, 40.0f}, {100.0f, -100.0f, 40.0f}, true);
+        mw.ref_points.push_back(make_ref("PIPERANDOM1", -60.0f, -75.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("PIPERANDOM2",  60.0f, -75.0f, 0.0f));
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {0.0f, 100.0f, 0.0f});
+        hb::physics::BallPhysics::shrink(b);
+        b.safespot_filter = "(A";
+        hb::physics::BallPhysics::step_fixed(b, cw, nullptr);
+        EXPECT_TRUE(b.is_shrunk && std::abs(b.radius - 13.0f) < 1e-4f);
+
+        // E:PIPERANDOM keeps ball shrunk while inside pipe
+        hb::physics::BallPhysics::reset(b, {0.0f, 40.0f, 0.0f});
+        hb::physics::BallPhysics::shrink(b);
+        hb::physics::BallPhysics::step_fixed(b, cw, nullptr);
+        EXPECT_TRUE(b.is_shrunk && std::abs(b.radius - 13.0f) < 1e-4f);
+
+        // Past exit mouth (-128, -87, 0): triggers synthesized E:GROW(PIPE_EXIT) and lifts safely to floor+26
+        hb::physics::BallPhysics::reset(b, {-128.0f, -87.0f, 0.0f});
+        hb::physics::BallPhysics::shrink(b);
+        b.on_ground = true;
+        hb::physics::BallPhysics::step_fixed(b, cw, nullptr);
+        EXPECT_TRUE(!b.is_shrunk && std::abs(b.radius - 26.0f) < 1e-4f);
+        EXPECT_TRUE(b.position.y >= -74.0f && !b.death_pending && !b.needs_respawn);
+    }
+
+#ifdef HAMSTERBALL_ASSETS_DIR
+    // 3. Real Level6.MESHWORLD (ODD RACE) verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path level6_path = levels_dir / "Level6.MESHWORLD";
+        if (!fs::exists(level6_path)) {
+            return;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level6_path.string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level6");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        const hb::game::DynamicEntity* lifter = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Lifter) {
+                lifter = &e;
+                break;
+            }
+        }
+        EXPECT_TRUE(lifter != nullptr && lifter->lifter_player_triggered && lifter->sub_state == 0);
+        const float top_y = lifter->home_pos.y;
+        const float bot_y = top_y - hb::game::DynamicWorld::kLevel6LifterTravel;
+        EXPECT_TRUE(std::abs(top_y - (-1322.93f)) < 0.2f);
+
+        // Stays still at top while empty
+        for (int t = 0; t < 200; ++t) {
+            dw.step_idle();
+            EXPECT_TRUE(lifter->sub_state == 0 && std::abs(lifter->position.y - top_y) < 1e-3f);
+        }
+
+        // Shrunk ball lands on piston platform -> descends, holds 300 ticks, ascends back to top
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {lifter->home_pos.x, top_y + 6.25f + 13.5f, lifter->home_pos.z});
+        hb::physics::BallPhysics::shrink(b);
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        int hold_ticks = 0;
+        bool saw_ascend = false;
+        bool returned_top = false;
+        for (int t = 0; t < 600; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            if (lifter->sub_state == 2) {
+                ++hold_ticks;
+                EXPECT_TRUE(std::abs(lifter->position.y - bot_y) < 0.1f);
+            }
+            if (lifter->sub_state == 3) saw_ascend = true;
+            if (saw_ascend && lifter->sub_state == 0) {
+                returned_top = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(hold_ticks == 300 && returned_top && std::abs(lifter->position.y - top_y) < 0.1f);
+        EXPECT_TRUE(!b.death_pending && !b.needs_respawn);
+
+        // Orange pipe entrance (E:GROWSOUND & E:PIPERANDOM) keeps ball shrunk & preserves CP (A)
+        hb::physics::BallPhysics::reset(b, {-280.0f, -1550.0f, -2600.0f});
+        hb::physics::BallPhysics::shrink(b);
+        b.safespot_filter = "(A";
+        b.last_valid_safespot_filter = "(A";
+        hb::physics::BallPhysics::step_fixed(b, cw, nullptr);
+        EXPECT_TRUE(b.is_shrunk && b.safespot_filter == "(A");
+
+        // Both orange pipe exits (PIPERANDOM1 left & PIPERANDOM2 right) grow ball cleanly after exiting
+        for (const char* rpname : {"PIPERANDOM1", "PIPERANDOM2"}) {
+            const auto pt = cw.find_ref_point(rpname);
+            EXPECT_TRUE(pt.has_value());
+            if (!pt.has_value()) continue;
+            hb::physics::BallPhysics::reset(b, *pt);
+            hb::physics::BallPhysics::shrink(b);
+            b.safespot_filter = "(A";
+            b.velocity = {0.0f, -1.0f, 0.0f};
+            bool grew_inside_nozzle = false;
+            for (int t = 0; t < 100; ++t) {
+                hb::physics::BallPhysics::step_fixed(b, cw, nullptr);
+                if (t == 0 && !b.is_shrunk) {
+                    grew_inside_nozzle = true;
+                }
+            }
+            EXPECT_TRUE(!grew_inside_nozzle);
+            EXPECT_TRUE(!b.is_shrunk && std::abs(b.radius - 26.0f) < 1e-4f);
+            EXPECT_TRUE(!b.death_pending && !b.needs_respawn && b.on_ground && b.position.y > -1860.0f);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -5976,6 +6219,7 @@ int main() {
     test_race14_cpa_breakbridge_and_bonk();
     test_race1_no_stray_pink_chomper_and_goal_passable();
     test_race8_cpb_respawn_outside_hammer_zone();
+    test_race9_piston_lifter_and_pipe_exit_grow();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

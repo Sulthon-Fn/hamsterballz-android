@@ -592,6 +592,10 @@ void BallPhysics::process_triggers(BallState& ball,
                 break;
 
             case TriggerKind::SafeSwitch:
+                // Keep mini-area CP (A) lock while shrunk inside the orange pipe entrance before exit.
+                if (ball.is_shrunk && ov.param_tag.empty() && ball.safespot_filter == "(A") {
+                    break;
+                }
                 // DispatchCollisionEvents (0x40C6FC L79-93): ONLY updates safespot_filter.
                 ball.safespot_filter = ov.param_tag;
                 if (auto sp = world.find_closest_safespot(
@@ -659,7 +663,39 @@ void BallPhysics::process_triggers(BallState& ball,
 
             case TriggerKind::Grow:
                 if (ball.is_shrunk) {
+                    const float old_r = ball.radius;
                     grow(ball);
+                    const hb::math::Vec3 up = ball.up_dir();
+                    const hb::math::Vec3 gdir = ball.gravity_dir();
+                    if (const auto floor_hit = world.raycast(
+                            ball.position + up * ball.radius, gdir, ball.radius * 3.0f, false)) {
+                        const float min_h = floor_hit->point.dot(up) + ball.radius + 0.5f;
+                        const float cur_h = ball.position.dot(up);
+                        if (cur_h < min_h) {
+                            ball.position += up * (min_h - cur_h);
+                        }
+                    } else if (ball.on_ground) {
+                        ball.position += up * (ball.radius - old_r);
+                    }
+                    const SweepHit depen = world.sweep_sphere(ball.position, {}, ball.radius);
+                    if (depen.hit && depen.penetration > 0.0f) {
+                        ball.position += depen.normal * (depen.penetration + 0.25f);
+                    }
+                    ball.prev_position = ball.position;
+                    ball.air_peak_height = ball.position.dot(up);
+                    ball.has_air_peak = true;
+                    ball.fall_distance = 0.0f;
+                    grant_dizzy_immunity(ball, 120);
+                    if (auto sp = world.find_closest_safespot(
+                            ball.position, ball.radius, ball.safespot_filter,
+                            static_cast<int32_t>(ball.gravity_plane))) {
+                        ball.last_valid_safespot = *sp;
+                        ball.has_last_valid_safespot = true;
+                        ball.last_valid_safespot_filter = ball.safespot_filter;
+                        ball.last_valid_gravity_plane = ball.gravity_plane;
+                        ball.last_valid_is_shrunk = false;
+                        ball.last_valid_safespot_radius = ball.radius;
+                    }
                 }
                 break;
 
@@ -682,9 +718,6 @@ void BallPhysics::process_triggers(BallState& ball,
             }
 
             case TriggerKind::PipeRandom: {
-                if (ball.is_shrunk) {
-                    grow(ball);
-                }
                 const char* target =
                     ((ball.tick_count & 1U) == 0U) ? "PIPERANDOM1" : "PIPERANDOM2";
                 if (const auto pt = world.find_ref_point(target)) {
