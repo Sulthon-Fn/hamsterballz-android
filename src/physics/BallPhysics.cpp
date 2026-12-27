@@ -178,6 +178,14 @@ void BallPhysics::grant_dizzy_immunity(BallState& ball, int32_t frames) {
     ball.dizzy_immunity_timer = std::max(ball.dizzy_immunity_timer, frames);
 }
 
+void BallPhysics::apply_temporary_slow(BallState& ball, int32_t duration_ticks, float factor) {
+    if (duration_ticks <= 0) {
+        return;
+    }
+    ball.slow_timer = std::max(ball.slow_timer, duration_ticks);
+    ball.slow_factor = std::min(ball.slow_factor, std::clamp(factor, 0.25f, 1.0f));
+}
+
 void BallPhysics::shrink(BallState& ball) {
     ball.is_shrunk = true;
     ball.radius = BallState::kShrunkRadius;
@@ -327,6 +335,8 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.ground_normal = ball.up_dir();
     ball.tarpit_timer = 0;
     ball.death_pending_ticks = 0;
+    ball.slow_timer = 0;
+    ball.slow_factor = 1.0f;
     ball.airborne_ticks = 0;
     ball.fall_distance = 0.0f;
 
@@ -853,6 +863,17 @@ void BallPhysics::step_fixed(BallState& ball,
     if (ball.shatter_fx_ticks > 0) {
         --ball.shatter_fx_ticks;
     }
+    float active_slow_mult = 1.0f;
+    if (ball.slow_timer > 0) {
+        const float blend = std::clamp(
+            static_cast<float>(ball.slow_timer) / static_cast<float>(BallState::kSawSlowRecoveryTicks),
+            0.0f, 1.0f);
+        active_slow_mult = 1.0f - (1.0f - ball.slow_factor) * blend;
+        --ball.slow_timer;
+        if (ball.slow_timer == 0) {
+            ball.slow_factor = 1.0f;
+        }
+    }
 
     // Sweat flashing ToggleTimer (period = 20 ticks, SPEC_M2.md §5.3)
     if (++ball.sweat_flash_counter >= 20) {
@@ -890,9 +911,9 @@ void BallPhysics::step_fixed(BallState& ball,
     // --- Phase 3: Add input velocity & clamp (Ball_AdvancePositionOrCollision Phase 2) ---
     if (input_vel.length_sq() > 0.0f) {
         const float old_speed = ball.velocity.length();
-        const hb::math::Vec3 effective_input = input_vel * BallState::kInputDriveGain;
+        const hb::math::Vec3 effective_input = input_vel * (BallState::kInputDriveGain * active_slow_mult);
         // Horizontal driving speed soft-cap respects ball.max_speed (5.0 normal, 2.5 shrunk).
-        const float effective_max = ball.max_speed;
+        const float effective_max = ball.max_speed * active_slow_mult;
         const hb::math::Vec3 horiz_before = ball.velocity - up * ball.velocity.dot(up);
         const hb::math::Vec3 horiz_input = effective_input - up * effective_input.dot(up);
         const hb::math::Vec3 horiz_after = horiz_before + horiz_input;
@@ -926,6 +947,16 @@ void BallPhysics::step_fixed(BallState& ball,
         ball.velocity = v_tan * tan_damp + v_norm * air_damping;
     } else {
         ball.velocity *= air_damping;
+    }
+    if (active_slow_mult < 0.999f) {
+        const hb::math::Vec3 v_norm = up * ball.velocity.dot(up);
+        const hb::math::Vec3 v_horiz = ball.velocity - v_norm;
+        const float h_speed = v_horiz.length();
+        const float slow_cap = ball.max_speed * active_slow_mult;
+        if (h_speed > slow_cap && h_speed > 1e-6f) {
+            const float damped_speed = std::max(slow_cap, h_speed * 0.93f);
+            ball.velocity = v_horiz * (damped_speed / h_speed) + v_norm;
+        }
     }
 
     // --- Phase 5: Apply dynamic gravity before swept move (Ball_Update L771-888) ---

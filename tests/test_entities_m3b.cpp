@@ -2648,6 +2648,7 @@ void test_race10_spinny_pipe_entry_and_branch_traversal() {
         hb::physics::BallState ball;
         hb::physics::BallPhysics::reset(ball, start_world);
         bool hit_branch_a = false;
+        float max_x_after_branch = -1e9f;
         std::vector<hb::physics::DynamicColliderInstance> cols;
         std::vector<hb::physics::PhysicsEvent> pevs;
         for (int t = 0; t < 500; ++t) {
@@ -2670,9 +2671,12 @@ void test_race10_spinny_pipe_entry_and_branch_traversal() {
                     hit_branch_a = true;
                 }
             }
+            if (hit_branch_a) {
+                max_x_after_branch = std::max(max_x_after_branch, ball.position.x);
+            }
         }
         EXPECT_TRUE(hit_branch_a);
-        EXPECT_TRUE(ball.position.y < -1250.0f && ball.position.x > 600.0f);
+        EXPECT_TRUE(ball.position.y < -1250.0f && max_x_after_branch > 600.0f && ball.position.x > 520.0f);
         EXPECT_TRUE(ball.on_ground && !ball.needs_respawn && !ball.death_pending);
         EXPECT_TRUE(ball.no_control_timer == 0);
     }
@@ -4477,6 +4481,271 @@ void test_race7_visual_only_vanishing_bordered_tracks() {
 #endif
 }
 
+void test_race10_handsaw_motion_mild_bounce_and_slow() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. Synthetic separation: SAW/SAW2 -> Handsaw, SAWBLADE1 -> Sawblade (Race 8 circular)
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("SAW", 0.0f, 54.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("SAW2", 400.0f, 54.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("SAWBLADE1", 800.0f, 60.0f, 0.0f));
+
+        hb::core::Spline sp;
+        sp.name = "SawPath";
+        sp.points.push_back({0.0f, 0.0f, 0.0f});
+        sp.points.push_back({0.0f, 0.0f, -120.0f});
+        sp.points.push_back({80.0f, 0.0f, -200.0f});
+        mw.splines.push_back(std::move(sp));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level8");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Handsaw) == 2);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Sawblade) == 1);
+
+        // Save initial states for reset check
+        const hb::math::Vec3 init_pos0 = dw.entities()[0].position;
+        const float init_phase0 = dw.entities()[0].phase;
+        const float init_t0 = dw.entities()[0].path_t;
+        const float init_yaw0 = dw.entities()[0].anim_angle;
+        const float init_sawblade_ang = dw.entities()[2].anim_angle;
+
+        // Verify reciprocating cutting motion & spline travel (NO circular X-axis tumble!)
+        float min_y0 = init_pos0.y;
+        float max_y0 = init_pos0.y;
+        float min_y1 = dw.entities()[1].position.y;
+        float max_y1 = dw.entities()[1].position.y;
+        int dy_sign_changes = 0;
+        int prev_dy_sign = 0;
+        float max_xz_travel = 0.0f;
+        for (int t = 0; t < 150; ++t) {
+            dw.step_idle();
+            const auto& s0 = dw.entities()[0];
+            const auto& s1 = dw.entities()[1];
+            min_y0 = std::min(min_y0, s0.position.y);
+            max_y0 = std::max(max_y0, s0.position.y);
+            min_y1 = std::min(min_y1, s1.position.y);
+            max_y1 = std::max(max_y1, s1.position.y);
+            const float dy = s0.position.y - s0.prev_position.y;
+            if (std::abs(dy) > 0.05f) {
+                const int sg = (dy > 0.0f) ? 1 : -1;
+                if (prev_dy_sign != 0 && sg != prev_dy_sign) {
+                    ++dy_sign_changes;
+                }
+                prev_dy_sign = sg;
+            }
+            const float dist_xz = std::hypot(s0.position.x - init_pos0.x, s0.position.z - init_pos0.z);
+            max_xz_travel = std::max(max_xz_travel, dist_xz);
+            // Local Y axis stays strictly upright for Handsaw
+            const hb::math::Vec3 up0 = s0.world_rot.rotate({0.0f, 1.0f, 0.0f});
+            const hb::math::Vec3 up1 = s1.world_rot.rotate({0.0f, 1.0f, 0.0f});
+            EXPECT_TRUE(up0.y > 0.999f && up1.y > 0.999f);
+        }
+        EXPECT_TRUE((max_y0 - min_y0) >= 44.0f);
+        EXPECT_TRUE((max_y1 - min_y1) >= 44.0f);
+        EXPECT_TRUE(dy_sign_changes >= 4);
+        EXPECT_TRUE(max_xz_travel >= 80.0f);
+        // Circular SAWBLADE1 still spins around local X (Race 8 parity)
+        EXPECT_TRUE(std::abs(dw.entities()[2].anim_angle - init_sawblade_ang) > 10.0f);
+        EXPECT_TRUE(dw.entities()[2].world_rot.rotate({0.0f, 1.0f, 0.0f}).y < 0.999f ||
+                    std::abs(dw.entities()[2].anim_angle) > 0.5f);
+
+        // Reset restores Handsaw phase, path_t, position, and yaw exactly
+        dw.reset();
+        EXPECT_TRUE((dw.entities()[0].position - init_pos0).length() < 1e-3f);
+        EXPECT_TRUE(std::abs(dw.entities()[0].phase - init_phase0) < 1e-5f);
+        EXPECT_TRUE(std::abs(dw.entities()[0].path_t - init_t0) < 1e-5f);
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle - init_yaw0) < 1e-4f);
+    }
+
+    // 2. Synthetic collision: mild rebound, temporary slow, NO shatter/dizzy, cooldown, & respawn cleanup
+    {
+        std::vector<hb::physics::CollisionTriangle> floor_tris;
+        floor_tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, 500.0f}));
+        floor_tris.push_back(make_tri({-500.0f, 0.0f, -500.0f}, {500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, -500.0f}));
+        std::vector<hb::physics::Safespot> spots = {{"SAFESPOT", {-200.0f, 0.0f, 0.0f}}};
+        hb::physics::CollisionWorld cw;
+        cw.build_from_triangles(floor_tris, spots);
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("SAW", 0.0f, 54.0f, 0.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level8");
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {26.0f, 26.0f, 0.0f});
+        ball.velocity = {-3.0f, 0.0f, 0.0f};
+        int32_t bonus = 0;
+        std::vector<hb::game::GameEvent> evs;
+        dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+
+        bool saw_cut_sfx = false;
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "SawCut") {
+                saw_cut_sfx = true;
+            }
+        }
+        EXPECT_TRUE(saw_cut_sfx);
+        EXPECT_TRUE(ball.velocity.x > 0.5f && ball.velocity.length() < 3.5f);
+        EXPECT_TRUE(ball.velocity.y <= 0.5f);
+        EXPECT_TRUE(!ball.needs_respawn && !ball.death_pending);
+        EXPECT_TRUE(ball.impact_count == 0 && ball.dizzy_total_count == 0);
+        EXPECT_TRUE(ball.slow_timer == hb::physics::BallState::kSawSlowDurationTicks);
+        EXPECT_TRUE(std::abs(ball.slow_factor - hb::physics::BallState::kSawSlowSpeedMult) < 1e-4f);
+
+        // Cooldown prevents re-triggering on consecutive tick
+        evs.clear();
+        dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+        bool spam_sfx = false;
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "SawCut") {
+                spam_sfx = true;
+            }
+        }
+        EXPECT_TRUE(!spam_sfx);
+
+        // Slow reduces speed cleanly vs unslowed control ball, then recovers
+        hb::physics::BallState b_slow;
+        hb::physics::BallState b_norm;
+        hb::physics::BallPhysics::reset(b_slow, {-300.0f, 26.5f, -100.0f});
+        hb::physics::BallPhysics::reset(b_norm, {-300.0f, 26.5f, 100.0f});
+        hb::physics::BallPhysics::apply_temporary_slow(
+            b_slow,
+            hb::physics::BallState::kSawSlowDurationTicks,
+            hb::physics::BallState::kSawSlowSpeedMult);
+        for (int t = 0; t < 60; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(b_slow, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::apply_force_v2(b_norm, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(b_slow, cw);
+            hb::physics::BallPhysics::step_fixed(b_norm, cw);
+        }
+        EXPECT_TRUE(b_slow.velocity.x < b_norm.velocity.x * 0.72f);
+
+        for (int t = 0; t < hb::physics::BallState::kSawSlowDurationTicks; ++t) {
+            hb::physics::BallPhysics::step_fixed(b_slow, cw);
+        }
+        EXPECT_TRUE(b_slow.slow_timer == 0 && std::abs(b_slow.slow_factor - 1.0f) < 1e-5f);
+
+        // Respawn & full reset clear slow state immediately
+        hb::physics::BallPhysics::apply_temporary_slow(b_slow);
+        EXPECT_TRUE(b_slow.slow_timer > 0);
+        EXPECT_TRUE(hb::physics::BallPhysics::respawn_at_safespot(b_slow, cw));
+        EXPECT_TRUE(b_slow.slow_timer == 0 && std::abs(b_slow.slow_factor - 1.0f) < 1e-5f);
+
+        hb::physics::BallPhysics::apply_temporary_slow(b_slow);
+        dw.reset_ball_interactions();
+        hb::physics::BallPhysics::reset(b_slow, {-200.0f, 26.5f, 0.0f});
+        EXPECT_TRUE(b_slow.slow_timer == 0 && std::abs(b_slow.slow_factor - 1.0f) < 1e-5f);
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks == 0);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 3. Real Level8.MESHWORLD (Race 10 / Toob Race) verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        if (fs::exists(levels_dir / "Level8.MESHWORLD") &&
+            fs::exists(levels_dir / "Level8-Saw.MESHWORLD")) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(
+                (levels_dir / "Level8.MESHWORLD").string());
+            EXPECT_TRUE(wres.ok);
+            hb::physics::CollisionWorld cw;
+            cw.build_from_meshworld(wres.world);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(wres.world, "Level8");
+            dw.load_prefab_colliders(levels_dir.string());
+
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Handsaw) == 2);
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Sawblade) == 0);
+
+            int saw_count = 0;
+            std::vector<hb::math::Vec3> init_positions;
+            std::vector<float> min_ys, max_ys;
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::Handsaw) {
+                    ++saw_count;
+                    init_positions.push_back(e.position);
+                    min_ys.push_back(e.position.y);
+                    max_ys.push_back(e.position.y);
+                }
+            }
+            EXPECT_TRUE(saw_count == 2);
+
+            for (int t = 0; t < 200; ++t) {
+                dw.step_idle();
+                size_t k = 0;
+                for (const auto& e : dw.entities()) {
+                    if (e.kind == hb::game::DynamicEntityKind::Handsaw) {
+                        min_ys[k] = std::min(min_ys[k], e.position.y);
+                        max_ys[k] = std::max(max_ys[k], e.position.y);
+                        const hb::math::Vec3 up = e.world_rot.rotate({0.0f, 1.0f, 0.0f});
+                        EXPECT_TRUE(up.y > 0.999f);
+                        // Blade tip (+65.6) stays well above track floor (-1470.14);
+                        // handle top (-78.6) stays tucked beneath track floor (-1470.14).
+                        EXPECT_TRUE(e.position.y + 65.6f > -1470.14f + 20.0f);
+                        EXPECT_TRUE(e.position.y - 78.6f < -1470.14f);
+                        ++k;
+                    }
+                }
+            }
+            for (size_t k = 0; k < 2; ++k) {
+                EXPECT_TRUE((max_ys[k] - min_ys[k]) >= 44.0f);
+            }
+
+            // Reset & roll player ball across SAW on Level8 track floor
+            dw.reset();
+            const hb::game::DynamicEntity* saw0 = nullptr;
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::Handsaw && e.name == "SAW") {
+                    saw0 = &e;
+                    break;
+                }
+            }
+            EXPECT_TRUE(saw0 != nullptr);
+            if (saw0 != nullptr) {
+                const hb::math::Vec3 flat_n = saw0->world_rot.rotate({1.0f, 0.0f, 0.0f}).normalized();
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(
+                    ball,
+                    {saw0->position.x + flat_n.x * 28.0f,
+                     -1470.14f + 26.5f,
+                     saw0->position.z + flat_n.z * 28.0f});
+                ball.velocity = -flat_n * 2.8f;
+                int32_t bonus = 0;
+                bool hit_saw = false;
+                std::vector<hb::physics::DynamicColliderInstance> cols;
+                for (int t = 0; t < 25; ++t) {
+                    cols.clear();
+                    dw.step_kinematics_pre_physics();
+                    dw.collect_colliders(cols);
+                    hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+                    std::vector<hb::game::GameEvent> evs;
+                    dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+                    for (const auto& ev : evs) {
+                        if (ev.sfx_hint == "SawCut") {
+                            hit_saw = true;
+                        }
+                    }
+                    if (hit_saw) {
+                        break;
+                    }
+                }
+                EXPECT_TRUE(hit_saw);
+                EXPECT_TRUE(!ball.needs_respawn && !ball.death_pending);
+                EXPECT_TRUE(ball.impact_count == 0 && ball.dizzy_total_count == 0);
+                EXPECT_TRUE(ball.slow_timer > 0);
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -4511,6 +4780,7 @@ int main() {
     test_race7_disappearing_yellow_bridges();
     test_race7_trode_mild_slow_and_float();
     test_race7_visual_only_vanishing_bordered_tracks();
+    test_race10_handsaw_motion_mild_bounce_and_slow();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

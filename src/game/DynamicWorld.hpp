@@ -35,6 +35,7 @@ enum class DynamicEntityKind : uint8_t {
     TimeButton,
     Fan,
     Sawblade,
+    Handsaw,
     Bonk,
     Bell,
     Judge,
@@ -114,6 +115,7 @@ struct DynamicEntity {
     float initial_phase = 0.0f;
     float anim_angle = 0.0f;
     float prev_anim_angle = 0.0f;
+    float initial_anim_angle = 0.0f;
     float anim_angle_secondary = 0.0f;
     float prev_anim_angle_secondary = 0.0f;
     float ang_vel_primary = 0.0f;
@@ -173,6 +175,7 @@ struct DynamicEntity {
     std::vector<hb::math::Vec3> path_points;
     size_t path_index = 0;
     float path_t = 0.0f;
+    float initial_path_t = 0.0f;
     float path_dir = 1.0f;
 };
 
@@ -231,6 +234,14 @@ public:
     static constexpr float kSplitBridgeDropGravity = 0.18f;    // units/tick^2 downward fall acceleration
     static constexpr float kSplitBridgeMaxDropDepth = 2500.0f; // hide fallen half after dropping far below track
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
+    // Race 10 (Level8 / Toob): reciprocating handsaws (SAW on SawPath, SAW2 on SmallSawPath)
+    static constexpr float kHandsawStrokeAmp = 24.0f;            // +/-24u vertical reciprocating cut stroke along local Y
+    static constexpr float kHandsawStrokeCenterOffsetY = -4.0f; // keeps handle tucked under floor while blade cuts across track
+    static constexpr float kHandsawStrokeFreq = 22.0f;           // rad/s (~3.5 Hz crisp wood-sawing strokes)
+    static constexpr float kHandsawPathSpeed = 1.10f;            // units/tick along SawPath (open arc ping-pong)
+    static constexpr float kHandsawSmallPathSpeed = 1.00f;       // units/tick along SmallSawPath (closed circle loop)
+    static constexpr float kHandsawMildBounceSpeed = 1.85f;      // gentle horizontal rebound away from blade normal (no dizzy/shatter)
+    static constexpr int32_t kHandsawHitCooldownTicks = 35;      // 0.35 s hit & SFX cooldown @ 100 Hz
     static constexpr float kImpossibleLooperAngularSpeed = 0.0065f;  // rad/tick @ 100 Hz (0.65 rad/s, ~37.2 deg/s; rim v_tan ~0.90 u/tick)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.960f;            // angular damping per tick

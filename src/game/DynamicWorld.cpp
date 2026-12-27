@@ -158,6 +158,7 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
         case DynamicEntityKind::SecretUnlock:
         case DynamicEntityKind::Gluebie:
         case DynamicEntityKind::Trode:
+        case DynamicEntityKind::Handsaw:
             return hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, angle1);
         default:
             return hb::math::Quat::identity();
@@ -196,6 +197,7 @@ bool is_walkable_meshworld_kind(DynamicEntityKind kind) noexcept {
         case DynamicEntityKind::Windmill:
         case DynamicEntityKind::Pendulum:
         case DynamicEntityKind::Sawblade:
+        case DynamicEntityKind::Handsaw:
             return true;
         default:
             return false;
@@ -296,6 +298,81 @@ std::optional<float> find_static_floor_y_in_meshworld(const hb::core::MeshWorld&
         }
     }
     return found ? std::optional<float>(best_y) : std::nullopt;
+}
+
+float wrap_angle_delta(float d) {
+    while (d > hb::math::kPi) {
+        d -= 2.0f * hb::math::kPi;
+    }
+    while (d < -hb::math::kPi) {
+        d += 2.0f * hb::math::kPi;
+    }
+    return d;
+}
+
+float compute_handsaw_spline_length(const std::vector<hb::math::Vec3>& pts, bool closed) {
+    if (pts.size() < 2) {
+        return 0.0f;
+    }
+    float total = 0.0f;
+    for (size_t i = 0; i + 1 < pts.size(); ++i) {
+        total += (pts[i + 1] - pts[i]).length();
+    }
+    if (closed) {
+        total += (pts.front() - pts.back()).length();
+    }
+    return total;
+}
+
+void sample_handsaw_spline(const std::vector<hb::math::Vec3>& pts,
+                           bool closed,
+                           float path_t,
+                           hb::math::Vec3& out_pos,
+                           hb::math::Vec3& out_tan,
+                           float& out_total_len) {
+    out_total_len = compute_handsaw_spline_length(pts, closed);
+    if (pts.empty()) {
+        out_pos = {};
+        out_tan = {0.0f, 0.0f, -1.0f};
+        return;
+    }
+    if (pts.size() == 1 || out_total_len <= 1e-4f) {
+        out_pos = pts.front();
+        out_tan = {0.0f, 0.0f, -1.0f};
+        return;
+    }
+
+    float t_clamped = path_t;
+    if (closed) {
+        t_clamped = std::fmod(t_clamped, 1.0f);
+        if (t_clamped < 0.0f) {
+            t_clamped += 1.0f;
+        }
+    } else {
+        t_clamped = std::clamp(t_clamped, 0.0f, 1.0f);
+    }
+
+    const float target_s = t_clamped * out_total_len;
+    const size_t seg_count = closed ? pts.size() : (pts.size() - 1);
+    float accum = 0.0f;
+    for (size_t i = 0; i < seg_count; ++i) {
+        const hb::math::Vec3& a = pts[i];
+        const hb::math::Vec3& b = pts[(i + 1) % pts.size()];
+        const hb::math::Vec3 d = b - a;
+        const float seg_len = d.length();
+        if (seg_len > 1e-5f && (accum + seg_len >= target_s || i + 1 == seg_count)) {
+            const float u = std::clamp((target_s - accum) / seg_len, 0.0f, 1.0f);
+            out_pos = hb::math::Vec3::lerp(a, b, u);
+            hb::math::Vec3 tan_xz{d.x, 0.0f, d.z};
+            out_tan = (tan_xz.length_sq() > 1e-6f)
+                ? tan_xz.normalized()
+                : hb::math::Vec3{0.0f, 0.0f, -1.0f};
+            return;
+        }
+        accum += seg_len;
+    }
+    out_pos = pts.back();
+    out_tan = {0.0f, 0.0f, -1.0f};
 }
 
 void push_event(std::vector<GameEvent>* out_events,
@@ -701,6 +778,32 @@ void DynamicWorld::reset_ball_interactions() {
             case DynamicEntityKind::Windmill:
                 e.cooldown_ticks = 0;
                 break;
+            case DynamicEntityKind::Handsaw: {
+                e.phase = e.initial_phase;
+                e.prev_phase = e.initial_phase;
+                e.cooldown_ticks = 0;
+                e.path_t = e.initial_path_t;
+                e.path_dir = 1.0f;
+                e.anim_angle = e.initial_anim_angle;
+                e.prev_anim_angle = e.initial_anim_angle;
+                const float stroke =
+                    kHandsawStrokeCenterOffsetY + std::sin(e.phase * kHandsawStrokeFreq) * kHandsawStrokeAmp;
+                if (e.path_points.size() >= 2) {
+                    hb::math::Vec3 sp{};
+                    hb::math::Vec3 tan{};
+                    float total_len = 0.0f;
+                    sample_handsaw_spline(e.path_points, e.flag_up, e.path_t, sp, tan, total_len);
+                    e.position = {sp.x, sp.y + e.param_home + stroke, sp.z};
+                } else {
+                    const hb::math::Vec3 blade_axis = base_rotation_quat(e.base_rot_rad).rotate({0.0f, 1.0f, 0.0f});
+                    e.position = e.home_pos + blade_axis * stroke;
+                }
+                e.prev_position = e.position;
+                e.velocity = {};
+                e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                break;
+            }
             case DynamicEntityKind::Bonk:
                 e.position = e.home_pos;
                 e.prev_position = e.home_pos;
@@ -1327,12 +1430,65 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.flag_slow = contains(upper_name, "SLOW");
             e.flag_super = contains(upper_name, "SUPER");
             e.flag_up = contains(upper_name, "UP");
-        } else if (starts_with(match_name, "SAWBLADE") || starts_with(match_name, "SAW")) {
+        } else if (starts_with(match_name, "SAWBLADE")) {
             e.kind = DynamicEntityKind::Sawblade;
-            e.primary_asset = (stem_upper == "LEVEL8")
-                                  ? "Levels/Level8-Saw.MESHWORLD"
-                                  : "Meshes/Sawblade.MESH";
+            e.primary_asset = "Meshes/Sawblade.MESH";
             e.radius = 72.0f;
+        } else if (starts_with(match_name, "SAW") || starts_with(match_name, "HANDSAW")) {
+            e.kind = DynamicEntityKind::Handsaw;
+            e.primary_asset = "Levels/Level8-Saw.MESHWORLD";
+            e.radius = 40.0f;
+            const bool is_saw2 = starts_with(match_name, "SAW2");
+            e.path_points = find_spline_points(world, is_saw2 ? "SMALLSAWPATH" : "SAWPATH");
+            e.initial_phase = is_saw2 ? 0.14f : 0.0f;
+            e.phase = e.initial_phase;
+            e.prev_phase = e.initial_phase;
+            e.param_speed = is_saw2 ? kHandsawSmallPathSpeed : kHandsawPathSpeed;
+            const float stroke =
+                kHandsawStrokeCenterOffsetY + std::sin(e.phase * kHandsawStrokeFreq) * kHandsawStrokeAmp;
+            if (e.path_points.size() >= 2) {
+                e.flag_up = (e.path_points.size() >= 3 &&
+                             (e.path_points.front() - e.path_points.back()).length() < 30.0f);
+                size_t closest_idx = 0;
+                float best_d2 = 1e30f;
+                for (size_t pi = 0; pi < e.path_points.size(); ++pi) {
+                    const float dx = e.path_points[pi].x - rp.position.x;
+                    const float dz = e.path_points[pi].z - rp.position.z;
+                    const float d2 = dx * dx + dz * dz;
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        closest_idx = pi;
+                    }
+                }
+                const float total_len = compute_handsaw_spline_length(e.path_points, e.flag_up);
+                float accum = 0.0f;
+                for (size_t pi = 0; pi < closest_idx; ++pi) {
+                    accum += (e.path_points[pi + 1] - e.path_points[pi]).length();
+                }
+                e.initial_path_t = (total_len > 1e-4f) ? (accum / total_len) : 0.0f;
+                e.path_t = e.initial_path_t;
+                e.path_dir = 1.0f;
+                e.param_home = rp.position.y - e.path_points[closest_idx].y;
+                e.base_rot_rad = {0.0f, 0.0f, 0.0f};
+                hb::math::Vec3 sp{};
+                hb::math::Vec3 tan{};
+                float out_len = 0.0f;
+                sample_handsaw_spline(e.path_points, e.flag_up, e.path_t, sp, tan, out_len);
+                const float yaw = std::atan2(-tan.x, -tan.z);
+                e.initial_anim_angle = yaw;
+                e.anim_angle = yaw;
+                e.prev_anim_angle = yaw;
+                e.position = {sp.x, sp.y + e.param_home + stroke, sp.z};
+                e.prev_position = e.position;
+            } else {
+                e.initial_path_t = 0.0f;
+                e.initial_anim_angle = 0.0f;
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                const hb::math::Vec3 blade_axis = base_rotation_quat(e.base_rot_rad).rotate({0.0f, 1.0f, 0.0f});
+                e.position = e.home_pos + blade_axis * stroke;
+                e.prev_position = e.position;
+            }
         } else if (starts_with(match_name, "BONK")) {
             e.kind = DynamicEntityKind::Bonk;
             e.primary_asset = "Levels/Level5-Bonk.MESHWORLD";
@@ -1743,6 +1899,43 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::Sawblade:
             e.anim_angle += 0.18f * e.direction_sign;
             break;
+        case DynamicEntityKind::Handsaw: {
+            const float stroke =
+                kHandsawStrokeCenterOffsetY + std::sin(e.phase * kHandsawStrokeFreq) * kHandsawStrokeAmp;
+            if (e.path_points.size() >= 2) {
+                const float total_len = compute_handsaw_spline_length(e.path_points, e.flag_up);
+                if (total_len > 1e-4f) {
+                    const float step_t = e.param_speed / total_len;
+                    if (e.flag_up) {
+                        e.path_t = std::fmod(e.path_t + step_t, 1.0f);
+                        if (e.path_t < 0.0f) {
+                            e.path_t += 1.0f;
+                        }
+                    } else {
+                        e.path_t += step_t * e.path_dir;
+                        if (e.path_t >= 1.0f) {
+                            e.path_t = 1.0f - (e.path_t - 1.0f);
+                            e.path_dir = -1.0f;
+                        } else if (e.path_t <= 0.0f) {
+                            e.path_t = -e.path_t;
+                            e.path_dir = 1.0f;
+                        }
+                        e.path_t = std::clamp(e.path_t, 0.0f, 1.0f);
+                    }
+                }
+                hb::math::Vec3 sp{};
+                hb::math::Vec3 tan{};
+                float out_len = 0.0f;
+                sample_handsaw_spline(e.path_points, e.flag_up, e.path_t, sp, tan, out_len);
+                e.position = {sp.x, sp.y + e.param_home + stroke, sp.z};
+                const float raw_yaw = std::atan2(-tan.x, -tan.z);
+                e.anim_angle = e.prev_anim_angle + wrap_angle_delta(raw_yaw - e.prev_anim_angle);
+            } else {
+                const hb::math::Vec3 blade_axis = base_rotation_quat(e.base_rot_rad).rotate({0.0f, 1.0f, 0.0f});
+                e.position = e.home_pos + blade_axis * stroke;
+            }
+            break;
+        }
         case DynamicEntityKind::Bonk:
             // Stay hidden/frozen at home_pos until ambush doorway trigger reveals the hammer.
             if (e.bonk_requires_trigger && !e.bonk_revealed) {
@@ -2168,7 +2361,9 @@ void DynamicWorld::collect_colliders(
             cw_ptr = it->second.get();
         }
         const bool enable_carry =
-            (e.kind != DynamicEntityKind::Wobbly && e.kind != DynamicEntityKind::Wavy);
+            (e.kind != DynamicEntityKind::Wobbly &&
+             e.kind != DynamicEntityKind::Wavy &&
+             e.kind != DynamicEntityKind::Handsaw);
         out_colliders.push_back(hb::physics::DynamicColliderInstance{
             cw_ptr,
             e.prev_position,
@@ -3092,6 +3287,50 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     }
                 }
                 break;
+            case DynamicEntityKind::Handsaw: {
+                const hb::math::Quat inv_q{e.world_rot.w, -e.world_rot.x, -e.world_rot.y, -e.world_rot.z};
+                const hb::math::Vec3 lp = inv_q.rotate(ball.position - e.position);
+                const hb::math::Vec3 bmin{-4.5f, -132.0f, -34.0f};
+                const hb::math::Vec3 bmax{7.5f, 66.0f, 32.0f};
+                const hb::math::Vec3 closest{
+                    std::clamp(lp.x, bmin.x, bmax.x),
+                    std::clamp(lp.y, bmin.y, bmax.y),
+                    std::clamp(lp.z, bmin.z, bmax.z),
+                };
+                const hb::math::Vec3 diff = lp - closest;
+                const float d = diff.length();
+                if (e.cooldown_ticks == 0 && d <= ball.radius + 3.5f) {
+                    hb::math::Vec3 local_n;
+                    if (d > 1e-4f) {
+                        local_n = diff * (1.0f / d);
+                    } else {
+                        const float center_x = (bmin.x + bmax.x) * 0.5f;
+                        local_n = {lp.x >= center_x ? 1.0f : -1.0f, 0.0f, 0.0f};
+                    }
+                    hb::math::Vec3 world_n = e.world_rot.rotate(local_n);
+                    world_n.y = 0.0f;
+                    world_n = world_n.normalized({1.0f, 0.0f, 0.0f});
+
+                    hb::math::Vec3 v_horiz{ball.velocity.x, 0.0f, ball.velocity.z};
+                    const float vn = v_horiz.dot(world_n);
+                    const hb::math::Vec3 v_tan = v_horiz - world_n * vn;
+                    const float out_vn = std::max(kHandsawMildBounceSpeed, -vn * 0.35f);
+                    const hb::math::Vec3 v_new_h = v_tan * 0.65f + world_n * out_vn;
+                    ball.velocity.x = v_new_h.x;
+                    ball.velocity.z = v_new_h.z;
+
+                    hb::physics::BallPhysics::apply_temporary_slow(
+                        ball,
+                        hb::physics::BallState::kSawSlowDurationTicks,
+                        hb::physics::BallState::kSawSlowSpeedMult);
+                    e.cooldown_ticks = kHandsawHitCooldownTicks;
+                    if (out_events != nullptr) {
+                        out_events->push_back(GameEvent{
+                            GameEvent::Kind::BumperHit, "", 0, e.position, 0.65f, "SawCut"});
+                    }
+                }
+                break;
+            }
             case DynamicEntityKind::Chomper:
             case DynamicEntityKind::Windmill:
             case DynamicEntityKind::Sawblade:
