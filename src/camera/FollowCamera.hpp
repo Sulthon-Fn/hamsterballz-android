@@ -55,6 +55,9 @@ public:
     /** Snaps target immediately without smoothing (spawn / respawn / mode switch). */
     void snap_to(const hb::math::Vec3& focus_pos);
 
+    /** Holds camera target locked at focus_pos (e.g., shatter location during 1.0s hold). */
+    void hold_at(const hb::math::Vec3& focus_pos, float dt_seconds);
+
     /** Triggers camera shake (±amplitude units, decays smoothly). */
     void add_shake(float amplitude = 50.0f);
 

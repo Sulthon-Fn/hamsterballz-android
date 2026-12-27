@@ -2082,7 +2082,7 @@ void test_race9_shrunk_respawn_preservation() {
         std::vector<hb::game::GameEvent> gev;
         bool saw_respawn = false;
         bool saw_small_break = false;
-        for (int t = 0; t < 160; ++t) {
+        for (int t = 0; t < 260; ++t) {
             gev.clear();
             rc.step_fixed(ball, world, {}, 0.0f, &gev);
             for (const auto& ge : gev) {
@@ -2116,12 +2116,15 @@ void test_race9_shrunk_respawn_preservation() {
                         std::abs(ball.position.y - kShrunkR) < 1.0f,
                     "Shrunk ball stays grounded flush on mini floor through stun recovery");
 
-        // Death #2: immediate shatter respawn still preserves shrunk size & flush Y
-        ball.needs_respawn = true;
+        // Death #2: immediate shatter + 1.0s camera hold still preserves shrunk size & flush Y
         ball.position = {30.0f, -150.0f, 0.0f};
+        hb::physics::BallPhysics::trigger_shatter(ball, "test shatter #2", nullptr);
         gev.clear();
-        rc.step_fixed(ball, world, {}, 0.0f, &gev);
-        expect_true(ball.is_shrunk &&
+        for (int t = 0; t < hb::physics::BallState::kShatterHoldTicks; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, &gev);
+        }
+        expect_true(!ball.needs_respawn &&
+                        ball.is_shrunk &&
                         std::abs(ball.radius - kShrunkR) < 1e-4f &&
                         ball.position.y >= kShrunkR && ball.position.y <= kShrunkR + 1.0f,
                     "Second shatter respawn preserves shrunk radius and flush Y");
@@ -2143,9 +2146,12 @@ void test_race9_shrunk_respawn_preservation() {
                         !ball.last_valid_is_shrunk,
                     "E:GROW restores normal ball size, radius=26, max_speed=5.0");
 
-        ball.needs_respawn = true;
-        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
-        expect_true(!ball.is_shrunk &&
+        hb::physics::BallPhysics::trigger_shatter(ball, "test shatter after grow", nullptr);
+        for (int t = 0; t < hb::physics::BallState::kShatterHoldTicks; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+        expect_true(!ball.needs_respawn &&
+                        !ball.is_shrunk &&
                         std::abs(ball.radius - kNormalR) < 1e-4f &&
                         ball.position.y >= kNormalR && ball.position.y <= kNormalR + 1.0f,
                     "Respawn after E:GROW stays normal radius=26 flush on floor");
@@ -2191,6 +2197,9 @@ void test_race9_shrunk_respawn_preservation() {
                     // Drop through E:SAFESWITCH(A) (Y=-1005) and E:SHRINK (Y=-1047) at ShrinkPipe entry
                     ball.position = {-285.0f, -990.0f, -2200.0f};
                     ball.prev_position = ball.position;
+                    ball.air_peak_height = ball.position.y;
+                    ball.has_air_peak = true;
+                    ball.fall_distance = 0.0f;
                     ball.velocity = {0.0f, -4.0f, 0.0f};
                     bool saw_filter_a = false;
                     bool saw_shrunk = false;
@@ -2409,6 +2418,85 @@ void test_race13_safespot_stacked_and_overhead_limit() {
     expect_true(hit_limit, "Falling from above into upward-facing E:LIMIT still triggers death_pending");
 }
 
+void test_allrace_shatter_1s_camera_hold() {
+    std::cout << "\n=== Test: AllRace Instant Shatter + 1.0s Camera Hold Before Respawn ===\n";
+
+    std::vector<std::string> names = {"FLOOR"};
+    std::vector<hb::physics::CollisionTriangle> tris = {
+        make_tri({-300.0f, 0.0f, -300.0f}, {-300.0f, 0.0f, 300.0f}, {300.0f, 0.0f, 300.0f},
+                 0, hb::physics::TriggerKind::None, false),
+        make_tri({-300.0f, 0.0f, -300.0f}, {300.0f, 0.0f, 300.0f}, {300.0f, 0.0f, -300.0f},
+                 0, hb::physics::TriggerKind::None, false),
+    };
+    std::vector<hb::physics::Safespot> spots = {
+        {"SAFESPOT", {-200.0f, 0.0f, 0.0f}},
+    };
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, spots, names);
+
+    hb::game::RaceDefinition def = hb::game::RaceCatalog::built_in_defaults().races().front();
+    hb::game::RaceController rc;
+    hb::physics::BallState ball;
+    hb::camera::FollowCamera cam;
+    rc.start_race(def, {-200.0f, 26.5f, 0.0f}, ball, true);
+    cam.snap_to(ball.display_pos);
+
+    // Move ball far from SAFESPOT and trigger instant shatter
+    const hb::math::Vec3 death_pos{220.0f, 26.5f, 140.0f};
+    ball.position = death_pos;
+    ball.prev_position = death_pos;
+    ball.display_pos = death_pos;
+    std::vector<hb::physics::PhysicsEvent> pevs;
+    hb::physics::BallPhysics::trigger_shatter(ball, "Instant test shatter", &pevs);
+
+    expect_true(ball.is_shattered() &&
+                    ball.shatter_hold_ticks == 100 &&
+                    ball.shatter_fx_ticks == 100 &&
+                    (ball.shatter_origin - death_pos).length() < 1e-4f &&
+                    !pevs.empty() && pevs[0].type == hb::physics::PhysicsEvent::Type::Shattered,
+                "Instant shatter activates immediately at t=0 with 100-tick hold & shatter origin");
+
+    // Step 99 ticks: ball must NOT respawn and camera must stay locked at death_pos
+    std::vector<hb::game::GameEvent> gev;
+    bool respawned_early = false;
+    for (int t = 0; t < 99; ++t) {
+        gev.clear();
+        rc.step_fixed(ball, world, {1.0f, 0.0f, 0.0f}, 0.12f, &gev);
+        for (const auto& e : gev) {
+            if (e.kind == hb::game::GameEvent::Kind::Respawn) {
+                respawned_early = true;
+            }
+        }
+        cam.hold_at(ball.shatter_origin, hb::physics::BallState::kFixedDt);
+        if ((cam.target() - death_pos).length() > 1e-3f) {
+            expect_true(false, "Camera drifted off shatter origin during 1.0s hold");
+            break;
+        }
+    }
+    expect_true(!respawned_early && ball.needs_respawn &&
+                    (ball.position - death_pos).length() < 1e-3f &&
+                    (cam.target() - death_pos).length() < 1e-3f,
+                "For 99 ticks (0.99s), ball remains shattered & camera stays locked at death location");
+
+    // Tick 100 (1.00s): respawns cleanly at SAFESPOT and camera resumes at SAFESPOT
+    gev.clear();
+    rc.step_fixed(ball, world, {}, 0.0f, &gev);
+    bool saw_respawn = false;
+    for (const auto& e : gev) {
+        if (e.kind == hb::game::GameEvent::Kind::Respawn) {
+            saw_respawn = true;
+        }
+    }
+    if (ball.cam_snap_flag) {
+        cam.snap_to(ball.display_pos);
+        ball.cam_snap_flag = false;
+    }
+    expect_true(saw_respawn && !ball.needs_respawn &&
+                    std::abs(ball.position.x - (-200.0f)) < 1.0f &&
+                    std::abs(cam.target().x - (-200.0f)) < 1.0f,
+                "At tick 100 (1.00s), ball respawns at SAFESPOT and camera follows again");
+}
+
 }  // namespace
 
 int main() {
@@ -2425,6 +2513,7 @@ int main() {
     test_race1_true_start_spawn_and_reset();
     test_race9_shrunk_respawn_preservation();
     test_race13_safespot_stacked_and_overhead_limit();
+    test_allrace_shatter_1s_camera_hold();
     test_real_assets_if_available();
 
     if (g_failures > 0) {

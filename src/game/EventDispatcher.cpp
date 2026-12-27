@@ -14,7 +14,14 @@ void EventDispatcher::translate(const std::vector<hb::physics::PhysicsEvent>& ph
                 break;
 
             case hb::physics::PhysicsEvent::Type::DizzyTriggered:
-                out_events.push_back(GameEvent{GameEvent::Kind::Dizzy, "DIZZY!", 0, pe.position, 1.0f, ""});
+                out_events.push_back(GameEvent{
+                    GameEvent::Kind::Dizzy,
+                    pe.detail == "Medium fall slow" ? "SLOWED!" : "DIZZY!",
+                    0,
+                    pe.position,
+                    1.0f,
+                    "tweet",
+                });
                 break;
 
             case hb::physics::PhysicsEvent::Type::Shattered:

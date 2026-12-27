@@ -478,7 +478,15 @@ int main(int argc, char** argv) {
         }
 
         hb::render::GpuMeshModel model;
-        const std::filesystem::path rp(rel_path);
+        std::string asset_path = rel_path;
+        std::string sub_tag;
+        const size_t hash_pos = rel_path.find('#');
+        if (hash_pos != std::string::npos) {
+            asset_path = rel_path.substr(0, hash_pos);
+            sub_tag = to_lower_str(rel_path.substr(hash_pos + 1));
+        }
+
+        const std::filesystem::path rp(asset_path);
         const std::string dir_key = to_lower_str(rp.parent_path().string());
         const std::string file_name = rp.filename().string();
         std::string full_path;
@@ -503,8 +511,30 @@ int main(int argc, char** argv) {
                 log_warn("Dynamic .MESH missing '" + rel_path + "': " + mres.error);
             }
         } else if (!full_path.empty() && ext == ".meshworld") {
-            const auto wres = hb::core::MeshWorldLoader::load_from_file(full_path);
+            auto wres = hb::core::MeshWorldLoader::load_from_file(full_path);
             if (wres.ok) {
+                if (!sub_tag.empty() && to_lower_str(file_name) == "mousetrap.meshworld") {
+                    std::vector<hb::core::MeshGeom> filtered;
+                    filtered.reserve(wres.world.geoms.size());
+                    for (auto& g : wres.world.geoms) {
+                        float min_x = 1e9f;
+                        float max_x = -1e9f;
+                        for (uint32_t idx : g.indices) {
+                            if (idx < wres.world.vertices.size()) {
+                                const float vx = wres.world.vertices[idx].x;
+                                min_x = std::min(min_x, vx);
+                                max_x = std::max(max_x, vx);
+                            }
+                        }
+                        const bool is_wire_bar =
+                            g.flags.no_collide && ((max_x - min_x) > 30.0f || min_x < -30.0f || max_x > 30.0f);
+                        if ((sub_tag == "bar" && is_wire_bar) ||
+                            (sub_tag == "base" && !is_wire_bar)) {
+                            filtered.push_back(std::move(g));
+                        }
+                    }
+                    wres.world.geoms = std::move(filtered);
+                }
                 if (!renderer.upload_meshworld_as_model(wres.world, model, uerr)) {
                     log_warn("Could not upload prefab .MESHWORLD '" + rel_path + "': " + uerr);
                 }
@@ -710,7 +740,7 @@ int main(int argc, char** argv) {
                 break;
         }
 
-        if (hamster_gpu->valid()) {
+        if (!ball.needs_respawn && hamster_gpu->valid()) {
             instances.push_back(hb::render::MeshInstance{
                 hamster_gpu,
                 ball.hamster_model_matrix(interp_alpha),
@@ -719,7 +749,7 @@ int main(int argc, char** argv) {
                 true,
             });
         }
-        if ((ball.impact_count > 0 || ball.show_stars) && gpu_dizzy_halo.valid()) {
+        if (!ball.needs_respawn && (ball.impact_count > 0 || ball.show_stars) && gpu_dizzy_halo.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_dizzy_halo,
                 ball.dizzy_halo_model_matrix(interp_alpha),
@@ -749,7 +779,7 @@ int main(int argc, char** argv) {
                 });
             }
         }
-        if (gpu_sphere.valid()) {
+        if (!ball.needs_respawn && gpu_sphere.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_sphere,
                 ball.sphere_model_matrix(interp_alpha),
@@ -758,7 +788,7 @@ int main(int argc, char** argv) {
                 false,
             });
         }
-        if (ball.in_tarpit && gpu_sphere_tar.valid()) {
+        if (!ball.needs_respawn && ball.in_tarpit && gpu_sphere_tar.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_sphere_tar,
                 ball.sphere_model_matrix(interp_alpha),
@@ -767,7 +797,7 @@ int main(int argc, char** argv) {
                 false,
             });
         }
-        if (gpu_rb_glare.valid()) {
+        if (!ball.needs_respawn && gpu_rb_glare.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_rb_glare,
                 ball.sphere_model_matrix(interp_alpha),
@@ -825,7 +855,15 @@ int main(int argc, char** argv) {
                     s, follow_cam.right_vector(), follow_cam.forward_vector(), ball.up_dir());
             }
             race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, nullptr, &dynamic_world);
-            follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
+            if (ball.needs_respawn) {
+                follow_cam.hold_at(ball.shatter_origin, hb::physics::BallState::kFixedDt);
+            } else {
+                if (ball.cam_snap_flag) {
+                    follow_cam.snap_to(ball.display_pos);
+                    ball.cam_snap_flag = false;
+                }
+                follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
+            }
         }
 
         const float aspect = static_cast<float>(opts.width) / static_cast<float>(opts.height);
@@ -963,6 +1001,7 @@ int main(int argc, char** argv) {
     constexpr int64_t kMouseTouchFingerId = -9001;
     hb::game::RacePhase prev_phase = race_controller.phase();
     bool prev_ball_stunned = ball.is_stunned;
+    bool prev_ball_shattered = ball.needs_respawn;
 
     auto handle_menu_action = [&](hb::game::MenuAction act) {
         if (act != hb::game::MenuAction::None) {
@@ -1369,13 +1408,22 @@ int main(int argc, char** argv) {
                     step_events.clear();
                     race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, &step_events, &dynamic_world);
                     audio_engine.process_game_events(step_events);
-                    follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
+                    if (ball.needs_respawn) {
+                        follow_cam.hold_at(ball.shatter_origin, hb::physics::BallState::kFixedDt);
+                    } else {
+                        if (ball.cam_snap_flag) {
+                            follow_cam.snap_to(ball.display_pos);
+                            ball.cam_snap_flag = false;
+                        }
+                        follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
+                    }
                     physics_accum -= hb::physics::BallState::kFixedDt;
                     ++steps;
                 }
 
                 if (race_controller.phase() != prev_phase ||
-                    (ball.is_stunned && !prev_ball_stunned)) {
+                    (ball.is_stunned && !prev_ball_stunned) ||
+                    (ball.needs_respawn && !prev_ball_shattered)) {
                     input_mapper.reset_virtual_analog();
                     mouse_touch_dragging = false;
                 }
@@ -1388,10 +1436,11 @@ int main(int argc, char** argv) {
         }
         prev_phase = race_controller.phase();
         prev_ball_stunned = ball.is_stunned;
+        prev_ball_shattered = ball.needs_respawn;
 
         audio_engine.set_listener(ball.position, follow_cam.right_vector());
         const bool roll_active = (phase == hb::game::RacePhase::Racing &&
-                                  !ball.is_stunned && !ball.in_tarpit && !use_free_cam);
+                                  !ball.needs_respawn && !ball.is_stunned && !ball.in_tarpit && !use_free_cam);
         audio_engine.update_ball_rolling(ball.velocity.length(), ball.on_ground, roll_active);
         const float fan_prox = (phase == hb::game::RacePhase::Racing && !use_free_cam)
             ? dynamic_world.nearest_fan_proximity(ball.position)

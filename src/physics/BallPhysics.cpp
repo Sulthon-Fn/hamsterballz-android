@@ -102,19 +102,21 @@ hb::math::Mat4 BallState::dizzy_halo_model_matrix(float interp_alpha) const {
 }
 
 hb::math::Mat4 BallState::shatter_half_model_matrix(int half_index) const {
-    const float progress = std::clamp(
-        1.0f - static_cast<float>(shatter_fx_ticks) / 45.0f, 0.0f, 1.0f);
+    const float span = static_cast<float>(kShatterHoldTicks);
+    const float progress = std::clamp(1.0f - static_cast<float>(shatter_fx_ticks) / span, 0.0f, 1.0f);
+    const float spread = std::min(1.0f, progress * 1.6f);
     const hb::math::Vec3 offset = (half_index == 0)
-        ? hb::math::Vec3{18.0f, 24.0f, 10.0f} * progress
-        : hb::math::Vec3{-18.0f, -10.0f, -10.0f} * progress;
-    const float rot_z = (half_index == 0 ? 1.0f : -1.0f) * progress * 1.6f;
+        ? hb::math::Vec3{24.0f, 30.0f, 14.0f} * spread
+        : hb::math::Vec3{-24.0f, -12.0f, -14.0f} * spread;
+    const float rot_z = (half_index == 0 ? 1.0f : -1.0f) * spread * 1.8f;
     return hb::math::Mat4::translate(shatter_origin + offset) *
            hb::math::Mat4::rotate_z(rot_z) *
            hb::math::Mat4::scale(mesh_scale());
 }
 
 float BallState::shatter_fx_alpha() const noexcept {
-    return std::clamp(static_cast<float>(shatter_fx_ticks) / 45.0f, 0.0f, 1.0f);
+    return std::clamp(
+        static_cast<float>(shatter_fx_ticks) / static_cast<float>(kShatterHoldTicks), 0.0f, 1.0f);
 }
 
 hb::math::Vec3 BallState::hamster_forward_world(float /*interp_alpha*/) const {
@@ -137,6 +139,8 @@ void BallPhysics::reset(BallState& ball, const hb::math::Vec3& spawn_pos) {
     ball.last_valid_safespot = spawn_pos;
     ball.has_last_valid_safespot = true;
     ball.last_valid_safespot_filter.clear();
+    ball.air_peak_height = spawn_pos.dot(ball.up_dir());
+    ball.has_air_peak = true;
     ball.display_pos = spawn_pos;
     ball.cam_follow_factor = 1.0f;
     ball.cam_snap_flag = true;
@@ -146,8 +150,8 @@ void BallPhysics::apply_force_v2(BallState& ball,
                                  const hb::math::Vec3& dir,
                                  float magnitude) {
     // Verified guard conditions (Ball_ApplyForceV2 0x004016F0, SPEC_M2.md §1.5)
-    if (ball.is_stunned || ball.in_tarpit || ball.no_control_timer > 0 ||
-        ball.impact_count >= 81) {
+    if (ball.is_stunned || ball.needs_respawn || ball.in_tarpit ||
+        ball.no_control_timer > 0 || ball.impact_count >= 81) {
         return;
     }
 
@@ -178,12 +182,16 @@ void BallPhysics::grant_dizzy_immunity(BallState& ball, int32_t frames) {
     ball.dizzy_immunity_timer = std::max(ball.dizzy_immunity_timer, frames);
 }
 
-void BallPhysics::apply_temporary_slow(BallState& ball, int32_t duration_ticks, float factor) {
+void BallPhysics::apply_temporary_slow(BallState& ball,
+                                       int32_t duration_ticks,
+                                       float factor,
+                                       int32_t recovery_ticks) {
     if (duration_ticks <= 0) {
         return;
     }
     ball.slow_timer = std::max(ball.slow_timer, duration_ticks);
     ball.slow_factor = std::min(ball.slow_factor, std::clamp(factor, 0.25f, 1.0f));
+    ball.slow_recovery_ticks = std::max<int32_t>(0, recovery_ticks);
 }
 
 void BallPhysics::shrink(BallState& ball) {
@@ -230,9 +238,18 @@ void BallPhysics::trigger_shatter(BallState& ball,
         return;
     }
     ball.needs_respawn = true;
+    ball.death_pending = true;
     ball.in_tube = true;  // Shattered/respawn state blocks input
-    ball.shatter_fx_ticks = 45;
+    ball.velocity = {};
+    ball.force_accum = {};
+    ball.slow_timer = 0;
+    ball.slow_factor = 1.0f;
+    ball.slow_recovery_ticks = BallState::kSawSlowRecoveryTicks;
+    ball.shatter_hold_ticks = BallState::kShatterHoldTicks;
+    ball.shatter_fx_ticks = BallState::kShatterHoldTicks;
     ball.shatter_origin = ball.position;
+    ball.display_pos = ball.position;
+    ball.cam_follow_factor = 0.0f;
     ++ball.broken_total_count;
 
     if (out_events != nullptr) {
@@ -342,10 +359,15 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.ground_normal = ball.up_dir();
     ball.tarpit_timer = 0;
     ball.death_pending_ticks = 0;
+    ball.shatter_hold_ticks = 0;
+    ball.shatter_fx_ticks = 0;
     ball.slow_timer = 0;
     ball.slow_factor = 1.0f;
+    ball.slow_recovery_ticks = BallState::kSawSlowRecoveryTicks;
     ball.airborne_ticks = 0;
     ball.fall_distance = 0.0f;
+    ball.air_peak_height = spot->dot(ball.up_dir());
+    ball.has_air_peak = true;
 
     // Respawn stun state: 100 ticks fade-in (1.0s), 150 ticks stars (1.5s)
     ball.is_stunned = true;
@@ -550,6 +572,9 @@ void BallPhysics::process_triggers(BallState& ball,
                 if (const auto lp = world.find_ref_point("LAUNCHPOINT")) {
                     ball.position = *lp + hb::math::Vec3{0.0f, 6.0f, 0.0f};
                     ball.prev_position = ball.position;
+                    ball.air_peak_height = ball.position.dot(ball.up_dir());
+                    ball.has_air_peak = true;
+                    ball.fall_distance = 0.0f;
                 }
                 ball.velocity = {0.0f, 22.0f, 0.0f};
                 ball.on_ground = false;
@@ -585,7 +610,10 @@ void BallPhysics::process_triggers(BallState& ball,
                 ball.gravity_plane = static_cast<GravityPlane>(std::clamp(ov.param_time, 0, 2));
                 ball.ground_normal = ball.up_dir();
                 ball.gravity_shift_cooldown = 15;
-    ball.branch_cooldown = 0;
+                ball.branch_cooldown = 0;
+                ball.air_peak_height = ball.position.dot(ball.up_dir());
+                ball.has_air_peak = true;
+                ball.fall_distance = 0.0f;
                 gravity_shifted_this_tick = true;
                 break;
 
@@ -610,6 +638,9 @@ void BallPhysics::process_triggers(BallState& ball,
                     if (const auto sc = world.find_ref_point("SHRINKCENTER")) {
                         ball.position = *sc;
                         ball.prev_position = *sc;
+                        ball.air_peak_height = ball.position.dot(ball.up_dir());
+                        ball.has_air_peak = true;
+                        ball.fall_distance = 0.0f;
                         ball.velocity = {0.0f, -1.0f, 0.0f};
                         ball.cam_snap_flag = true;
                     }
@@ -639,6 +670,9 @@ void BallPhysics::process_triggers(BallState& ball,
                 if (const auto pt = world.find_ref_point(target)) {
                     ball.position = *pt;
                     ball.prev_position = *pt;
+                    ball.air_peak_height = ball.position.dot(ball.up_dir());
+                    ball.has_air_peak = true;
+                    ball.fall_distance = 0.0f;
                     ball.velocity = {0.0f, 16.0f, 0.0f};
                     ball.jump_cooldown = 30;
                     grant_dizzy_immunity(ball, 200);
@@ -656,6 +690,9 @@ void BallPhysics::process_triggers(BallState& ball,
                 if (const auto pt = world.find_ref_point(target)) {
                     ball.position = *pt;
                     ball.prev_position = *pt;
+                    ball.air_peak_height = ball.position.dot(ball.up_dir());
+                    ball.has_air_peak = true;
+                    ball.fall_distance = 0.0f;
                     ball.velocity = {0.0f, -1.0f, 0.0f};
                     ball.dropin_cooldown = 50;
                     grant_dizzy_immunity(ball, 200);
@@ -687,6 +724,8 @@ void BallPhysics::process_triggers(BallState& ball,
                     const hb::math::Vec3 up_vec = ball.up_dir();
                     ball.position = *exit_pos + up_vec * (ball.radius + 0.5f);
                     ball.prev_position = ball.position;
+                    ball.air_peak_height = ball.position.dot(up_vec);
+                    ball.has_air_peak = true;
                     ball.velocity = exit_dir * 4.5f;
                     ball.on_ground = false;
                     ball.in_tube = false;
@@ -883,13 +922,18 @@ void BallPhysics::step_fixed(BallState& ball,
     }
     float active_slow_mult = 1.0f;
     if (ball.slow_timer > 0) {
-        const float blend = std::clamp(
-            static_cast<float>(ball.slow_timer) / static_cast<float>(BallState::kSawSlowRecoveryTicks),
-            0.0f, 1.0f);
-        active_slow_mult = 1.0f - (1.0f - ball.slow_factor) * blend;
+        if (ball.slow_recovery_ticks <= 0 || ball.slow_timer > ball.slow_recovery_ticks) {
+            active_slow_mult = ball.slow_factor;
+        } else {
+            const float blend = std::clamp(
+                static_cast<float>(ball.slow_timer) / static_cast<float>(ball.slow_recovery_ticks),
+                0.0f, 1.0f);
+            active_slow_mult = 1.0f - (1.0f - ball.slow_factor) * blend;
+        }
         --ball.slow_timer;
         if (ball.slow_timer == 0) {
             ball.slow_factor = 1.0f;
+            ball.slow_recovery_ticks = BallState::kSawSlowRecoveryTicks;
         }
     }
 
@@ -904,7 +948,15 @@ void BallPhysics::step_fixed(BallState& ball,
     ball.force_accum = {};
     ball.prev_position = ball.position;
 
-    // Frozen states (tarpit / respawn stun) lock position cleanly.
+    // Frozen states (shattered hold / tarpit / respawn stun) lock position cleanly.
+    if (ball.needs_respawn) {
+        ball.position = ball.shatter_origin;
+        ball.prev_position = ball.shatter_origin;
+        ball.display_pos = ball.shatter_origin;
+        ball.velocity = {};
+        ball.force_accum = {};
+        return;
+    }
     if (ball.in_tarpit || ball.is_stunned) {
         ball.velocity = {};
         if (ball.in_tarpit && !ball.needs_respawn) {
@@ -972,7 +1024,8 @@ void BallPhysics::step_fixed(BallState& ball,
         const float h_speed = v_horiz.length();
         const float slow_cap = ball.max_speed * active_slow_mult;
         if (h_speed > slow_cap && h_speed > 1e-6f) {
-            const float damped_speed = std::max(slow_cap, h_speed * 0.93f);
+            const float damped_speed =
+                (ball.slow_recovery_ticks <= 0) ? slow_cap : std::max(slow_cap, h_speed * 0.93f);
             ball.velocity = v_horiz * (damped_speed / h_speed) + v_norm;
         }
     }
@@ -995,7 +1048,6 @@ void BallPhysics::step_fixed(BallState& ball,
     // --- Phase 6: Multi-iteration swept-sphere slide-and-collide (up to 3 iterations) ---
     hb::math::Vec3 pos = ball.position;
     hb::math::Vec3 remaining = ball.velocity;
-    bool hit_any = false;
     bool hit_ground = false;
     bool hit_steep = false;
     bool applied_slope_assist = false;
@@ -1016,7 +1068,6 @@ void BallPhysics::step_fixed(BallState& ball,
             break;
         }
 
-        hit_any = true;
         const hb::math::Vec3 n = hit.normal.normalized(up);
 
         // Depenetrate or advance up to contact point with tiny skin epsilon
@@ -1159,12 +1210,17 @@ void BallPhysics::step_fixed(BallState& ball,
     // --- Phase 7: Commit position & derive post-collision displacement ---
     ball.position = pos;
     const hb::math::Vec3 displacement = ball.position - ball.prev_position;
-    const float impact_fall_distance = ball.fall_distance;
+    const float cur_h = ball.position.dot(up);
+    const float impact_fall_distance = ball.has_air_peak
+        ? std::max(ball.fall_distance, std::max(0.0f, ball.air_peak_height - cur_h))
+        : ball.fall_distance;
     ball.on_ground = hit_ground;
     if (hit_ground) {
         ball.ground_normal = best_ground_normal;
         ball.airborne_ticks = 0;
         ball.fall_distance = 0.0f;
+        ball.air_peak_height = cur_h;
+        ball.has_air_peak = true;
         ball.low_gravity_ticks = 0;
         ball.gravity_state *= 0.5f;
         if (hit_steep && ball.velocity.length() < 1.50f) {
@@ -1180,10 +1236,18 @@ void BallPhysics::step_fixed(BallState& ball,
         }
     } else {
         ++ball.airborne_ticks;
+        if (!ball.has_air_peak) {
+            ball.air_peak_height = std::max(ball.prev_position.dot(up), cur_h);
+            ball.has_air_peak = true;
+        } else {
+            ball.air_peak_height = std::max(ball.air_peak_height, cur_h);
+        }
+        const float peak_drop = std::max(0.0f, ball.air_peak_height - cur_h);
         const float fall_step = displacement.dot(g_dir);
         if (fall_step > 0.0f) {
             ball.fall_distance += fall_step;
         }
+        ball.fall_distance = std::max(ball.fall_distance, peak_drop);
         ball.gravity_state *= 1.5f;
         const float air_cap = ball.is_shrunk
             ? (ball.gravity_magnitude * 0.25f)
@@ -1191,24 +1255,32 @@ void BallPhysics::step_fixed(BallState& ball,
         ball.gravity_state = std::min(ball.gravity_state, air_cap);
     }
 
-    // --- Phase 8: Dizzy & Fall-Off / Shatter state machine (SPEC_M2.md §1.7) ---
-    // Pass 1 check: if previous frame armed bounce_count > 1 and not death_pending -> Dizzy
-    if (hit_any && ball.bounce_count > 1 && !ball.death_pending) {
-        apply_dizzy_trajectory(ball, out_events);
-    }
-
-    // Pass 2 check: hard impact arms bounce_count (0 -> 1 -> 2) or death_pending (> 1.0 scaled)
-    if (hit_any && !ball.is_shrunk && ball.dizzy_immunity_timer == 0) {
-        // Scaled impact threshold (matching medium bounce vs extreme fall impact)
-        const float normalized_impact = max_impact_normal_speed / 12.0f;
-        if (normalized_impact > 1.0f && impact_fall_distance > ball.radius * 8.0f) {
-            ball.death_pending = true;
-        } else if (normalized_impact >= 0.45f && impact_fall_distance > ball.radius * 3.0f) {
-            if (ball.bounce_count == 0) {
-                ++ball.bounce_count;
+    // --- Phase 8: Fall-height landing slow / fatal shatter state machine ---
+    if (hit_ground && !ball.is_shrunk && ball.dizzy_immunity_timer == 0 && !ball.needs_respawn) {
+        if (impact_fall_distance >= BallState::kFatalFallHeight ||
+            (max_impact_normal_speed > 12.0f && impact_fall_distance > ball.radius * 8.0f)) {
+            trigger_shatter(ball, "Fatal fall impact", out_events);
+        } else if (impact_fall_distance >= BallState::kMediumFallHeight) {
+            apply_temporary_slow(ball,
+                                 BallState::kMediumFallSlowTicks,
+                                 BallState::kMediumFallSlowFactor,
+                                 0);
+            const hb::math::Vec3 v_up = up * ball.velocity.dot(up);
+            const hb::math::Vec3 v_horiz = ball.velocity - v_up;
+            const float h_speed = v_horiz.length();
+            const float slow_cap = ball.max_speed * BallState::kMediumFallSlowFactor;
+            if (h_speed > slow_cap && h_speed > 1e-6f) {
+                ball.velocity = v_horiz * (slow_cap / h_speed) + v_up;
             }
-            if (ball.bounce_count != 0 && normalized_impact >= 0.55f) {
-                ++ball.bounce_count;
+            if (out_events != nullptr) {
+                out_events->push_back(PhysicsEvent{
+                    PhysicsEvent::Type::DizzyTriggered,
+                    TriggerKind::None,
+                    "Medium fall slow",
+                    ball.position,
+                    ball.ground_normal,
+                    max_impact_normal_speed,
+                });
             }
         }
     }

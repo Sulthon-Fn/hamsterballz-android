@@ -101,6 +101,33 @@ void FollowCamera::snap_to(const hb::math::Vec3& focus_pos) {
     recompute_eye();
 }
 
+void FollowCamera::hold_at(const hb::math::Vec3& focus_pos, float dt_seconds) {
+    if (mode_ == FollowMode::ArenaFixed) {
+        recompute_eye();
+        return;
+    }
+    const float dt = std::clamp(dt_seconds, 0.001f, 0.1f);
+    base_target_ = focus_pos;
+    look_ahead_offset_ = {};
+    locus_offset_ = {};
+    target_initialized_ = true;
+    target_ = focus_pos;
+
+    if (shake_amplitude_ > 0.05f) {
+        shake_phase_ += dt * 65.0f;
+        target_ += hb::math::Vec3{
+            std::sin(shake_phase_ * 1.7f) * shake_amplitude_,
+            std::cos(shake_phase_ * 2.3f) * shake_amplitude_ * 0.5f,
+            std::sin(shake_phase_ * 1.3f + 1.1f) * shake_amplitude_,
+        };
+        shake_amplitude_ *= 0.88f;
+    } else {
+        shake_amplitude_ = 0.0f;
+    }
+
+    recompute_eye();
+}
+
 void FollowCamera::add_shake(float amplitude) {
     shake_amplitude_ = std::max(shake_amplitude_, std::clamp(amplitude, 0.0f, 120.0f));
 }

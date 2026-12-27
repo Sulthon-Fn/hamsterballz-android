@@ -810,6 +810,141 @@ void test_level6_gravity_shifts(const std::string& level6_path) {
     }
 }
 
+void test_allrace_medium_fall_slow_and_fatal_fall() {
+    std::cout << "\n=== Test: AllRace Medium-Fall 40% Slow (0.5s) & Fatal Fall Shatter ===\n";
+
+    // Build flat floor at Y=0 and a Z-wall at Z=0 for PlaneZ check
+    hb::core::MeshWorld mw;
+    auto add_quad = [&](const std::string& name,
+                        hb::math::Vec3 a, hb::math::Vec3 b,
+                        hb::math::Vec3 c, hb::math::Vec3 d) {
+        hb::core::MeshGeom g;
+        g.name = name;
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        auto push_v = [&](hb::math::Vec3 p) {
+            hb::core::MeshVertex v{};
+            v.x = p.x; v.y = p.y; v.z = p.z;
+            mw.vertices.push_back(v);
+        };
+        push_v(a); push_v(b); push_v(c); push_v(d);
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        mw.geoms.push_back(std::move(g));
+    };
+    add_quad("FLOOR", {-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 500.0f},
+             {500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, -500.0f});
+    mw.ref_points.push_back(hb::core::RefPoint{"SAFESPOT", {0.0f, 0.0f, 0.0f}, {}, false, {}});
+
+    hb::physics::CollisionWorld world;
+    world.build_from_meshworld(mw);
+
+    constexpr float kR = hb::physics::BallState::kNormalRadius;
+    std::vector<hb::physics::PhysicsEvent> events;
+
+    // 1. Low fall (100u < 180u): no slow, no shatter
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, kR + 100.0f, 0.0f});
+        for (int t = 0; t < 120; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            if (ball.on_ground) break;
+        }
+        expect_true(ball.on_ground && !ball.needs_respawn && ball.slow_timer == 0,
+                    "Low fall (100u) causes neither slow debuff nor shatter");
+    }
+
+    // 2. Medium fall (220u, in [180, 360)): NO shatter, 40% slow (0.60x) for 50 ticks (0.5s), non-stacking, recovers cleanly
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, kR + 220.0f, 0.0f});
+        ball.velocity = {4.5f, 0.0f, 0.0f};
+        events.clear();
+        bool saw_dizzy_event = false;
+        for (int t = 0; t < 140; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            if (ball.on_ground) {
+                for (const auto& ev : events) {
+                    if (ev.type == hb::physics::PhysicsEvent::Type::DizzyTriggered) {
+                        saw_dizzy_event = true;
+                    }
+                }
+                break;
+            }
+        }
+        expect_true(ball.on_ground && !ball.needs_respawn && !ball.death_pending && saw_dizzy_event,
+                    "Medium fall (220u) does not kill ball and emits DizzyTriggered event");
+        expect_true(ball.slow_timer == 50 &&
+                        std::abs(ball.slow_factor - 0.60f) < 1e-4f &&
+                        ball.slow_recovery_ticks == 0,
+                    "Medium fall activates 40% slow (0.60x) for 50 ticks (0.5s)");
+        expect_true(ball.velocity.x <= ball.max_speed * 0.60f + 1e-3f,
+                    "Medium fall immediately caps horizontal speed to 60% of normal max_speed");
+
+        // Re-applying medium-fall slow does NOT compound multiplicatively (0.60 * 0.60 = 0.36)
+        hb::physics::BallPhysics::apply_temporary_slow(ball, 50, 0.60f, 0);
+        expect_true(std::abs(ball.slow_factor - 0.60f) < 1e-4f,
+                    "Repeated medium-fall slow does not stack multiplicatively");
+
+        // Run 50 ticks and confirm clean recovery to 1.0x
+        for (int t = 0; t < 50; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        expect_true(ball.slow_timer == 0 && std::abs(ball.slow_factor - 1.0f) < 1e-4f,
+                    "Medium-fall slow recovers cleanly to 1.0x after 50 ticks (0.5s)");
+
+        // Shatter/respawn clears active slow immediately
+        hb::physics::BallPhysics::apply_temporary_slow(ball, 50, 0.60f, 0);
+        hb::physics::BallPhysics::trigger_shatter(ball, "clear slow test");
+        expect_true(ball.slow_timer == 0 && std::abs(ball.slow_factor - 1.0f) < 1e-4f,
+                    "trigger_shatter clears active slow debuff immediately");
+    }
+
+    // 3. Fatal fall (400u >= 360u): triggers instant shatter with 100-tick hold
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, kR + 400.0f, 0.0f});
+        events.clear();
+        for (int t = 0; t < 180; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            if (ball.needs_respawn) break;
+        }
+        expect_true(ball.needs_respawn && ball.death_pending && ball.shatter_hold_ticks == 100,
+                    "Fatal fall (400u >= 360u) triggers instant shatter with 100-tick hold");
+    }
+
+    // 4. Gravity-plane-aware fall height (PlaneZ: gravity is +Z, up is -Z)
+    {
+        hb::core::MeshWorld mwz;
+        hb::core::MeshGeom g;
+        g.name = "ZWALL";
+        const uint32_t base = static_cast<uint32_t>(mwz.vertices.size());
+        auto pv = [&](hb::math::Vec3 p) {
+            hb::core::MeshVertex v{};
+            v.x = p.x; v.y = p.y; v.z = p.z;
+            mwz.vertices.push_back(v);
+        };
+        // Normal -Z (floor for PlaneZ gravity (0, 0, +1))
+        pv({-400.0f, -400.0f, 0.0f}); pv({-400.0f, 400.0f, 0.0f});
+        pv({400.0f, 400.0f, 0.0f}); pv({400.0f, -400.0f, 0.0f});
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        mwz.geoms.push_back(std::move(g));
+        hb::physics::CollisionWorld wz;
+        wz.build_from_meshworld(mwz);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 0.0f, -(kR + 220.0f)});
+        ball.gravity_plane = hb::physics::GravityPlane::PlaneZ;
+        ball.air_peak_height = ball.position.dot(ball.up_dir());
+        ball.has_air_peak = true;
+        for (int t = 0; t < 140; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, wz);
+            if (ball.on_ground) break;
+        }
+        expect_true(ball.on_ground && !ball.needs_respawn &&
+                        ball.slow_timer == 50 && std::abs(ball.slow_factor - 0.60f) < 1e-4f,
+                    "PlaneZ gravity-relative medium fall (220u along +Z) triggers 40% slow for 0.5s");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -827,6 +962,7 @@ int main(int argc, char** argv) {
     test_input_mapper_and_camera();
     test_synthetic_arena_simulation();
     test_dynamic_gravity_shift();
+    test_allrace_medium_fall_slow_and_fatal_fall();
 
     if (synthetic_only) {
         std::cout << "\n[SKIP] --synthetic-only specified; skipping external LevelCascade test.\n";

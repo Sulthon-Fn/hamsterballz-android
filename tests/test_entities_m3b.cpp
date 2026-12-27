@@ -100,10 +100,10 @@ void test_dynamic_spawning_and_entity_tags() {
         }
     }
 
-    // Fan emits 2 render items (FanBody.MESH + Fanblades.MESH) -> 11 + 1 = 12 items total
+    // Fan emits 2 items (FanBody+Fanblades) and MouseTrap emits 2 items (#base+#bar) -> 11 + 2 = 13 items total
     std::vector<hb::game::DynamicRenderItem> items;
     dw.collect_render_items(1.0f, items);
-    EXPECT_TRUE(items.size() == 12);
+    EXPECT_TRUE(items.size() == 13);
     bool saw_blades = false;
     for (const auto& item : items) {
         EXPECT_TRUE(is_finite_mat4(item.model_matrix));
@@ -225,20 +225,110 @@ void test_timebutton_secret_glassbonus_and_reset() {
     EXPECT_TRUE(restored_intact_glass);
 }
 
-void test_mousetrap_launch() {
+void test_mousetrap_snap_shatter_and_rearm() {
     hb::core::MeshWorld world;
     world.ref_points.push_back(make_ref("MOUSETRAP", 0.0f, 0.0f, 0.0f));
     hb::physics::CollisionWorld cw;
     hb::game::DynamicWorld dw;
     dw.build_from_meshworld(world, "Level2");
 
+    EXPECT_TRUE(dw.entities().size() == 1);
+    const auto& trap = dw.entities()[0];
+    EXPECT_TRUE(trap.sub_state == 0 && std::abs(trap.anim_angle) < 1e-6f);
+
+    // Armed renders flat base + open wire bar
+    std::vector<hb::game::DynamicRenderItem> items;
+    dw.collect_render_items(1.0f, items);
+    EXPECT_TRUE(items.size() == 2 &&
+                items[0].asset_path == "Levels/MouseTrap.MESHWORLD#base" &&
+                items[1].asset_path == "Levels/MouseTrap.MESHWORLD#bar");
+
+    // Stepping onto trigger pedal snaps bar + plays Snap + triggers instant shatter with 1s hold
     hb::physics::BallState ball;
-    hb::physics::BallPhysics::reset(ball, {0.0f, 0.0f, 0.0f});
+    hb::physics::BallPhysics::reset(ball, {0.0f, 36.0f, 100.0f});
     int32_t bonus_ticks = 0;
     std::vector<hb::game::GameEvent> events;
     dw.step_fixed(ball, cw, bonus_ticks, &events);
-    EXPECT_TRUE(ball.velocity.y >= 11.0f);
-    EXPECT_TRUE(has_event(events, hb::game::GameEvent::Kind::JumpPad));
+    bool saw_snap = false;
+    bool saw_break = false;
+    for (const auto& ev : events) {
+        if (ev.sfx_hint == "Snap") saw_snap = true;
+        if (ev.kind == hb::game::GameEvent::Kind::Shatter && ev.sfx_hint == "BallBreak") saw_break = true;
+    }
+    EXPECT_TRUE(saw_snap && saw_break);
+    EXPECT_TRUE(ball.needs_respawn && ball.death_pending &&
+                ball.shatter_hold_ticks == hb::physics::BallState::kShatterHoldTicks);
+    EXPECT_TRUE(trap.sub_state == 1);
+
+    // Fast 6-tick (60 ms) snap closes wire bar completely to pi rad
+    for (int t = 0; t < hb::game::DynamicWorld::kMouseTrapSnapTicks; ++t) {
+        dw.step_kinematics_pre_physics();
+    }
+    EXPECT_TRUE(trap.sub_state == 2 && std::abs(trap.anim_angle - hb::math::kPi) < 1e-4f);
+
+    // Hold closed 200 ticks then re-arm smoothly in 40 ticks
+    for (int t = 0; t < hb::game::DynamicWorld::kMouseTrapHoldTicks; ++t) {
+        dw.step_kinematics_pre_physics();
+    }
+    EXPECT_TRUE(trap.sub_state == 3);
+    for (int t = 0; t < hb::game::DynamicWorld::kMouseTrapRearmTicks; ++t) {
+        dw.step_kinematics_pre_physics();
+    }
+    EXPECT_TRUE(trap.sub_state == 0 && std::abs(trap.anim_angle) < 1e-5f);
+
+    // Immediate re-arm on reset_ball_interactions() and reset()
+    hb::physics::BallPhysics::reset(ball, {0.0f, 36.0f, 100.0f});
+    dw.step_fixed(ball, cw, bonus_ticks, nullptr);
+    EXPECT_TRUE(trap.sub_state == 1);
+    dw.reset_ball_interactions();
+    EXPECT_TRUE(trap.sub_state == 0 && std::abs(trap.anim_angle) < 1e-6f);
+    dw.step_fixed(ball, cw, bonus_ticks, nullptr);
+    dw.reset();
+    EXPECT_TRUE(trap.sub_state == 0 && std::abs(trap.anim_angle) < 1e-6f);
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // Verify ALL real MouseTrap instances across Race 3 (3) and Race 14 (2)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    struct TrapCase { const char* file; const char* stem; size_t expected_count; };
+    const TrapCase cases[] = {
+        {"Level2.MESHWORLD", "Level2", 3},
+        {"Level10.MESHWORLD", "Level10", 2},
+    };
+    for (const auto& tc : cases) {
+        const fs::path p = levels_dir / tc.file;
+        if (!fs::exists(p)) {
+            continue;
+        }
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(p.string());
+        EXPECT_TRUE(loaded.ok);
+        hb::physics::CollisionWorld rcw;
+        rcw.build_from_meshworld(loaded.world);
+        hb::game::DynamicWorld rdw;
+        rdw.build_from_meshworld(loaded.world, tc.stem);
+        EXPECT_TRUE(rdw.count_kind(hb::game::DynamicEntityKind::MouseTrap) == tc.expected_count);
+
+        for (size_t i = 0; i < rdw.entities().size(); ++i) {
+            if (rdw.entities()[i].kind != hb::game::DynamicEntityKind::MouseTrap) {
+                continue;
+            }
+            rdw.reset();
+            const auto& mt = rdw.entities()[i];
+            EXPECT_TRUE(mt.sub_state == 0 && std::abs(mt.anim_angle) < 1e-6f);
+            const hb::math::Quat q =
+                hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, mt.base_rot_rad.y);
+            const hb::math::Vec3 pedal_world = mt.position + q.rotate({0.0f, 36.0f, 100.0f});
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, pedal_world);
+            events.clear();
+            rdw.step_interactions_post_physics(b, rcw, bonus_ticks, &events);
+            EXPECT_TRUE(b.needs_respawn && b.shatter_hold_ticks == hb::physics::BallState::kShatterHoldTicks);
+            EXPECT_TRUE(rdw.entities()[i].sub_state == 1);
+            rdw.reset();
+            EXPECT_TRUE(rdw.entities()[i].sub_state == 0 && std::abs(rdw.entities()[i].anim_angle) < 1e-6f);
+        }
+    }
+#endif
 }
 
 void test_hamster_mesh_animations_and_ball_fx() {
@@ -282,7 +372,7 @@ void test_hamster_mesh_animations_and_ball_fx() {
     EXPECT_TRUE(is_finite_mat4(ball.hamster_model_matrix(1.0f)));
 
     // Shatter FX halves
-    ball.shatter_fx_ticks = 45;
+    ball.shatter_fx_ticks = hb::physics::BallState::kShatterHoldTicks;
     ball.shatter_origin = {10.0f, 20.0f, 30.0f};
     EXPECT_TRUE(ball.shatter_fx_alpha() > 0.99f);
     EXPECT_TRUE(is_finite_mat4(ball.shatter_half_model_matrix(0)));
@@ -1115,7 +1205,8 @@ void test_batch4_obstacles_and_fan_alignment() {
         EXPECT_TRUE(got_thwomp);
         EXPECT_TRUE(got_shatter);
         EXPECT_TRUE(ball.needs_respawn && ball.death_pending);
-        EXPECT_TRUE(ball.shatter_fx_ticks == 45 && ball.broken_total_count == 1);
+        EXPECT_TRUE(ball.shatter_fx_ticks == hb::physics::BallState::kShatterHoldTicks &&
+                    ball.broken_total_count == 1);
 
         dw.reset_ball_interactions();
         EXPECT_TRUE(dw.entities()[0].sub_state == 0);
@@ -5325,7 +5416,7 @@ int main() {
     test_badball_collision_and_patrol();
     test_fan_wind_and_speed_cylinder();
     test_timebutton_secret_glassbonus_and_reset();
-    test_mousetrap_launch();
+    test_mousetrap_snap_shatter_and_rearm();
     test_hamster_mesh_animations_and_ball_fx();
     test_gear_z_fighting_micro_offset();
     test_dynamic_tilting_platform_collision_and_slide();

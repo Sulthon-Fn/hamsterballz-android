@@ -69,6 +69,11 @@ struct BallState {
     static constexpr float kSawSlowSpeedMult = 0.55f;       // 45% speed reduction while slowed by handsaw
     static constexpr int32_t kSawSlowDurationTicks = 120;   // 1.20 s temporary slow @ 100 Hz (0.90s full + 0.30s smooth recovery)
     static constexpr int32_t kSawSlowRecoveryTicks = 30;    // 0.30 s smooth blend back to 1.0x
+    static constexpr int32_t kShatterHoldTicks = 100;       // 1.00 s shatter camera hold before respawn @ 100 Hz
+    static constexpr float kFatalFallHeight = 360.0f;       // ~13.8x ball radius: fatal fall shatter threshold
+    static constexpr float kMediumFallHeight = kFatalFallHeight * 0.5f;  // 180.0f: 40% slow debuff threshold
+    static constexpr float kMediumFallSlowFactor = 0.60f;   // 40% slow (60% effective speed) on medium-height landing
+    static constexpr int32_t kMediumFallSlowTicks = 50;     // 0.50 s medium-fall slow duration @ 100 Hz
     static constexpr float kInputDriveGain = 0.40f;      // calibrated drive gain on 0.12/0.18 input (unconfirmed in RE)
     static constexpr float kGravityPerTick = 0.120f;     // calibrated grounded baseline gravity (state = 1.25)
     static constexpr float kAirGravityPerTick = 0.170f;  // calibrated freefall gravity (state = 5.0)
@@ -146,8 +151,11 @@ struct BallState {
     int32_t death_pending_ticks = 0;    // safety counter for E:LIMIT / E:SAFESWITCH fall
     int32_t slow_timer = 0;             // temporary slow effect duration (ticks)
     float slow_factor = 1.0f;           // active speed scale while slow_timer > 0
+    int32_t slow_recovery_ticks = kSawSlowRecoveryTicks;  // 0 = hard duration (medium fall), >0 = smooth blend
     int32_t airborne_ticks = 0;
     float fall_distance = 0.0f;
+    float air_peak_height = 0.0f;
+    bool has_air_peak = false;
 
     /** E:SAFESWITCH(X) 2-char filter (e.g. "(B"), persisted across respawns (Ball+0xC2C). */
     std::string safespot_filter;
@@ -180,12 +188,15 @@ struct BallState {
     float hamster_spin_speed = 0.0f;
 
     // M3B-2 visual FX states (dizzy halo, shatter break halves, victory hop)
-    int32_t shatter_fx_ticks = 0;       // 45 ticks = 0.45s on shatter
+    int32_t shatter_hold_ticks = 0;     // 100 ticks = 1.0s camera hold before respawn
+    int32_t shatter_fx_ticks = 0;       // 100 ticks = 1.0s shatter halves FX
     hb::math::Vec3 shatter_origin{0.0f, 0.0f, 0.0f};
     float dizzy_halo_angle = 0.0f;
     float victory_anim_time = 0.0f;
 
     uint64_t tick_count = 0;
+
+    [[nodiscard]] bool is_shattered() const noexcept { return needs_respawn; }
 
     [[nodiscard]] hb::math::Vec3 gravity_dir() const;
     [[nodiscard]] hb::math::Vec3 up_dir() const { return -gravity_dir(); }
@@ -235,10 +246,11 @@ public:
     /** Grants dizzy immunity matching Ball_DizzyImmunity (0x00402400). */
     static void grant_dizzy_immunity(BallState& ball, int32_t frames);
 
-    /** Applies a temporary movement slow effect (reduces drive & max speed, recovers smoothly). */
+    /** Applies a temporary movement slow effect (reduces drive & max speed, recovers smoothly when recovery_ticks > 0). */
     static void apply_temporary_slow(BallState& ball,
                                      int32_t duration_ticks = BallState::kSawSlowDurationTicks,
-                                     float factor = BallState::kSawSlowSpeedMult);
+                                     float factor = BallState::kSawSlowSpeedMult,
+                                     int32_t recovery_ticks = BallState::kSawSlowRecoveryTicks);
 
     /** Applies Odd Race E:SHRINK / E:GROW (0x00402200 / 0x00402270). */
     static void shrink(BallState& ball);
@@ -265,6 +277,11 @@ public:
                              float input_magnitude,
                              std::vector<PhysicsEvent>* out_events = nullptr);
 
+    /** Immediately triggers instant shatter, locking position & arming the 1.0s camera hold. */
+    static void trigger_shatter(BallState& ball,
+                                const char* reason,
+                                std::vector<PhysicsEvent>* out_events = nullptr);
+
     /** Respawns the ball at the nearest qualifying SAFESPOT via LGP (Ball_FindClosestRespawnPoint). */
     static bool respawn_at_safespot(BallState& ball,
                                     const CollisionWorld& world,
@@ -273,9 +290,6 @@ public:
 private:
     static void apply_dizzy_trajectory(BallState& ball,
                                        std::vector<PhysicsEvent>* out_events);
-    static void trigger_shatter(BallState& ball,
-                                const char* reason,
-                                std::vector<PhysicsEvent>* out_events);
     static void process_triggers(BallState& ball,
                                  const CollisionWorld& world,
                                  std::vector<PhysicsEvent>* out_events,

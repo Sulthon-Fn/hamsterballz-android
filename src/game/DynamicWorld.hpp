@@ -238,6 +238,10 @@ public:
     // Race 14 (Level10 / Master): CP (A) one-shot breakable bridge (BBRIDGE1 & BBRIDGE2)
     static constexpr int32_t kBreakBridgeDurTicks = 50;        // 500 ms one-shot collapse @ 100 Hz
     static constexpr float kBreakBridgeDropDepth = 420.0f;     // full downward drop distance over 500 ms
+    // AllRace lethal snapping MouseTrap (Race 3 Intermediate x3, Race 14 Master x2)
+    static constexpr int32_t kMouseTrapSnapTicks = 6;          // 60 ms ultra-fast wire bar snap @ 100 Hz
+    static constexpr int32_t kMouseTrapHoldTicks = 200;        // 2.00 s hold closed before re-arming
+    static constexpr int32_t kMouseTrapRearmTicks = 40;        // 0.40 s smooth re-arm back to open
     static constexpr float kToobSpinnyAngularSpeed = 0.0055f;  // rad/tick @ 100 Hz (0.55 rad/s, 31.5 deg/s)
     // Race 10 (Level8 / Toob): reciprocating handsaws (SAW on SawPath, SAW2 on SmallSawPath)
     static constexpr float kHandsawStrokeAmp = 24.0f;            // +/-24u vertical reciprocating cut stroke along local Y

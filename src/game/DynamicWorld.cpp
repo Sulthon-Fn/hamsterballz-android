@@ -127,7 +127,6 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
         case DynamicEntityKind::WaterWheel:
         case DynamicEntityKind::Windmill:
         case DynamicEntityKind::Chomper:
-        case DynamicEntityKind::MouseTrap:
         case DynamicEntityKind::Catapult:
         case DynamicEntityKind::Bonk:
         case DynamicEntityKind::Trapdoor:
@@ -860,6 +859,14 @@ void DynamicWorld::reset_ball_interactions() {
                     e.cooldown_ticks = 0;
                 }
                 break;
+            case DynamicEntityKind::MouseTrap:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.action_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                break;
             case DynamicEntityKind::SpeedCylinder:
             case DynamicEntityKind::WaterWheel:
             case DynamicEntityKind::Swirl:
@@ -1062,6 +1069,10 @@ std::vector<std::string> DynamicWorld::unique_asset_paths() const {
     for (const auto& e : initial_entities_) {
         push(e.primary_asset);
         push(e.secondary_asset);
+        if (e.kind == DynamicEntityKind::MouseTrap) {
+            push("Levels/MouseTrap.MESHWORLD#base");
+            push("Levels/MouseTrap.MESHWORLD#bar");
+        }
     }
     return out;
 }
@@ -1262,7 +1273,13 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "MOUSETRAP")) {
             e.kind = DynamicEntityKind::MouseTrap;
             e.primary_asset = "Levels/MouseTrap.MESHWORLD";
-            e.radius = 42.0f;
+            // CreateMouseTrap (0x0040BF50): 360 - rotY converts DX LH yaw to OpenGL RH world yaw.
+            e.base_rot_rad = {0.0f, -rp.rotation.y * hb::math::kDegToRad, 0.0f};
+            e.radius = 58.0f;
+            e.sub_state = 0;
+            e.state_ticks = 0;
+            e.anim_angle = 0.0f;
+            e.prev_anim_angle = 0.0f;
         } else if (starts_with(match_name, "DRAWBRIDGE")) {
             e.kind = DynamicEntityKind::Bridge;
             e.primary_asset = "Levels/Level4-Drawbridge.MESHWORLD";
@@ -2035,11 +2052,39 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             }
             break;
         case DynamicEntityKind::MouseTrap:
-            if (e.action_ticks > 0) {
-                const float t = static_cast<float>(e.action_ticks) / 30.0f;
-                e.anim_angle = std::sin(t * hb::math::kPi) * 0.95f;
+            if (e.sub_state == 0) {
+                e.anim_angle = 0.0f;
+                e.state_ticks = 0;
+            } else if (e.sub_state == 1) {
+                ++e.state_ticks;
+                const float u = std::clamp(
+                    static_cast<float>(e.state_ticks) / static_cast<float>(kMouseTrapSnapTicks),
+                    0.0f, 1.0f);
+                e.anim_angle = hb::math::kPi * (u * u);
+                if (e.state_ticks >= kMouseTrapSnapTicks) {
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                    e.anim_angle = hb::math::kPi;
+                }
+            } else if (e.sub_state == 2) {
+                ++e.state_ticks;
+                e.anim_angle = hb::math::kPi;
+                if (e.state_ticks >= kMouseTrapHoldTicks) {
+                    e.sub_state = 3;
+                    e.state_ticks = 0;
+                }
             } else {
-                e.anim_angle *= 0.85f;
+                ++e.state_ticks;
+                const float u = std::clamp(
+                    static_cast<float>(e.state_ticks) / static_cast<float>(kMouseTrapRearmTicks),
+                    0.0f, 1.0f);
+                const float s = u * u * (3.0f - 2.0f * u);
+                e.anim_angle = hb::math::kPi * (1.0f - s);
+                if (e.state_ticks >= kMouseTrapRearmTicks) {
+                    e.sub_state = 0;
+                    e.state_ticks = 0;
+                    e.anim_angle = 0.0f;
+                }
             }
             break;
         case DynamicEntityKind::Catapult:
@@ -2884,17 +2929,24 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             case DynamicEntityKind::MouseTrap:
-                if (e.cooldown_ticks == 0 && dist <= 58.0f) {
-                    e.action_ticks = 30;
-                    e.cooldown_ticks = 80;
-                    ball.velocity.y = std::max(ball.velocity.y, 11.0f);
-                    const hb::math::Vec3 fwd =
-                        hb::math::Mat4::rotate_y(e.base_rot_rad.y)
-                            .transform_point({0.0f, 0.0f, -1.0f})
-                            .normalized({0.0f, 0.0f, -1.0f});
-                    ball.velocity += fwd * 2.5f;
-                    ball.on_ground = false;
-                    push_event(out_events, GameEvent::Kind::JumpPad, "SNAP!", 0, e.position, "Snap");
+                if (e.sub_state == 0 && e.cooldown_ticks == 0 && !ball.needs_respawn) {
+                    const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
+                    const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+                    const hb::math::Vec3 local = inv_base_q.rotate(ball.position - e.position);
+                    const bool in_trap =
+                        (std::abs(local.x) <= 75.0f &&
+                         local.z >= -40.0f && local.z <= 145.0f &&
+                         local.y >= -10.0f && local.y <= 68.0f);
+                    if (in_trap) {
+                        e.sub_state = 1;
+                        e.state_ticks = 0;
+                        e.cooldown_ticks = 30;
+                        const bool was_shrunk = ball.is_shrunk;
+                        hb::physics::BallPhysics::trigger_shatter(ball, "SNAPPED!", nullptr);
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "Snap");
+                        push_event(out_events, GameEvent::Kind::Shatter, "SNAPPED!", 0, ball.position,
+                                   was_shrunk ? "BallBreakSmall" : "BallBreak");
+                    }
                 }
                 break;
             case DynamicEntityKind::Catapult: {
@@ -3329,16 +3381,11 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 if (e.cooldown_ticks == 0 && !ball.needs_respawn && head_dist <= (ball.radius + e.radius)) {
                     e.cooldown_ticks = 30;
-                    ball.velocity = {};
-                    ball.force_accum = {};
-                    ball.death_pending = true;
-                    ball.needs_respawn = true;
-                    ball.in_tube = true;
-                    ball.shatter_fx_ticks = 45;
-                    ball.shatter_origin = ball.position;
-                    ++ball.broken_total_count;
+                    const bool was_shrunk = ball.is_shrunk;
+                    hb::physics::BallPhysics::trigger_shatter(ball, "SMASHED!", nullptr);
                     push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
-                    push_event(out_events, GameEvent::Kind::Shatter, "SMASHED!", 0, ball.position, "BallBreak");
+                    push_event(out_events, GameEvent::Kind::Shatter, "SMASHED!", 0, ball.position,
+                               was_shrunk ? "BallBreakSmall" : "BallBreak");
                 }
                 break;
             }
@@ -3589,6 +3636,32 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             out_items.push_back(DynamicRenderItem{
                 e.secondary_asset,
                 fan_m * hb::math::Mat4::rotate_x(angle) * hb::math::Mat4::scale(e.scale),
+                1.0f,
+                false,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
+            });
+            continue;
+        }
+
+        if (e.kind == DynamicEntityKind::MouseTrap) {
+            out_items.push_back(DynamicRenderItem{
+                "Levels/MouseTrap.MESHWORLD#base",
+                base_m * hb::math::Mat4::scale(e.scale),
+                1.0f,
+                false,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
+            });
+            const hb::math::Mat4 bar_pivot =
+                hb::math::Mat4::translate({0.0f, 33.5f, 0.0f}) *
+                hb::math::Mat4::rotate_x(angle) *
+                hb::math::Mat4::translate({0.0f, -33.5f, 0.0f});
+            out_items.push_back(DynamicRenderItem{
+                "Levels/MouseTrap.MESHWORLD#bar",
+                base_m * bar_pivot * hb::math::Mat4::scale(e.scale),
                 1.0f,
                 false,
                 {1.0f, 1.0f, 1.0f},

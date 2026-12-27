@@ -139,6 +139,8 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
         hb::physics::BallPhysics::apply_force_v2(ball, input_dir.normalized(), input_mag);
     }
 
+    const bool was_shattered = ball.needs_respawn;
+
     scratch_dynamic_colliders_.clear();
     if (dynamic_world != nullptr) {
         dynamic_world->step_kinematics_pre_physics();
@@ -149,10 +151,15 @@ void RaceController::step_fixed(hb::physics::BallState& ball,
     hb::physics::BallPhysics::step_fixed(
         ball, world, &scratch_phys_events_, scratch_dynamic_colliders_);
 
-    if (ball.needs_respawn) {
-        hb::physics::BallPhysics::respawn_at_safespot(ball, world, &scratch_phys_events_);
-        if (dynamic_world != nullptr) {
-            dynamic_world->reset_ball_interactions();
+    if (was_shattered && ball.needs_respawn) {
+        if (ball.shatter_hold_ticks > 0) {
+            --ball.shatter_hold_ticks;
+        }
+        if (ball.shatter_hold_ticks <= 0) {
+            hb::physics::BallPhysics::respawn_at_safespot(ball, world, &scratch_phys_events_);
+            if (dynamic_world != nullptr) {
+                dynamic_world->reset_ball_interactions();
+            }
         }
     }
 
