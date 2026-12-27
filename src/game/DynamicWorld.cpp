@@ -116,8 +116,8 @@ hb::math::Quat base_rotation_quat(const hb::math::Vec3& rot_rad) {
 hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float angle2) {
     switch (e.kind) {
         case DynamicEntityKind::Wobbly:
-            return (hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1) *
-                    hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle2))
+            return (hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, angle2) *
+                    hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, angle1))
                 .normalized();
         case DynamicEntityKind::Wavy:
         case DynamicEntityKind::SpeedCylinder:
@@ -1545,9 +1545,9 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                     e.wobbly_min_tilt_z = -0.14f;
                     e.wobbly_max_tilt_z = 0.14f;
                     break;
-                case 2:  // Long Z-aligned platforms (#1 & #2): single-axis X only (diag NE-SW)
-                    e.wobbly_min_tilt_x = -0.13f;
-                    e.wobbly_max_tilt_x = 0.13f;
+                case 2:  // Long Z-aligned platforms (#1 & #2): single-axis X only (diag SW-NE), exact -8.0 deg flush at green-post seam
+                    e.wobbly_min_tilt_x = -8.0f * hb::math::kDegToRad;
+                    e.wobbly_max_tilt_x =  8.0f * hb::math::kDegToRad;
                     e.wobbly_min_tilt_z = 0.0f;
                     e.wobbly_max_tilt_z = 0.0f;
                     break;
@@ -1569,17 +1569,17 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                     e.wobbly_min_tilt_z = 0.0f;
                     e.wobbly_max_tilt_z = 0.0f;
                     break;
-                case 6:  // Lower warning '!' stepped platform: 2-axis tight cap for smooth transitions
-                    e.wobbly_min_tilt_x = -0.10f;
+                case 6:  // Lower warning '!' stepped platform: 2-axis with exact (-10, -10) deg flush V-corner seam into CP (B)
+                    e.wobbly_min_tilt_x = -10.0f * hb::math::kDegToRad;
                     e.wobbly_max_tilt_x = 0.10f;
-                    e.wobbly_min_tilt_z = -0.10f;
+                    e.wobbly_min_tilt_z = -10.0f * hb::math::kDegToRad;
                     e.wobbly_max_tilt_z = 0.10f;
                     break;
-                case 7:  // Final curved X-aligned bridge: single-axis Z only (diag NW-SE)
-                    e.wobbly_min_tilt_x = 0.0f;
-                    e.wobbly_max_tilt_x = 0.0f;
-                    e.wobbly_min_tilt_z = -0.10f;
-                    e.wobbly_max_tilt_z = 0.10f;
+                case 7:  // Curved bridge after CP (B): single-axis X only (diag SW-NE / kiri-bawah <-> kanan-atas), Z locked to 0
+                    e.wobbly_min_tilt_x = -7.0f * hb::math::kDegToRad;
+                    e.wobbly_max_tilt_x =  7.0f * hb::math::kDegToRad;
+                    e.wobbly_min_tilt_z = 0.0f;
+                    e.wobbly_max_tilt_z = 0.0f;
                     break;
                 default:
                     e.wobbly_min_tilt_x = -kWobblyMaxTiltRad;

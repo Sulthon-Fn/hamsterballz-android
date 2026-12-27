@@ -2940,7 +2940,8 @@ void test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border() {
                 EXPECT_TRUE(e.wobbly_min_tilt_z == 0.0f && e.wobbly_max_tilt_z == 0.0f);
                 ++w5_checked;
             } else if (e.primary_asset.find("Wobbly7") != std::string::npos) {
-                EXPECT_TRUE(e.wobbly_min_tilt_x == 0.0f && e.wobbly_max_tilt_x == 0.0f);
+                EXPECT_TRUE(e.wobbly_min_tilt_z == 0.0f && e.wobbly_max_tilt_z == 0.0f &&
+                            e.wobbly_min_tilt_x < -0.10f && e.wobbly_max_tilt_x > 0.10f);
                 ++w7_checked;
             }
         }
@@ -4746,6 +4747,273 @@ void test_race10_handsaw_motion_mild_bounce_and_slow() {
 #endif
 }
 
+void test_race11_wobbly_seams_and_cpb_diagonal_lock() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+    auto make_flat_deck = [&](float xmin, float xmax, float y, float zmin, float zmax) {
+        auto cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.push_back(make_tri({xmin, y, zmin}, {xmin, y, zmax}, {xmax, y, zmax}));
+        tris.push_back(make_tri({xmin, y, zmin}, {xmax, y, zmax}, {xmax, y, zmin}));
+        cw->build_from_triangles(std::move(tris));
+        return cw;
+    };
+
+    // 1. CI-safe synthetic verification of WOBBLY2 (-8 deg X), WOBBLY6 (-10,-10 deg Rz*Rx), and WOBBLY7 (X-only +/-7 deg)
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("WOBBLY2", 0.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("WOBBLY6", 1000.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("WOBBLY7", 2000.0f, 0.0f, 0.0f));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level7");
+        dw.register_prefab_collider("Levels/Level7-Wobbly2.MESHWORLD", make_flat_deck(-150.0f, 150.0f, 0.0f, -350.0f, 350.0f));
+        dw.register_prefab_collider("Levels/Level7-Wobbly6.MESHWORLD", make_flat_deck(-350.0f, 350.0f, 0.0f, -350.0f, 350.0f));
+        dw.register_prefab_collider("Levels/Level7-Wobbly7.MESHWORLD", make_flat_deck(-200.0f, 200.0f, 0.0f, -250.0f, 250.0f));
+
+        hb::physics::CollisionWorld empty_cw;
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+
+        // WOBBLY2: hold ball at -Z edge -> tilts to exact -8.0 deg with Z strictly 0
+        {
+            dw.reset();
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, {80.0f, 26.5f, -280.0f});
+            float min_ax = 0.0f;
+            for (int t = 0; t < 240; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                b.on_ground = true;
+                b.position = {80.0f, 26.5f, -280.0f};
+                dw.step_interactions_post_physics(b, empty_cw, bonus, nullptr);
+                EXPECT_TRUE(dw.entities()[0].anim_angle_secondary == 0.0f);
+                min_ax = std::min(min_ax, dw.entities()[0].anim_angle);
+            }
+            const auto& w2 = dw.entities()[0];
+            EXPECT_TRUE(w2.anim_angle_secondary == 0.0f);
+            EXPECT_TRUE(min_ax <= -8.0f * hb::math::kDegToRad + 0.005f);
+            EXPECT_TRUE(min_ax >= -8.0f * hb::math::kDegToRad - 1e-4f);
+        }
+
+        // WOBBLY6: hold ball at (+X, -Z) V-corner -> reaches (-10, -10) deg and obeys Rz * Rx composition
+        {
+            dw.reset();
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, {1280.0f, 26.5f, -280.0f});
+            float min_ax = 0.0f;
+            float min_az = 0.0f;
+            for (int t = 0; t < 260; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                b.on_ground = true;
+                b.position = dw.entities()[1].home_pos +
+                             dw.entities()[1].world_rot.rotate({280.0f, 26.5f, -280.0f});
+                dw.step_interactions_post_physics(b, empty_cw, bonus, nullptr);
+                min_ax = std::min(min_ax, dw.entities()[1].anim_angle);
+                min_az = std::min(min_az, dw.entities()[1].anim_angle_secondary);
+            }
+            EXPECT_TRUE(min_ax <= -10.0f * hb::math::kDegToRad + 0.005f);
+            EXPECT_TRUE(min_az <= -10.0f * hb::math::kDegToRad + 0.005f);
+            const float ax = -10.0f * hb::math::kDegToRad;
+            const float az = -10.0f * hb::math::kDegToRad;
+            const hb::math::Quat q_rz_rx =
+                (hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, az) *
+                 hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, ax))
+                    .normalized();
+            const hb::math::Vec3 corner_rzrx = q_rz_rx.rotate({350.0f, 256.25f, -350.0f});
+            EXPECT_TRUE(std::abs(corner_rzrx.x - 377.95f) < 0.5f &&
+                        std::abs(corner_rzrx.y - 127.89f) < 0.5f &&
+                        std::abs(corner_rzrx.z - (-389.18f)) < 0.5f);
+        }
+
+        // WOBBLY7: hold ball off-center in both +X and +Z -> tilts ONLY around X (+/-7.0 deg), Z strictly 0
+        {
+            dw.reset();
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, {2120.0f, 26.5f, 180.0f});
+            float max_ax = 0.0f;
+            for (int t = 0; t < 240; ++t) {
+                cols.clear();
+                dw.step_kinematics_pre_physics();
+                dw.collect_colliders(cols);
+                b.on_ground = true;
+                b.position = {2120.0f, 26.5f, 180.0f};
+                dw.step_interactions_post_physics(b, empty_cw, bonus, nullptr);
+                EXPECT_TRUE(dw.entities()[2].anim_angle_secondary == 0.0f);
+                max_ax = std::max(max_ax, dw.entities()[2].anim_angle);
+            }
+            const auto& w7 = dw.entities()[2];
+            EXPECT_TRUE(w7.anim_angle_secondary == 0.0f);
+            EXPECT_TRUE(max_ax > 0.05f &&
+                        max_ax <= 7.0f * hb::math::kDegToRad + 1e-4f);
+            dw.reset_ball_interactions();
+            EXPECT_TRUE(w7.anim_angle == 0.0f && w7.anim_angle_secondary == 0.0f);
+        }
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level7.MESHWORLD seam flushness & CP (B) WOBBLY7 single-axis diagonal verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        if (fs::exists(levels_dir / "Level7.MESHWORLD")) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(
+                (levels_dir / "Level7.MESHWORLD").string());
+            EXPECT_TRUE(wres.ok);
+            hb::physics::CollisionWorld cw;
+            cw.build_from_meshworld(wres.world);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(wres.world, "Level7");
+            dw.load_prefab_colliders(levels_dir.string());
+
+            const hb::game::DynamicEntity* w2_2 = nullptr;
+            const hb::game::DynamicEntity* w6 = nullptr;
+            const hb::game::DynamicEntity* w7 = nullptr;
+            int w2_seen = 0;
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::Wobbly) {
+                    if (e.primary_asset.find("Wobbly2") != std::string::npos) {
+                        if (++w2_seen == 2) {
+                            w2_2 = &e;
+                        }
+                    } else if (e.primary_asset.find("Wobbly6") != std::string::npos) {
+                        w6 = &e;
+                    } else if (e.primary_asset.find("Wobbly7") != std::string::npos) {
+                        w7 = &e;
+                    }
+                }
+            }
+            EXPECT_TRUE(w2_2 != nullptr && w6 != nullptr && w7 != nullptr);
+
+            // Seam 1: WOBBLY2 #2 (-Z lip at -8.0 deg) matches static ramp lip (1537.95, -2512.31, -1639.06)
+            if (w2_2 != nullptr) {
+                const hb::math::Quat q_seam =
+                    hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, w2_2->wobbly_min_tilt_x);
+                const hb::math::Vec3 lip_w =
+                    w2_2->home_pos + q_seam.rotate({0.0f, 317.21f, -363.83f});
+                EXPECT_TRUE(std::abs(lip_w.y - (-2512.31f)) <= 1.0f);
+                EXPECT_TRUE(std::abs(lip_w.z - (-1639.06f)) <= 1.0f);
+
+                // Roll a ball smoothly across WOBBLY2 #2's -Z seam (starting on top of surface y=-2458.6)
+                dw.reset();
+                hb::physics::BallState b;
+                hb::physics::BallPhysics::reset(b, {1487.95f, -2458.59f + 26.5f, -1480.0f});
+                b.velocity = {0.0f, 0.0f, -1.5f};
+                std::vector<hb::physics::DynamicColliderInstance> cols;
+                int32_t bonus = 0;
+                bool crossed = false;
+                for (int t = 0; t < 200; ++t) {
+                    cols.clear();
+                    dw.step_kinematics_pre_physics();
+                    dw.collect_colliders(cols);
+                    hb::physics::BallPhysics::apply_force_v2(b, {0.0f, 0.0f, -1.0f}, 0.12f);
+                    hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+                    dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+                    if (b.position.z < -1660.0f && b.position.y > -2560.0f) {
+                        crossed = true;
+                        break;
+                    }
+                }
+                EXPECT_TRUE(crossed && !b.needs_respawn && !b.death_pending);
+            }
+
+            // Seam 2: WOBBLY6 (+X, -Z) V-corner at (-10.0, -10.0) deg matches CP (B) lip (2195.82, -4005.23, -2502.55)
+            if (w6 != nullptr) {
+                const hb::math::Quat q_v =
+                    (hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, w6->wobbly_min_tilt_z) *
+                     hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, w6->wobbly_min_tilt_x))
+                        .normalized();
+                const hb::math::Vec3 v_w = w6->home_pos + q_v.rotate({350.0f, 256.25f, -350.0f});
+                const hb::math::Vec3 target_lip{2195.82f, -4005.23f, -2502.55f};
+                EXPECT_TRUE((v_w - target_lip).length() <= 1.0f);
+                const hb::math::Vec3 deck_n = q_v.rotate({0.0f, 1.0f, 0.0f}).normalized();
+                const hb::math::Vec3 cpb_n{0.171f, 0.970f, -0.174f};
+                EXPECT_TRUE(deck_n.dot(cpb_n) > 0.999f);
+
+                // Roll a ball smoothly from WOBBLY6 into CP (B) across the V-corner seam
+                dw.reset();
+                hb::physics::BallState b;
+                hb::physics::BallPhysics::reset(b, {2050.0f, -3840.0f, -2340.0f});
+                const hb::math::Vec3 diag_dir = hb::math::Vec3{1.0f, 0.0f, -1.0f}.normalized();
+                b.velocity = diag_dir * 1.8f;
+                std::vector<hb::physics::DynamicColliderInstance> cols;
+                int32_t bonus = 0;
+                bool crossed_v = false;
+                for (int t = 0; t < 240; ++t) {
+                    cols.clear();
+                    dw.step_kinematics_pre_physics();
+                    dw.collect_colliders(cols);
+                    hb::physics::BallPhysics::apply_force_v2(b, diag_dir, 0.12f);
+                    hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+                    dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+                    if (b.position.x > 2220.0f && b.position.z < -2510.0f && b.position.y > -4050.0f) {
+                        crossed_v = true;
+                        break;
+                    }
+                }
+                EXPECT_TRUE(crossed_v && !b.needs_respawn && !b.death_pending);
+            }
+
+            // Item 3: WOBBLY7 locked strictly to X-axis (kiri-bawah <-> kanan-atas), Z locked to 0
+            if (w7 != nullptr) {
+                EXPECT_TRUE(w7->wobbly_min_tilt_z == 0.0f && w7->wobbly_max_tilt_z == 0.0f);
+                EXPECT_TRUE(w7->wobbly_min_tilt_x < -0.12f && w7->wobbly_max_tilt_x > 0.12f);
+
+                // Both CP (B) and CP (C) seam points stay within <= 3.5 units vertically of -4030.47 even at full +/-7 deg
+                for (float ax : {w7->wobbly_min_tilt_x, 0.0f, w7->wobbly_max_tilt_x}) {
+                    const hb::math::Quat q = hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, ax);
+                    const hb::math::Vec3 p_b = w7->home_pos + q.rotate({0.22f, 250.0f, 0.0f});
+                    const hb::math::Vec3 p_c = w7->home_pos + q.rotate({480.61f, 250.0f, 0.0f});
+                    EXPECT_TRUE(std::abs(p_b.y - (-4030.47f)) <= 3.5f);
+                    EXPECT_TRUE(std::abs(p_c.y - (-4030.47f)) <= 3.5f);
+                }
+
+                // Drive onto -Z lobe and +Z lobe (both offset in +X): X tilts both ways, Z stays exactly 0
+                float min_ax = 0.0f, max_ax = 0.0f;
+                for (float dz : {-160.0f, 150.0f}) {
+                    dw.reset();
+                    hb::physics::BallState b;
+                    hb::physics::BallPhysics::reset(
+                        b, {w7->home_pos.x + 240.0f, -3990.0f + 26.5f, w7->home_pos.z + dz});
+                    std::vector<hb::physics::DynamicColliderInstance> cols;
+                    int32_t bonus = 0;
+                    for (int t = 0; t < 160; ++t) {
+                        cols.clear();
+                        dw.step_kinematics_pre_physics();
+                        dw.collect_colliders(cols);
+                        hb::physics::BallPhysics::step_fixed(b, cw, nullptr, cols);
+                        dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+                        for (const auto& e : dw.entities()) {
+                            if (e.primary_asset.find("Wobbly7") != std::string::npos) {
+                                EXPECT_TRUE(e.anim_angle_secondary == 0.0f);
+                                min_ax = std::min(min_ax, e.anim_angle);
+                                max_ax = std::max(max_ax, e.anim_angle);
+                            }
+                        }
+                    }
+                }
+                EXPECT_TRUE(min_ax < -0.02f && max_ax > 0.02f);
+                dw.reset_ball_interactions();
+                for (const auto& e : dw.entities()) {
+                    if (e.primary_asset.find("Wobbly7") != std::string::npos) {
+                        EXPECT_TRUE(e.anim_angle == 0.0f && e.anim_angle_secondary == 0.0f);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -4781,6 +5049,7 @@ int main() {
     test_race7_trode_mild_slow_and_float();
     test_race7_visual_only_vanishing_bordered_tracks();
     test_race10_handsaw_motion_mild_bounce_and_slow();
+    test_race11_wobbly_seams_and_cpb_diagonal_lock();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
