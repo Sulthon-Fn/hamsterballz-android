@@ -107,6 +107,8 @@ struct BallState {
     bool has_last_valid_safespot = false;
     std::string last_valid_safespot_filter;
     GravityPlane last_valid_gravity_plane = GravityPlane::StandardY;
+    bool last_valid_is_shrunk = false;
+    float last_valid_safespot_radius = kNormalRadius;
 
     bool sweat_flag = false;            // Ball+0x260 (grip-climbing on steep slopes)
     bool sweat_flash_active = false;    // ToggleTimer.active (+0x268)

@@ -1463,11 +1463,13 @@ std::optional<hb::math::Vec3> CollisionWorld::find_closest_safespot(
         return res;
     }
 
-    // Pass 3a: any non-[X]/[Z] safespot within same-floor elevation band (last-resort anti-skip)
-    if (auto res = pick_best([&](const Safespot& sp) {
-            return sp.position.dot(up) >= same_floor_min_height;
-        })) {
-        return res;
+    // Pass 3a: any non-[X]/[Z] safespot within same-floor elevation band (last-resort anti-skip, unfiltered only)
+    if (filter_key.empty()) {
+        if (auto res = pick_best([&](const Safespot& sp) {
+                return sp.position.dot(up) >= same_floor_min_height;
+            })) {
+            return res;
+        }
     }
 
     // Pass 3b: closest matching safespot anywhere (only when nothing exists near/above LGP)

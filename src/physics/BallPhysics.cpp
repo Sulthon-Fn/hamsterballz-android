@@ -182,12 +182,14 @@ void BallPhysics::shrink(BallState& ball) {
     ball.is_shrunk = true;
     ball.radius = BallState::kShrunkRadius;
     ball.max_speed = BallState::kShrunkMaxSpeed;
+    ball.last_valid_is_shrunk = true;
 }
 
 void BallPhysics::grow(BallState& ball) {
     ball.is_shrunk = false;
     ball.radius = BallState::kNormalRadius;
     ball.max_speed = BallState::kDefaultMaxSpeed;
+    ball.last_valid_is_shrunk = false;
 }
 
 void BallPhysics::apply_dizzy_trajectory(BallState& ball,
@@ -245,24 +247,37 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
         ball.safespot_filter == ball.last_valid_safespot_filter) {
         ball.gravity_plane = ball.last_valid_gravity_plane;
     }
+    bool respawn_shrunk = ball.is_shrunk;
+    if (ball.has_last_valid_safespot &&
+        ball.safespot_filter == ball.last_valid_safespot_filter) {
+        respawn_shrunk = ball.last_valid_is_shrunk || ball.is_shrunk;
+    }
+    float active_radius = respawn_shrunk ? BallState::kShrunkRadius : BallState::kNormalRadius;
+
     const hb::math::Vec3 query_pos = ball.has_lgp ? ball.last_grounded_pos : ball.position;
     auto spot = world.find_closest_safespot(
-        query_pos, ball.radius, ball.safespot_filter, static_cast<int32_t>(ball.gravity_plane));
+        query_pos, active_radius, ball.safespot_filter, static_cast<int32_t>(ball.gravity_plane));
     if (ball.has_last_valid_safespot &&
         ball.safespot_filter == ball.last_valid_safespot_filter &&
         ball.last_valid_gravity_plane == ball.gravity_plane) {
         const hb::math::Vec3 up = ball.up_dir();
         if (!spot.has_value() ||
             spot->dot(up) < ball.last_valid_safespot.dot(up) - 120.0f) {
-            spot = ball.last_valid_safespot;
+            const float rad_delta = active_radius - ball.last_valid_safespot_radius;
+            spot = ball.last_valid_safespot + up * rad_delta;
         }
     }
     if (!spot.has_value() && ball.has_last_valid_safespot) {
         ball.gravity_plane = ball.last_valid_gravity_plane;
-        spot = ball.last_valid_safespot;
+        respawn_shrunk = ball.last_valid_is_shrunk;
+        active_radius = respawn_shrunk ? BallState::kShrunkRadius : BallState::kNormalRadius;
+        const float rad_delta = active_radius - ball.last_valid_safespot_radius;
+        spot = ball.last_valid_safespot + ball.up_dir() * rad_delta;
     }
     if (!spot.has_value()) {
-        spot = world.find_spawn_position(ball.radius, {0.0f, -1.0f, 0.0f});
+        respawn_shrunk = false;
+        active_radius = BallState::kNormalRadius;
+        spot = world.find_spawn_position(active_radius, {0.0f, -1.0f, 0.0f});
         if (spot.has_value()) {
             ball.gravity_plane = GravityPlane::StandardY;
         }
@@ -280,6 +295,8 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.has_last_valid_safespot = true;
     ball.last_valid_safespot_filter = ball.safespot_filter;
     ball.last_valid_gravity_plane = ball.gravity_plane;
+    ball.last_valid_is_shrunk = respawn_shrunk;
+    ball.last_valid_safespot_radius = active_radius;
     ball.velocity = {};
     ball.force_accum = {};
     ball.on_ground = true;
@@ -299,9 +316,9 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.zoop_cooldown = 0;
     ball.gravity_shift_cooldown = 15;
     ball.branch_cooldown = 0;
-    ball.is_shrunk = false;
-    ball.radius = BallState::kNormalRadius;
-    ball.max_speed = BallState::kDefaultMaxSpeed;
+    ball.is_shrunk = respawn_shrunk;
+    ball.radius = active_radius;
+    ball.max_speed = respawn_shrunk ? BallState::kShrunkMaxSpeed : BallState::kDefaultMaxSpeed;
     ball.gravity_state = BallState::kGravityStateGroundMin;
     ball.gravity_magnitude = BallState::kGravityStateAirMax;
     ball.sweat_flag = false;
@@ -530,6 +547,9 @@ void BallPhysics::process_triggers(BallState& ball,
                     ball.last_valid_safespot = *sp;
                     ball.has_last_valid_safespot = true;
                     ball.last_valid_safespot_filter = ball.safespot_filter;
+                    ball.last_valid_gravity_plane = ball.gravity_plane;
+                    ball.last_valid_is_shrunk = ball.is_shrunk;
+                    ball.last_valid_safespot_radius = ball.radius;
                 }
                 break;
 
@@ -565,6 +585,16 @@ void BallPhysics::process_triggers(BallState& ball,
                         ball.velocity = {0.0f, -1.0f, 0.0f};
                         ball.cam_snap_flag = true;
                     }
+                    if (auto sp = world.find_closest_safespot(
+                            ball.position, ball.radius, ball.safespot_filter,
+                            static_cast<int32_t>(ball.gravity_plane))) {
+                        ball.last_valid_safespot = *sp;
+                        ball.has_last_valid_safespot = true;
+                        ball.last_valid_safespot_filter = ball.safespot_filter;
+                        ball.last_valid_gravity_plane = ball.gravity_plane;
+                        ball.last_valid_is_shrunk = true;
+                        ball.last_valid_safespot_radius = ball.radius;
+                    }
                 }
                 break;
 
@@ -590,6 +620,9 @@ void BallPhysics::process_triggers(BallState& ball,
             }
 
             case TriggerKind::PipeRandom: {
+                if (ball.is_shrunk) {
+                    grow(ball);
+                }
                 const char* target =
                     ((ball.tick_count & 1U) == 0U) ? "PIPERANDOM1" : "PIPERANDOM2";
                 if (const auto pt = world.find_ref_point(target)) {
@@ -1195,6 +1228,8 @@ void BallPhysics::step_fixed(BallState& ball,
                 ball.has_last_valid_safespot = true;
                 ball.last_valid_safespot_filter = ball.safespot_filter;
                 ball.last_valid_gravity_plane = ball.gravity_plane;
+                ball.last_valid_is_shrunk = ball.is_shrunk;
+                ball.last_valid_safespot_radius = ball.radius;
             }
         }
     }

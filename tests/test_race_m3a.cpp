@@ -1817,6 +1817,300 @@ void test_race1_true_start_spawn_and_reset() {
     }
 }
 
+void test_race9_shrunk_respawn_preservation() {
+    std::cout << "\n=== Test 12: Race 9 Shrunk Ball Respawn Preservation ===\n";
+
+    constexpr float kNormalR = hb::physics::BallState::kNormalRadius;
+    constexpr float kShrunkR = hb::physics::BallState::kShrunkRadius;
+    constexpr float kBaseR = hb::physics::BallState::kMeshBaseRadius;
+
+    // 1. CI-safe synthetic mini-area course mirroring Level6.MESHWORLD:
+    //    Start deck at Y=200, E:SAFESWITCH(A) at Y=195, E:SHRINK at Y=155,
+    //    mini deck at Y=0 with SAFESPOT(A), E:LIMITPIPE1 at Y=-80, E:GROW exit at (250, 15, 0).
+    {
+        std::vector<std::string> names = {
+            "START_FLOOR",      // 0
+            "MINI_FLOOR",       // 1
+            "E:SAFESWITCH(A)",  // 2
+            "E:SHRINK",         // 3
+            "E:LIMITPIPE1",     // 4
+            "E:GROW",           // 5
+        };
+        std::vector<hb::physics::CollisionTriangle> tris;
+        // Start floor at Y=200
+        tris.push_back(make_tri({-300.0f, 200.0f, -150.0f}, {-300.0f, 200.0f, 150.0f},
+                                {-50.0f, 200.0f, 150.0f}, 0, hb::physics::TriggerKind::None, false));
+        tris.push_back(make_tri({-300.0f, 200.0f, -150.0f}, {-50.0f, 200.0f, 150.0f},
+                                {-50.0f, 200.0f, -150.0f}, 0, hb::physics::TriggerKind::None, false));
+        // Mini deck at Y=0
+        tris.push_back(make_tri({-150.0f, 0.0f, -150.0f}, {-150.0f, 0.0f, 150.0f},
+                                {400.0f, 0.0f, 150.0f}, 1, hb::physics::TriggerKind::None, false));
+        tris.push_back(make_tri({-150.0f, 0.0f, -150.0f}, {400.0f, 0.0f, 150.0f},
+                                {400.0f, 0.0f, -150.0f}, 1, hb::physics::TriggerKind::None, false));
+        // E:SAFESWITCH(A) at X=0, Y=195
+        tris.push_back(make_tri({-40.0f, 195.0f, -40.0f}, {-40.0f, 195.0f, 40.0f},
+                                {40.0f, 195.0f, 40.0f}, 2, hb::physics::TriggerKind::None, true));
+        tris.push_back(make_tri({-40.0f, 195.0f, -40.0f}, {40.0f, 195.0f, 40.0f},
+                                {40.0f, 195.0f, -40.0f}, 2, hb::physics::TriggerKind::None, true));
+        // E:SHRINK at X=0, Y=155
+        tris.push_back(make_tri({-40.0f, 155.0f, -40.0f}, {-40.0f, 155.0f, 40.0f},
+                                {40.0f, 155.0f, 40.0f}, 3, hb::physics::TriggerKind::None, true));
+        tris.push_back(make_tri({-40.0f, 155.0f, -40.0f}, {40.0f, 155.0f, 40.0f},
+                                {40.0f, 155.0f, -40.0f}, 3, hb::physics::TriggerKind::None, true));
+        // E:LIMITPIPE1 at Y=-80
+        tris.push_back(make_tri({-400.0f, -80.0f, -400.0f}, {-400.0f, -80.0f, 400.0f},
+                                {600.0f, -80.0f, 400.0f}, 4, hb::physics::TriggerKind::None, true));
+        tris.push_back(make_tri({-400.0f, -80.0f, -400.0f}, {600.0f, -80.0f, 400.0f},
+                                {600.0f, -80.0f, -400.0f}, 4, hb::physics::TriggerKind::None, true));
+        // E:GROW exit at X=250, Y=15
+        tris.push_back(make_tri({210.0f, 15.0f, -40.0f}, {210.0f, 15.0f, 40.0f},
+                                {290.0f, 15.0f, 40.0f}, 5, hb::physics::TriggerKind::None, true));
+        tris.push_back(make_tri({210.0f, 15.0f, -40.0f}, {290.0f, 15.0f, 40.0f},
+                                {290.0f, 15.0f, -40.0f}, 5, hb::physics::TriggerKind::None, true));
+
+        std::vector<hb::physics::Safespot> spots = {
+            {"SAFESPOT",    {-200.0f, 200.0f, 0.0f}},
+            {"SAFESPOT",    { 120.0f, 200.0f, 0.0f}},  // untagged trap spot near Y=195
+            {"SAFESPOT(A)", {  30.0f,   0.0f, 0.0f}},
+        };
+
+        hb::physics::CollisionWorld world;
+        world.build_from_triangles(tris, spots, names);
+
+        hb::game::RaceDefinition def;
+        def.index = 8;
+        def.xml_tag = "ODDRACE";
+        def.display_name = "Odd Race";
+        def.level_file = "Level6.MESHWORLD";
+
+        hb::game::RaceController rc;
+        hb::physics::BallState ball;
+        const hb::math::Vec3 start_pos{-200.0f, 200.0f + kNormalR + 0.5f, 0.0f};
+        rc.start_race(def, start_pos, ball, true);
+
+        // Pass through E:SAFESWITCH(A) then E:SHRINK (mirrors Level6 order!)
+        ball.position = {0.0f, 195.0f, 0.0f};
+        ball.prev_position = {0.0f, 205.0f, 0.0f};
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        expect_true(ball.safespot_filter == "(A", "Synthetic E:SAFESWITCH(A) sets filter to '(A'");
+
+        ball.position = {0.0f, 155.0f, 0.0f};
+        ball.prev_position = {0.0f, 165.0f, 0.0f};
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        expect_true(ball.is_shrunk &&
+                        std::abs(ball.radius - kShrunkR) < 1e-4f &&
+                        std::abs(ball.max_speed - hb::physics::BallState::kShrunkMaxSpeed) < 1e-4f &&
+                        std::abs(ball.mesh_scale() - kShrunkR / kBaseR) < 1e-4f &&
+                        ball.last_valid_is_shrunk &&
+                        ball.last_valid_safespot.y < 20.0f,
+                    "E:SHRINK sets shrunk state, radius=13, max_speed=2.5, and locks SAFESPOT(A)");
+
+        // Let ball settle grounded on mini floor at Y=0
+        ball.position = {30.0f, kShrunkR + 2.0f, 0.0f};
+        ball.prev_position = ball.position;
+        ball.velocity = {};
+        for (int t = 0; t < 40; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+        expect_true(ball.on_ground && ball.is_shrunk && std::abs(ball.position.y - kShrunkR) < 1.0f,
+                    "Shrunk ball settles flush on mini floor at y ~ 13.0");
+
+        // Death #1: fall into E:LIMITPIPE1 (OUT!) and verify respawn preserves shrunk state & flush Y
+        ball.position = {30.0f, -80.0f, 0.0f};
+        ball.prev_position = {30.0f, -60.0f, 0.0f};
+        ball.velocity = {0.0f, -8.0f, 0.0f};
+        ball.on_ground = false;
+        std::vector<hb::game::GameEvent> gev;
+        bool saw_respawn = false;
+        bool saw_small_break = false;
+        for (int t = 0; t < 160; ++t) {
+            gev.clear();
+            rc.step_fixed(ball, world, {}, 0.0f, &gev);
+            for (const auto& ge : gev) {
+                if (ge.kind == hb::game::GameEvent::Kind::Shatter && ge.sfx_hint == "BallBreakSmall") {
+                    saw_small_break = true;
+                }
+                if (ge.kind == hb::game::GameEvent::Kind::Respawn) {
+                    saw_respawn = true;
+                    expect_true(ball.position.y >= kShrunkR && ball.position.y <= kShrunkR + 1.0f,
+                                "Respawn Y is flush with shrunk radius (y=" +
+                                    std::to_string(ball.position.y) + ")");
+                }
+            }
+            if (saw_respawn) {
+                break;
+            }
+        }
+        expect_true(saw_respawn && saw_small_break,
+                    "Fall-off in mini area emits BallBreakSmall and respawns");
+        expect_true(ball.is_shrunk &&
+                        std::abs(ball.radius - kShrunkR) < 1e-4f &&
+                        std::abs(ball.max_speed - hb::physics::BallState::kShrunkMaxSpeed) < 1e-4f &&
+                        std::abs(ball.mesh_scale() - kShrunkR / kBaseR) < 1e-4f,
+                    "Respawn at SAFESPOT(A) preserves shrunk ball size, radius=13, max_speed=2.5");
+
+        // Advance past respawn stun fade-in (100 ticks) so ball is active and free to roll
+        for (int t = 0; t < 120; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+        expect_true(!ball.is_stunned && ball.is_shrunk && ball.on_ground &&
+                        std::abs(ball.position.y - kShrunkR) < 1.0f,
+                    "Shrunk ball stays grounded flush on mini floor through stun recovery");
+
+        // Death #2: immediate shatter respawn still preserves shrunk size & flush Y
+        ball.needs_respawn = true;
+        ball.position = {30.0f, -150.0f, 0.0f};
+        gev.clear();
+        rc.step_fixed(ball, world, {}, 0.0f, &gev);
+        expect_true(ball.is_shrunk &&
+                        std::abs(ball.radius - kShrunkR) < 1e-4f &&
+                        ball.position.y >= kShrunkR && ball.position.y <= kShrunkR + 1.0f,
+                    "Second shatter respawn preserves shrunk radius and flush Y");
+
+        // Wait past stun recovery before crossing E:GROW
+        for (int t = 0; t < 120; ++t) {
+            rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        }
+
+        // Cross E:GROW -> returns to normal size; subsequent respawn stays normal
+        ball.position = {250.0f, 15.0f, 0.0f};
+        ball.prev_position = {230.0f, 15.0f, 0.0f};
+        ball.velocity = {};
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        expect_true(!ball.is_shrunk &&
+                        std::abs(ball.radius - kNormalR) < 1e-4f &&
+                        std::abs(ball.max_speed - hb::physics::BallState::kDefaultMaxSpeed) < 1e-4f &&
+                        std::abs(ball.mesh_scale() - kNormalR / kBaseR) < 1e-4f &&
+                        !ball.last_valid_is_shrunk,
+                    "E:GROW restores normal ball size, radius=26, max_speed=5.0");
+
+        ball.needs_respawn = true;
+        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+        expect_true(!ball.is_shrunk &&
+                        std::abs(ball.radius - kNormalR) < 1e-4f &&
+                        ball.position.y >= kNormalR && ball.position.y <= kNormalR + 1.0f,
+                    "Respawn after E:GROW stays normal radius=26 flush on floor");
+
+        // Re-shrink then full RESET (retry_race) -> must restore normal size at start
+        hb::physics::BallPhysics::shrink(ball);
+        expect_true(ball.is_shrunk, "Ball re-shrunk before full RESET");
+        rc.retry_race(ball);
+        expect_true(!ball.is_shrunk &&
+                        !ball.last_valid_is_shrunk &&
+                        std::abs(ball.radius - kNormalR) < 1e-4f &&
+                        std::abs(ball.max_speed - hb::physics::BallState::kDefaultMaxSpeed) < 1e-4f &&
+                        ball.safespot_filter.empty() &&
+                        (ball.position - start_pos).length() < 0.01f,
+                    "Full RESET restores normal size at start position and clears filter");
+    }
+
+    // 2. Real Level6.MESHWORLD verification (optional when assets/ is available locally)
+    const std::string assets_root = find_optional_assets_root();
+    if (!assets_root.empty()) {
+        const std::filesystem::path l6_path =
+            std::filesystem::path(assets_root) / "Levels" / "Level6.MESHWORLD";
+        if (std::filesystem::exists(l6_path)) {
+            const auto loaded = hb::core::MeshWorldLoader::load_from_file(l6_path.string());
+            expect_true(loaded.ok, "Loaded real Level6.MESHWORLD for shrunk respawn check");
+            if (loaded.ok) {
+                hb::physics::CollisionWorld world;
+                world.build_from_meshworld(loaded.world);
+
+                hb::game::RaceDefinition def;
+                def.index = 8;
+                def.xml_tag = "ODDRACE";
+                def.display_name = "Odd Race";
+                def.level_file = "Level6.MESHWORLD";
+
+                const auto spawn = world.find_spawn_position(kNormalR);
+                expect_true(spawn.has_value(), "Level6 resolves valid start spawn");
+                if (spawn.has_value()) {
+                    hb::game::RaceController rc;
+                    hb::physics::BallState ball;
+                    rc.start_race(def, *spawn, ball, true);
+
+                    // Drop through E:SAFESWITCH(A) (Y=-1005) and E:SHRINK (Y=-1047) at ShrinkPipe entry
+                    ball.position = {-285.0f, -990.0f, -2200.0f};
+                    ball.prev_position = ball.position;
+                    ball.velocity = {0.0f, -4.0f, 0.0f};
+                    bool saw_filter_a = false;
+                    bool saw_shrunk = false;
+                    for (int t = 0; t < 200; ++t) {
+                        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+                        if (ball.safespot_filter == "(A") {
+                            saw_filter_a = true;
+                        }
+                        if (ball.is_shrunk) {
+                            saw_shrunk = true;
+                        }
+                        if (saw_filter_a && saw_shrunk && ball.on_ground && ball.position.y < -1250.0f) {
+                            break;
+                        }
+                    }
+                    expect_true(saw_filter_a && saw_shrunk,
+                                "Level6 ShrinkPipe drop activates SAFESWITCH(A) and E:SHRINK");
+                    expect_true(ball.is_shrunk &&
+                                    std::abs(ball.radius - kShrunkR) < 1e-4f &&
+                                    std::abs(ball.mesh_scale() - kShrunkR / kBaseR) < 1e-4f,
+                                "Level6 ball stays shrunk (radius=13, scale=13/27) after ShrinkPipe drop");
+
+                    // Move to mini area floor above SAFESPOT(A) (-156.6, -1485.7, -2444.8), settle, then die & respawn
+                    ball.position = {-156.6f, -1485.7f + kShrunkR + 1.0f, -2444.8f};
+                    ball.prev_position = ball.position;
+                    ball.velocity = {};
+                    ball.in_tube = false;
+                    ball.death_pending = false;
+                    ball.needs_respawn = false;
+                    for (int t = 0; t < 40; ++t) {
+                        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+                    }
+                    expect_true(ball.is_shrunk && ball.on_ground && ball.safespot_filter == "(A",
+                                "Level6 shrunk ball grounded cleanly at SAFESPOT(A) floor");
+
+                    ball.needs_respawn = true;
+                    const bool ok = hb::physics::BallPhysics::respawn_at_safespot(ball, world);
+                    const auto floor_hit = world.raycast(
+                        ball.position + hb::math::Vec3{0.0f, kShrunkR * 2.0f, 0.0f},
+                        {0.0f, -1.0f, 0.0f}, 120.0f, false);
+                    expect_true(ok &&
+                                    ball.is_shrunk &&
+                                    std::abs(ball.radius - kShrunkR) < 1e-4f &&
+                                    std::abs(ball.max_speed - hb::physics::BallState::kShrunkMaxSpeed) < 1e-4f &&
+                                    ball.safespot_filter == "(A" &&
+                                    floor_hit.has_value() &&
+                                    std::abs(ball.position.y - (floor_hit->point.y + kShrunkR + 0.5f)) <= 1.0f,
+                                "Level6 respawn preserves shrunk size flush on SAFESPOT(A) floor");
+
+                    for (int t = 0; t < 120; ++t) {
+                        rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+                    }
+                    expect_true(!ball.is_stunned && ball.is_shrunk && ball.on_ground && !ball.needs_respawn,
+                                "Level6 shrunk ball stays grounded cleanly through stun recovery after respawn");
+
+                    // Pass through g[86] E:GROWSOUND at (-280, -1550, -2600)
+                    ball.position = {-280.0f, -1550.0f, -2600.0f};
+                    ball.prev_position = {-280.0f, -1535.0f, -2600.0f};
+                    ball.velocity = {};
+                    rc.step_fixed(ball, world, {}, 0.0f, nullptr);
+                    expect_true(!ball.is_shrunk &&
+                                    std::abs(ball.radius - kNormalR) < 1e-4f &&
+                                    std::abs(ball.max_speed - hb::physics::BallState::kDefaultMaxSpeed) < 1e-4f,
+                                "Level6 E:GROWSOUND restores normal ball size (radius=26)");
+
+                    // Re-shrink then full retry_race() -> normal at start
+                    hb::physics::BallPhysics::shrink(ball);
+                    rc.retry_race(ball);
+                    expect_true(!ball.is_shrunk &&
+                                    std::abs(ball.radius - kNormalR) < 1e-4f &&
+                                    ball.safespot_filter.empty() &&
+                                    (ball.position - *spawn).length() < 0.01f,
+                                "Level6 full RESET restores normal ball size at start");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1831,6 +2125,7 @@ int main() {
     test_antiskip_respawn_and_race_modes();
     test_batch3_ramp_climbing_and_slippery_glass();
     test_race1_true_start_spawn_and_reset();
+    test_race9_shrunk_respawn_preservation();
     test_real_assets_if_available();
 
     if (g_failures > 0) {
