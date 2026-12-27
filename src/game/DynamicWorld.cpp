@@ -1691,7 +1691,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "LOOPER")) {
             e.kind = DynamicEntityKind::Looper;
             e.primary_asset = "Levels/LevelImpossible-Looper.MESHWORLD";
-            e.direction_sign = 1.0f;
+            e.direction_sign = -1.0f;  // counter-clockwise from 135-deg race camera (+X into screen)
             e.radius = 138.0f;
         } else {
             matched = false;

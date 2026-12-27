@@ -3370,8 +3370,9 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
             dw.step_kinematics_pre_physics();
         }
         const auto& looper_rot = dw.entities().front();
-        const float expected_ang = 40.0f * hb::game::DynamicWorld::kImpossibleLooperAngularSpeed;
+        const float expected_ang = -40.0f * hb::game::DynamicWorld::kImpossibleLooperAngularSpeed;
         EXPECT_TRUE(std::abs(looper_rot.anim_angle - expected_ang) < 1e-4f);
+        EXPECT_TRUE(looper_rot.anim_angle < 0.0f);
         const float qdiff = std::abs(looper_rot.world_rot.x - looper_rot.prev_world_rot.x) +
                             std::abs(looper_rot.world_rot.w - looper_rot.prev_world_rot.w);
         EXPECT_TRUE(qdiff > 1e-4f);
@@ -3381,7 +3382,7 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
         EXPECT_TRUE(std::abs(dw.entities().front().anim_angle) < 1e-6f);
         EXPECT_TRUE(is_identity_quat(dw.entities().front().world_rot));
 
-        // Outer top surface collision & +Z tangential carry: (+1,0,0) x (0,+R,0) = (0,0,+R)
+        // Outer top surface collision & -Z tangential carry (CCW): (-1,0,0) x (0,+R,0) = (0,0,-R)
         dw.reset();
         hb::physics::BallState b_top;
         hb::physics::BallPhysics::reset(b_top, {0.0f, kOuterR + 25.5f, 0.0f});
@@ -3396,9 +3397,9 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
         }
         EXPECT_TRUE(is_finite_vec3(b_top.position) && is_finite_vec3(b_top.velocity));
         EXPECT_TRUE(b_top.position.y > 120.0f);
-        EXPECT_TRUE(b_top.velocity.z > 0.05f);
+        EXPECT_TRUE(b_top.velocity.z < -0.05f);
 
-        // Inner hollow bottom surface collision & -Z tangential carry: (+1,0,0) x (0,-R,0) = (0,0,-R)
+        // Inner hollow bottom surface collision & +Z tangential carry (CCW): (-1,0,0) x (0,-R,0) = (0,0,+R)
         dw.reset();
         hb::physics::BallState b_in;
         hb::physics::BallPhysics::reset(b_in, {0.0f, -kInnerR + 25.5f, 0.0f});
@@ -3411,7 +3412,7 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
         }
         EXPECT_TRUE(is_finite_vec3(b_in.position) && is_finite_vec3(b_in.velocity));
         EXPECT_TRUE(b_in.position.y > -125.0f && b_in.position.y < -40.0f);
-        EXPECT_TRUE(b_in.velocity.z < -0.05f);
+        EXPECT_TRUE(b_in.velocity.z > 0.05f);
 
         // Full reset check
         dw.reset();
@@ -3448,15 +3449,15 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
         EXPECT_TRUE(looper_idx < dw.entities().size());
         const hb::math::Vec3 lp = dw.entities()[looper_idx].position;
 
-        // Continuous rotation check & reset
+        // Continuous counter-clockwise rotation check & reset
         for (int t = 0; t < 30; ++t) {
             dw.step_kinematics_pre_physics();
         }
-        EXPECT_TRUE(dw.entities()[looper_idx].anim_angle > 0.15f);
+        EXPECT_TRUE(dw.entities()[looper_idx].anim_angle < -0.15f);
         dw.reset();
         EXPECT_TRUE(std::abs(dw.entities()[looper_idx].anim_angle) < 1e-6f);
 
-        // Real outer top solid slice (X = lp.x): stays supported & carried toward +Z
+        // Real outer top solid slice (X = lp.x): stays supported & carried toward -Z (CCW)
         hb::physics::BallState b_top;
         hb::physics::BallPhysics::reset(b_top, {lp.x, lp.y + 138.2f + 25.5f, lp.z});
         std::vector<hb::physics::DynamicColliderInstance> cols;
@@ -3470,9 +3471,9 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
         }
         EXPECT_TRUE(is_finite_vec3(b_top.position) && is_finite_vec3(b_top.velocity));
         EXPECT_TRUE(b_top.position.y > lp.y + 120.0f);
-        EXPECT_TRUE(b_top.velocity.z > 0.05f);
+        EXPECT_TRUE(b_top.velocity.z < -0.05f);
 
-        // Real inner bottom solid slice (X = lp.x - 80.0f): stays supported & carried toward -Z
+        // Real inner bottom solid slice (X = lp.x - 80.0f): stays supported & carried toward +Z (CCW)
         dw.reset();
         hb::physics::BallState b_in;
         hb::physics::BallPhysics::reset(b_in, {lp.x - 80.0f, lp.y - 118.0f + 25.5f, lp.z});
@@ -3485,7 +3486,7 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
         }
         EXPECT_TRUE(is_finite_vec3(b_in.position) && is_finite_vec3(b_in.velocity));
         EXPECT_TRUE(b_in.position.y > lp.y - 125.0f && b_in.position.y < lp.y - 40.0f);
-        EXPECT_TRUE(b_in.velocity.z < -0.05f);
+        EXPECT_TRUE(b_in.velocity.z > 0.05f);
     }
 #endif
 }
