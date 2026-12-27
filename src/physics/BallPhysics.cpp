@@ -318,8 +318,13 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.needs_respawn = false;
     ball.bounce_count = 0;
     ball.impact_count = 0;
+    ball.dizzy_immunity_timer = std::max(ball.dizzy_immunity_timer, 150);
     ball.no_control_timer = 0;
+    ball.jump_cooldown = 0;
     ball.low_gravity_ticks = 0;
+    ball.dropin_cooldown = 0;
+    ball.popout_cooldown = 0;
+    ball.pipebonk_cooldown = 0;
     ball.launch_cooldown = 0;
     ball.zoop_cooldown = 0;
     ball.gravity_shift_cooldown = 15;
@@ -330,6 +335,8 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.gravity_state = BallState::kGravityStateGroundMin;
     ball.gravity_magnitude = BallState::kGravityStateAirMax;
     ball.sweat_flag = false;
+    ball.hamster_anim_phase = 0.0f;
+    ball.hamster_frame = HamsterAnimFrame::Waiting;
     ball.hamster_spin_speed = 0.0f;
     ball.hamster_pitch = 0.0f;
     ball.ground_normal = ball.up_dir();
@@ -401,6 +408,17 @@ void BallPhysics::process_triggers(BallState& ball,
                 }
             } else if (static_cast<int32_t>(ball.gravity_plane) != ov.param_time) {
                 continue;
+            }
+            const hb::math::Vec3 up = ball.up_dir();
+            if (ov.plane_normal.dot(up) > 0.3f) {
+                const float signed_curr = (ball.position - ov.contact_point).dot(ov.plane_normal);
+                const float signed_prev = (ball.prev_position - ov.contact_point).dot(ov.plane_normal);
+                const bool grazing_underside =
+                    (signed_prev < 0.0f) &&
+                    (signed_curr < -ball.radius * 0.25f || (ball.on_ground && signed_curr < 0.0f));
+                if (grazing_underside) {
+                    continue;
+                }
             }
         }
 

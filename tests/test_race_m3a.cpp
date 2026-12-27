@@ -1421,6 +1421,165 @@ void test_real_assets_if_available() {
         expect_true(passed_races == 15,
                     "All 15/15 RaceData.xml tracks pass 100-tick spawn smoke test (" +
                         std::to_string(passed_races) + "/15)");
+
+        // Race 13 (SKY RACE / Level9.MESHWORLD): validate all floored SAFESPOTs & CP (F) respawn
+        const std::filesystem::path l9_path =
+            std::filesystem::path(root) / "Levels" / "Level9.MESHWORLD";
+        if (std::filesystem::exists(l9_path)) {
+            const auto loaded9 = hb::core::MeshWorldLoader::load_from_file(l9_path.string());
+            expect_true(loaded9.ok, "Loaded real Level9.MESHWORLD for Sky Race safespot audit");
+            if (loaded9.ok) {
+                hb::physics::CollisionWorld cw9;
+                cw9.build_from_meshworld(loaded9.world);
+                expect_true(cw9.dead_border_y() < cw9.world_bounds().min.y - 100.0f,
+                            "Level9 dead_border_y sits well below world bounds min Y");
+
+                constexpr float kR = hb::physics::BallState::kNormalRadius;
+                int checked_floored = 0;
+                int bad_floored = 0;
+                int checked_cp_f = 0;
+                int bad_cp_f = 0;
+                std::optional<hb::math::Vec3> cp_f_anchor;
+
+                for (const auto& sp : cw9.safespots()) {
+                    std::string filter;
+                    const size_t paren = sp.name.find('(');
+                    if (paren != std::string::npos && paren + 1 < sp.name.size()) {
+                        filter = sp.name.substr(paren, 2);
+                    }
+                    const auto near_hit = cw9.raycast(
+                        sp.position + hb::math::Vec3{0.0f, 15.0f, 0.0f},
+                        {0.0f, -1.0f, 0.0f}, 120.0f, false);
+                    if (!near_hit.has_value()) {
+                        continue;
+                    }
+                    const auto resolved = cw9.find_closest_safespot(sp.position, kR, filter, 0);
+                    if (!resolved.has_value()) {
+                        ++bad_floored;
+                        continue;
+                    }
+                    const float dy_floor = std::abs((resolved->y - (kR + 0.5f)) - near_hit->point.y);
+                    hb::physics::BallState b;
+                    hb::physics::BallPhysics::reset(b, sp.position + hb::math::Vec3{0.0f, kR + 0.5f, 0.0f});
+                    b.safespot_filter = filter;
+                    b.last_valid_safespot_filter = filter;
+                    b.has_last_valid_safespot = false;
+                    b.last_grounded_pos = sp.position + hb::math::Vec3{0.0f, kR + 0.5f, 0.0f};
+                    b.has_lgp = true;
+                    const bool ok_resp = hb::physics::BallPhysics::respawn_at_safespot(b, cw9);
+                    int instant_respawns = 0;
+                    for (int t = 0; t < 150; ++t) {
+                        hb::physics::BallPhysics::step_fixed(b, cw9);
+                        if (b.needs_respawn) {
+                            ++instant_respawns;
+                            hb::physics::BallPhysics::respawn_at_safespot(b, cw9);
+                        }
+                    }
+                    const bool ok_sp = ok_resp && dy_floor <= 5.0f &&
+                                       instant_respawns == 0 && !b.death_pending && !b.needs_respawn;
+                    ++checked_floored;
+                    if (!ok_sp) {
+                        ++bad_floored;
+                        std::cerr << "[WARN] Level9 safespot '" << sp.name
+                                  << "' dy_floor=" << dy_floor
+                                  << " respawns=" << instant_respawns
+                                  << " dp=" << b.death_pending << "\n";
+                    }
+                    if (filter == "(F") {
+                        ++checked_cp_f;
+                        if (!ok_sp) {
+                            ++bad_cp_f;
+                        }
+                        if (std::abs(sp.position.x - (-177.23f)) < 2.0f &&
+                            std::abs(sp.position.z - (-1001.96f)) < 2.0f) {
+                            cp_f_anchor = sp.position;
+                        }
+                    }
+                }
+                expect_true(checked_floored > 50 && bad_floored == 0,
+                            "Level9 all floored SAFESPOTs resolve solidly with 0 respawn loops (" +
+                                std::to_string(checked_floored - bad_floored) + "/" +
+                                std::to_string(checked_floored) + ")");
+                expect_true(checked_cp_f == 6 && bad_cp_f == 0 && cp_f_anchor.has_value(),
+                            "Level9 all 6 SAFESPOT(F) markers safe including CP(F) anchor");
+
+                // Simulate death + respawn at CP(F) anchor: 350 ticks idle + 300 ticks forward drive
+                if (cp_f_anchor.has_value()) {
+                    hb::game::RaceDefinition r13;
+                    r13.index = 12;
+                    r13.xml_tag = "SKYRACE";
+                    r13.display_name = "Sky Race";
+                    r13.level_file = "Level9.MESHWORLD";
+
+                    hb::game::RaceController rc;
+                    hb::physics::BallState ball;
+                    rc.start_race(r13, *cp_f_anchor + hb::math::Vec3{0.0f, kR + 0.5f, 0.0f}, ball, true);
+                    ball.safespot_filter = "(F";
+                    ball.last_valid_safespot_filter = "(F";
+                    ball.has_last_valid_safespot = false;
+                    ball.last_grounded_pos = *cp_f_anchor + hb::math::Vec3{0.0f, kR + 0.5f, 0.0f};
+                    ball.has_lgp = true;
+                    ball.needs_respawn = true;
+                    expect_true(hb::physics::BallPhysics::respawn_at_safespot(ball, cw9),
+                                "Level9 CP(F) respawn succeeds");
+
+                    std::vector<hb::game::GameEvent> gev;
+                    int idle_respawns = 0;
+                    for (int t = 0; t < 250; ++t) {
+                        gev.clear();
+                        rc.step_fixed(ball, cw9, {}, 0.0f, &gev);
+                        for (const auto& e : gev) {
+                            if (e.kind == hb::game::GameEvent::Kind::Respawn) {
+                                ++idle_respawns;
+                            }
+                        }
+                    }
+                    expect_true(idle_respawns == 0 && !ball.death_pending && !ball.needs_respawn &&
+                                    ball.on_ground,
+                                "Level9 CP(F) idle 250 ticks after respawn (100 stun + 150 active): 0 loops, grounded");
+
+                    // Reset back to CP(F) anchor, wait out stun, then steer gently along CP(F) curve (sp[20]->sp[55]->sp[21])
+                    rc.start_race(r13, *cp_f_anchor + hb::math::Vec3{0.0f, kR + 0.5f, 0.0f}, ball, true);
+                    ball.safespot_filter = "(F";
+                    ball.last_valid_safespot_filter = "(F";
+                    ball.has_last_valid_safespot = false;
+                    ball.last_grounded_pos = *cp_f_anchor + hb::math::Vec3{0.0f, kR + 0.5f, 0.0f};
+                    ball.has_lgp = true;
+                    ball.needs_respawn = true;
+                    (void)hb::physics::BallPhysics::respawn_at_safespot(ball, cw9);
+                    for (int t = 0; t < 100; ++t) {
+                        rc.step_fixed(ball, cw9, {}, 0.0f, nullptr);
+                    }
+
+                    const hb::math::Vec3 start_drive = ball.position;
+                    const hb::math::Vec3 sp55_pos{-258.53f, -553.95f, -694.96f};
+                    const hb::math::Vec3 sp21_pos{226.69f, -609.27f, -499.06f};
+                    int drive_stage = 0;
+                    int drive_respawns = 0;
+                    for (int t = 0; t < 300; ++t) {
+                        const hb::math::Vec3 tgt = (drive_stage == 0) ? sp55_pos : sp21_pos;
+                        hb::math::Vec3 to_tgt = tgt - ball.position;
+                        to_tgt.y = 0.0f;
+                        if (drive_stage == 0 && to_tgt.length() < 60.0f) {
+                            drive_stage = 1;
+                        }
+                        const hb::math::Vec3 steer_dir = to_tgt.normalized({0.0f, 0.0f, 1.0f});
+                        gev.clear();
+                        rc.step_fixed(ball, cw9, steer_dir, 0.06f, &gev);
+                        for (const auto& e : gev) {
+                            if (e.kind == hb::game::GameEvent::Kind::Respawn) {
+                                ++drive_respawns;
+                            }
+                        }
+                    }
+                    const float dist_moved = (ball.position - start_drive).length();
+                    expect_true(drive_respawns == 0 && !ball.death_pending && !ball.needs_respawn &&
+                                    ball.on_ground && dist_moved > 200.0f,
+                                "Level9 CP(F) steered drive 300 ticks: 0 loops, grounded, dist=" +
+                                    std::to_string(dist_moved));
+                }
+            }
+        }
     }
 }
 
@@ -2111,6 +2270,145 @@ void test_race9_shrunk_respawn_preservation() {
     }
 }
 
+void test_race13_safespot_stacked_and_overhead_limit() {
+    std::cout << "\n=== Test: Race 13 Stacked SAFESPOT & Overhead E:LIMIT (Synthetic) ===\n";
+
+    std::vector<std::string> names = {
+        "LOWER_FLOOR",
+        "UPPER_DECK",
+        "E:LIMIT",
+    };
+    std::vector<hb::physics::CollisionTriangle> tris;
+    // Lower playable floor at Y = 0 (X in [-200, 1200], Z in [-100, 100])
+    tris.push_back(make_tri({-200.0f, 0.0f, -100.0f}, {-200.0f, 0.0f, 100.0f}, {1200.0f, 0.0f, 100.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-200.0f, 0.0f, -100.0f}, {1200.0f, 0.0f, 100.0f}, {1200.0f, 0.0f, -100.0f},
+                            0, hb::physics::TriggerKind::None, false));
+    // Upper deck floor at Y = 42 (within +65u raycast origin above lower safespot)
+    tris.push_back(make_tri({-200.0f, 42.0f, -100.0f}, {-200.0f, 42.0f, 100.0f}, {1200.0f, 42.0f, 100.0f},
+                            1, hb::physics::TriggerKind::None, false));
+    tris.push_back(make_tri({-200.0f, 42.0f, -100.0f}, {1200.0f, 42.0f, 100.0f}, {1200.0f, 42.0f, -100.0f},
+                            1, hb::physics::TriggerKind::None, false));
+    // Upward-facing E:LIMIT plane at Y = 50 (overlaps top of r=26 ball standing on lower floor Y=0,
+    // AND covers void area at X in [1300, 1600] to test falling from above still kills!)
+    // Winding: (v1 - v0) x (v2 - v0) -> +Y normal
+    tris.push_back(make_tri({-200.0f, 50.0f, -100.0f}, {-200.0f, 50.0f, 100.0f}, {1600.0f, 50.0f, 100.0f},
+                            2, hb::physics::TriggerKind::Limit, true));
+    tris.push_back(make_tri({-200.0f, 50.0f, -100.0f}, {1600.0f, 50.0f, 100.0f}, {1600.0f, 50.0f, -100.0f},
+                            2, hb::physics::TriggerKind::Limit, true));
+
+    std::vector<hb::physics::Safespot> spots = {
+        {"SAFESPOT(F)", {0.0f, 1.0f, 0.0f}},
+    };
+
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, spots, names);
+
+    constexpr float kR = hb::physics::BallState::kNormalRadius;
+    const auto picked = world.find_closest_safespot({0.0f, 26.5f, 0.0f}, kR, "(F", 0);
+    expect_true(picked.has_value() && std::abs(picked->y - 26.5f) < 1.0f,
+                "Stacked floor probe chooses lower SAFESPOT(F) deck (Y~26.5), not upper deck (Y~68.5)");
+
+    // Dirty all physics/death/cooldown state before respawn
+    hb::physics::BallState ball;
+    ball.position = {0.0f, 26.5f, 0.0f};
+    ball.prev_position = ball.position;
+    ball.last_grounded_pos = ball.position;
+    ball.has_lgp = true;
+    ball.safespot_filter = "(F";
+    ball.velocity = {12.0f, -20.0f, -8.0f};
+    ball.fall_distance = 400.0f;
+    ball.airborne_ticks = 90;
+    ball.bounce_count = 2;
+    ball.impact_count = 50;
+    ball.death_pending = true;
+    ball.death_pending_ticks = 60;
+    ball.needs_respawn = true;
+    ball.slow_timer = 80;
+    ball.jump_cooldown = 10;
+    ball.dropin_cooldown = 25;
+    ball.popout_cooldown = 25;
+    ball.pipebonk_cooldown = 10;
+    ball.hamster_anim_phase = 2.5f;
+    ball.hamster_frame = hb::physics::HamsterAnimFrame::Trot2;
+
+    expect_true(hb::physics::BallPhysics::respawn_at_safespot(ball, world),
+                "Synthetic CP(F) respawn succeeds");
+    expect_true(std::abs(ball.position.y - 26.5f) < 1.0f &&
+                    ball.velocity.length_sq() < 1e-6f &&
+                    ball.fall_distance == 0.0f &&
+                    ball.airborne_ticks == 0 &&
+                    ball.bounce_count == 0 &&
+                    ball.impact_count == 0 &&
+                    !ball.death_pending &&
+                    ball.death_pending_ticks == 0 &&
+                    ball.slow_timer == 0 &&
+                    ball.jump_cooldown == 0 &&
+                    ball.dropin_cooldown == 0 &&
+                    ball.popout_cooldown == 0 &&
+                    ball.pipebonk_cooldown == 0 &&
+                    ball.dizzy_immunity_timer >= 150 &&
+                    ball.hamster_anim_phase == 0.0f &&
+                    ball.hamster_frame == hb::physics::HamsterAnimFrame::Waiting,
+                "respawn_at_safespot resets velocity, death, cooldown, anim & grants >=150 dizzy immunity");
+
+    // 350 ticks idle (100 stun + 250 active under overhead E:LIMIT at Y=50)
+    hb::game::RaceDefinition def;
+    def.index = 12;
+    def.xml_tag = "SKYRACE";
+    def.display_name = "Sky Race";
+    hb::game::RaceController rc;
+    rc.start_race(def, {0.0f, 26.5f, 0.0f}, ball, true);
+    ball.safespot_filter = "(F";
+    ball.last_valid_safespot_filter = "(F";
+    ball.needs_respawn = true;
+    (void)hb::physics::BallPhysics::respawn_at_safespot(ball, world);
+
+    std::vector<hb::game::GameEvent> gev;
+    int idle_respawns = 0;
+    for (int t = 0; t < 350; ++t) {
+        gev.clear();
+        rc.step_fixed(ball, world, {}, 0.0f, &gev);
+        for (const auto& e : gev) {
+            if (e.kind == hb::game::GameEvent::Kind::Respawn) {
+                ++idle_respawns;
+            }
+        }
+    }
+    expect_true(idle_respawns == 0 && !ball.death_pending && !ball.needs_respawn && ball.on_ground,
+                "Overhead E:LIMIT underside graze causes 0 respawns during 350 idle ticks");
+
+    // 300 ticks driving forward along +X under overhead E:LIMIT
+    int drive_respawns = 0;
+    for (int t = 0; t < 300; ++t) {
+        gev.clear();
+        rc.step_fixed(ball, world, {1.0f, 0.0f, 0.0f}, 0.12f, &gev);
+        for (const auto& e : gev) {
+            if (e.kind == hb::game::GameEvent::Kind::Respawn) {
+                ++drive_respawns;
+            }
+        }
+    }
+    expect_true(drive_respawns == 0 && !ball.death_pending && !ball.needs_respawn &&
+                    ball.position.x > 100.0f,
+                "Ball drives >100u forward cleanly beneath overhead E:LIMIT without looping");
+
+    // Dropping from ABOVE the E:LIMIT plane into open void still triggers death_pending
+    hb::physics::BallState falling;
+    hb::physics::BallPhysics::reset(falling, {1450.0f, 90.0f, 0.0f});
+    falling.velocity = {0.0f, -4.0f, 0.0f};
+    falling.on_ground = false;
+    bool hit_limit = false;
+    for (int t = 0; t < 30; ++t) {
+        hb::physics::BallPhysics::step_fixed(falling, world);
+        if (falling.death_pending) {
+            hit_limit = true;
+            break;
+        }
+    }
+    expect_true(hit_limit, "Falling from above into upward-facing E:LIMIT still triggers death_pending");
+}
+
 }  // namespace
 
 int main() {
@@ -2126,6 +2424,7 @@ int main() {
     test_batch3_ramp_climbing_and_slippery_glass();
     test_race1_true_start_spawn_and_reset();
     test_race9_shrunk_respawn_preservation();
+    test_race13_safespot_stacked_and_overhead_limit();
     test_real_assets_if_available();
 
     if (g_failures > 0) {

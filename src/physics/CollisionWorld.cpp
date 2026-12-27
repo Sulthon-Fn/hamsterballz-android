@@ -1221,11 +1221,11 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers(const hb::math::Vec3&
         const hb::math::Vec3 diff = center - cp;
         if (diff.length_sq() <= r_sq) {
             // Deduplicate per geom_index in the same query.
-            const bool dup = std::any_of(overlaps.begin(), overlaps.end(),
-                                         [&](const TriggerOverlap& o) {
-                                             return o.geom_index == tri.geom_index;
-                                         });
-            if (!dup) {
+            auto dup_it = std::find_if(overlaps.begin(), overlaps.end(),
+                                       [&](const TriggerOverlap& o) {
+                                           return o.geom_index == tri.geom_index;
+                                       });
+            if (dup_it == overlaps.end()) {
                 TriggerOverlap ov;
                 ov.kind = tri.trigger;
                 ov.geom_index = tri.geom_index;
@@ -1239,6 +1239,20 @@ std::vector<TriggerOverlap> CollisionWorld::query_triggers(const hb::math::Vec3&
                 ov.param_score = tri.param_score;
                 ov.param_once = tri.param_once;
                 overlaps.push_back(std::move(ov));
+            } else if (tri.trigger == TriggerKind::Limit) {
+                const float new_signed_d = (center - cp).dot(tri.normal);
+                const float cur_signed_d =
+                    (center - dup_it->contact_point).dot(dup_it->plane_normal);
+                if (new_signed_d > cur_signed_d) {
+                    dup_it->contact_point = cp;
+                    dup_it->normal = diff.normalized(tri.normal);
+                    dup_it->plane_normal = tri.normal;
+                    dup_it->param_time = tri.param_time;
+                    dup_it->param_vec = tri.param_vec;
+                    dup_it->param_tag = tri.param_tag;
+                    dup_it->param_score = tri.param_score;
+                    dup_it->param_once = tri.param_once;
+                }
             }
         }
     }
@@ -1407,9 +1421,39 @@ std::optional<hb::math::Vec3> CollisionWorld::find_closest_safespot(
     }
 
     auto probe_floor = [&](const Safespot& sp) -> std::optional<hb::math::Vec3> {
-        const hb::math::Vec3 probe_origin = sp.position + up * (ball_radius * 2.5f);
-        if (const auto hit = raycast(probe_origin, gdir, 185.0f, false)) {
-            return hit->point + up * (ball_radius + 0.5f);
+        const float sp_h = sp.position.dot(up);
+        const hb::math::Vec3 near_origin = sp.position + up * std::max(8.0f, ball_radius * 0.5f);
+        const hb::math::Vec3 high_origin = sp.position + up * (ball_radius * 2.5f);
+        const auto near_hit = raycast(near_origin, gdir, 120.0f, false);
+        const auto high_hit = raycast(high_origin, gdir, 185.0f, false);
+
+        std::optional<RaycastHit> chosen;
+        auto consider = [&](const std::optional<RaycastHit>& cand) {
+            if (!cand.has_value()) {
+                return;
+            }
+            if (!chosen.has_value()) {
+                chosen = *cand;
+                return;
+            }
+            const bool cand_floor = (cand->normal.dot(up) > 0.35f);
+            const bool chosen_floor = (chosen->normal.dot(up) > 0.35f);
+            if (cand_floor != chosen_floor) {
+                if (cand_floor) {
+                    chosen = *cand;
+                }
+                return;
+            }
+            const float cand_dy = std::abs(cand->point.dot(up) - sp_h);
+            const float chosen_dy = std::abs(chosen->point.dot(up) - sp_h);
+            if (cand_dy < chosen_dy) {
+                chosen = *cand;
+            }
+        };
+        consider(near_hit);
+        consider(high_hit);
+        if (chosen.has_value()) {
+            return chosen->point + up * (ball_radius + 0.5f);
         }
         return std::nullopt;
     };
