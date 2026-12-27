@@ -3654,6 +3654,163 @@ void test_race5_drawbridge_mace_and_windmill_75pct() {
 #endif
 }
 
+void test_race6_speed_cylinder_3s_cooldown() {
+    auto count_sc_sfx = [](const std::vector<hb::game::GameEvent>& evs) {
+        int n = 0;
+        for (const auto& ev : evs) {
+            if (ev.kind == hb::game::GameEvent::Kind::SpeedPad && ev.sfx_hint == "SpeedCylinder") {
+                ++n;
+            }
+        }
+        return n;
+    };
+
+    // 1. CI-safe synthetic 3.0s (300-tick) cooldown test
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("SPEEDCYLINDER", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld empty_cw;
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelUp");
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        std::vector<hb::game::GameEvent> evs;
+        int32_t bonus = 0;
+
+        // First contact (tick 0): triggers launch + 1 SFX + 300-tick cooldown
+        dw.step_fixed(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z >= 25.0f);
+        EXPECT_TRUE(count_sc_sfx(evs) == 1);
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks == hb::game::DynamicWorld::kSpeedCylinderCooldownTicks);
+
+        // Advance 99 ticks away, then re-contact at tick 100 (1.0s): must NOT launch or play SFX
+        hb::physics::BallPhysics::reset(ball, {5000.0f, 0.0f, 5000.0f});
+        for (int t = 0; t < 99; ++t) {
+            dw.step_fixed(ball, empty_cw, bonus, nullptr);
+        }
+        evs.clear();
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        dw.step_fixed(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z < 1.0f);
+        EXPECT_TRUE(count_sc_sfx(evs) == 0);
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks > 0);
+
+        // Advance 149 ticks away, then re-contact at tick 250 (2.5s): must NOT launch or play SFX
+        hb::physics::BallPhysics::reset(ball, {5000.0f, 0.0f, 5000.0f});
+        for (int t = 0; t < 149; ++t) {
+            dw.step_fixed(ball, empty_cw, bonus, nullptr);
+        }
+        evs.clear();
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        dw.step_fixed(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z < 1.0f);
+        EXPECT_TRUE(count_sc_sfx(evs) == 0);
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks > 0);
+
+        // Advance 49 ticks away, then re-contact at tick 300 (3.0s): MUST launch again + 1 SFX
+        hb::physics::BallPhysics::reset(ball, {5000.0f, 0.0f, 5000.0f});
+        for (int t = 0; t < 49; ++t) {
+            dw.step_fixed(ball, empty_cw, bonus, nullptr);
+        }
+        evs.clear();
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        dw.step_fixed(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z >= 25.0f);
+        EXPECT_TRUE(count_sc_sfx(evs) == 1);
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks == hb::game::DynamicWorld::kSpeedCylinderCooldownTicks);
+
+        // reset_ball_interactions() immediately clears cooldown
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks == 0);
+        evs.clear();
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        dw.step_fixed(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z >= 25.0f && count_sc_sfx(evs) == 1);
+
+        // reset() immediately clears cooldown
+        dw.reset();
+        EXPECT_TRUE(dw.entities()[0].cooldown_ticks == 0);
+        evs.clear();
+        hb::physics::BallPhysics::reset(ball, {72.5f, 10.0f, 0.0f});
+        dw.step_fixed(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(ball.velocity.z >= 25.0f && count_sc_sfx(evs) == 1);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real LevelUp.MESHWORLD SpeedCylinder 3.0s cooldown verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto mw_res =
+            hb::core::MeshWorldLoader::load_from_file((levels_dir / "LevelUp.MESHWORLD").string());
+        EXPECT_TRUE(mw_res.ok);
+        if (!mw_res.ok) {
+            return;
+        }
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw_res.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw_res.world, "LevelUp");
+
+        size_t sc_idx = dw.entities().size();
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].kind == hb::game::DynamicEntityKind::SpeedCylinder) {
+                sc_idx = i;
+                break;
+            }
+        }
+        EXPECT_TRUE(sc_idx < dw.entities().size());
+        if (sc_idx >= dw.entities().size()) {
+            return;
+        }
+        const auto& sc = dw.entities()[sc_idx];
+        const hb::math::Quat base_q =
+            hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, sc.base_rot_rad.y);
+        const hb::math::Vec3 contact_pos = sc.position + base_q.rotate({72.5f, 10.0f, 10.0f});
+        const hb::math::Vec3 boost_dir = hb::game::DynamicWorld::speed_cylinder_boost_dir(sc);
+
+        hb::physics::BallState b;
+        std::vector<hb::game::GameEvent> evs;
+        int32_t bonus = 0;
+
+        hb::physics::BallPhysics::reset(b, contact_pos);
+        dw.step_fixed(b, cw, bonus, &evs);
+        EXPECT_TRUE(b.velocity.dot(boost_dir) >= 25.0f && count_sc_sfx(evs) == 1);
+        EXPECT_TRUE(dw.entities()[sc_idx].cooldown_ticks == 300);
+
+        // At 1.0s & 2.5s: blocked
+        for (int target_t : {100, 250}) {
+            hb::physics::BallPhysics::reset(b, {99999.0f, 0.0f, 99999.0f});
+            const int cur_rem = dw.entities()[sc_idx].cooldown_ticks;
+            const int desired_rem = 300 - target_t;
+            const int wait_ticks = cur_rem - desired_rem - 1;
+            for (int t = 0; t < wait_ticks; ++t) {
+                dw.step_fixed(b, cw, bonus, nullptr);
+            }
+            evs.clear();
+            hb::physics::BallPhysics::reset(b, contact_pos);
+            dw.step_fixed(b, cw, bonus, &evs);
+            EXPECT_TRUE(b.velocity.dot(boost_dir) < 1.0f && count_sc_sfx(evs) == 0);
+        }
+
+        // At 3.0s: ready again
+        hb::physics::BallPhysics::reset(b, {99999.0f, 0.0f, 99999.0f});
+        for (int t = 0; t < 49; ++t) {
+            dw.step_fixed(b, cw, bonus, nullptr);
+        }
+        evs.clear();
+        hb::physics::BallPhysics::reset(b, contact_pos);
+        dw.step_fixed(b, cw, bonus, &evs);
+        EXPECT_TRUE(b.velocity.dot(boost_dir) >= 25.0f && count_sc_sfx(evs) == 1);
+
+        // reset() clears cooldown immediately
+        dw.reset();
+        EXPECT_TRUE(dw.entities()[sc_idx].cooldown_ticks == 0);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3684,6 +3841,7 @@ int main() {
     test_race15_looper_hollow_drum_rotation_and_collision();
     test_race3_hinged_bridge_250ms_close_and_2s_hold();
     test_race5_drawbridge_mace_and_windmill_75pct();
+    test_race6_speed_cylinder_3s_cooldown();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

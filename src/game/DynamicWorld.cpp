@@ -2064,28 +2064,28 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 break;
             }
             case DynamicEntityKind::SpeedCylinder: {
-                const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
-                const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
-                const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
-                const hb::math::Vec3 local_p = inv_base_q.rotate(ball.position - e.position) * inv_scale;
-                if (local_p.x >= -12.0f && local_p.x <= 157.0f &&
-                    local_p.y >= -28.0f && local_p.y <= 58.0f &&
-                    local_p.z >= -20.0f && local_p.z <= 48.0f) {
-                    const hb::math::Vec3 boost_dir = speed_cylinder_boost_dir(e);
-                    const float cur_along = ball.velocity.dot(boost_dir);
-                    if (cur_along < kSpeedCylinderLaunchSpeed) {
-                        ball.velocity += boost_dir * (kSpeedCylinderLaunchSpeed - cur_along);
-                    }
-                    // Keep ball hugging the curved ramp floor instead of popping airborne off the entry lip.
-                    if (ball.velocity.y > 0.5f) {
-                        ball.velocity.y = 0.5f;
-                    }
-                    // Brief no-control window protects the 180-deg overhead loop-back from accidental forward braking;
-                    // dizzy immunity covers the full high-speed arc and upper-deck touchdown.
-                    ball.no_control_timer = std::max(ball.no_control_timer, 110);
-                    hb::physics::BallPhysics::grant_dizzy_immunity(ball, 260);
-                    if (e.cooldown_ticks == 0) {
-                        e.cooldown_ticks = 60;
+                if (e.cooldown_ticks == 0) {
+                    const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
+                    const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+                    const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
+                    const hb::math::Vec3 local_p = inv_base_q.rotate(ball.position - e.position) * inv_scale;
+                    if (local_p.x >= -12.0f && local_p.x <= 157.0f &&
+                        local_p.y >= -28.0f && local_p.y <= 58.0f &&
+                        local_p.z >= -20.0f && local_p.z <= 48.0f) {
+                        const hb::math::Vec3 boost_dir = speed_cylinder_boost_dir(e);
+                        const float cur_along = ball.velocity.dot(boost_dir);
+                        if (cur_along < kSpeedCylinderLaunchSpeed) {
+                            ball.velocity += boost_dir * (kSpeedCylinderLaunchSpeed - cur_along);
+                        }
+                        // Keep ball hugging the curved ramp floor instead of popping airborne off the entry lip.
+                        if (ball.velocity.y > 0.5f) {
+                            ball.velocity.y = 0.5f;
+                        }
+                        // Brief no-control window protects the 180-deg overhead loop-back from accidental forward braking;
+                        // dizzy immunity covers the full high-speed arc and upper-deck touchdown.
+                        ball.no_control_timer = std::max(ball.no_control_timer, 110);
+                        hb::physics::BallPhysics::grant_dizzy_immunity(ball, 260);
+                        e.cooldown_ticks = kSpeedCylinderCooldownTicks;
                         push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position, "SpeedCylinder");
                     }
                 }

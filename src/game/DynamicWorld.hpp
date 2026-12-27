@@ -184,6 +184,7 @@ public:
     static constexpr float kLifterDefaultTravel = 150.0f;    // Rotator_ctor_sound (0x436920): default 0x96 = 150
     static constexpr float kLevel6LifterTravel = 104.0f;     // Level6-Lifter lower floor (-1421.7) -> upper ledge (-1317.0)
     static constexpr float kSpeedCylinderLaunchSpeed = 26.5f;  // clears both LevelUp curved ramps cleanly
+    static constexpr int32_t kSpeedCylinderCooldownTicks = 300;  // 3.00 s cooldown @ 100 Hz after launch triggers
     static constexpr float kNeonPlatformTopOffsetY = 9.5f;     // LevelDark-NeonPlatform.MESHWORLD top surface Y
     static constexpr float kNeonPlatformDefaultDrop = 380.0f;  // fallback drop when no static lower floor exists
     static constexpr float kNeonPlatformDescentSpeed = 3.6f;   // units/tick downward ride speed
