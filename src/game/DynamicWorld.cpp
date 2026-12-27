@@ -1685,6 +1685,10 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::Fallout;
             e.primary_asset = "Levels/Level8-Fallout.MESHWORLD";
             e.radius = 90.0f;
+            e.sub_state = 0;       // 0=INTACT, 1=COUNTDOWN (4.0s), 2=OPENED (permanent)
+            e.state_ticks = 0;
+            e.drop_vel_y = 0.0f;
+            e.flag_up = false;     // true once opened until drop SFX is emitted
         } else if (starts_with(match_name, "TRODE")) {
             e.kind = DynamicEntityKind::Trode;
             e.primary_asset = "Levels/LevelDark-Trode.MESHWORLD";
@@ -2424,10 +2428,28 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             }
             break;
         }
+        case DynamicEntityKind::Fallout:
+            // Race 10 permanent circular floor cutout (FALLOUT1):
+            // 0=INTACT -> 1=COUNTDOWN (400 ticks / 4.0s one-shot) -> 2=OPENED (drops permanently).
+            if (e.sub_state == 1) {
+                ++e.state_ticks;
+                if (e.state_ticks >= kFalloutDelayTicks) {
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                    e.drop_vel_y = 0.0f;
+                    e.flag_up = true;
+                }
+            } else if (e.sub_state >= 2) {
+                const float min_y = e.home_pos.y - kFalloutMaxDropDepth;
+                if (e.position.y > min_y) {
+                    e.drop_vel_y += kFalloutDropGravity;
+                    e.position.y = std::max(min_y, e.position.y - e.drop_vel_y);
+                }
+            }
+            break;
         case DynamicEntityKind::BadBall:
         case DynamicEntityKind::TimeButton:
         case DynamicEntityKind::DFloor:
-        case DynamicEntityKind::Fallout:
         case DynamicEntityKind::SkyPillar:
         case DynamicEntityKind::VacuumTube:
             break;
@@ -2551,6 +2573,9 @@ void DynamicWorld::collect_colliders(
         if (e.kind == DynamicEntityKind::Bridge && e.is_break_bridge && e.sub_state >= 2) {
             continue;
         }
+        if (e.kind == DynamicEntityKind::Fallout && e.sub_state >= 2) {
+            continue;
+        }
         const hb::physics::CollisionWorld* cw_ptr = nullptr;
         if (e.kind == DynamicEntityKind::Wavy) {
             const auto wit = wavy_colliders_.find(i);
@@ -2603,6 +2628,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
     bool hit_safeswitch_a_trigger = false;
     bool hit_activate_saw1 = false;
     bool hit_activate_saw2 = false;
+    bool hit_alert_saw2 = false;
     if (ball_interactable && !ball.is_stunned) {
         const auto trig_hits = world.query_triggers(ball.position, ball.radius);
         for (const auto& ov : trig_hits) {
@@ -2616,6 +2642,8 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 hit_activate_saw1 = true;
             } else if (ov.kind == hb::physics::TriggerKind::ActivateSaw2) {
                 hit_activate_saw2 = true;
+            } else if (ov.kind == hb::physics::TriggerKind::AlertSaw2) {
+                hit_alert_saw2 = true;
             }
         }
 
@@ -3682,6 +3710,24 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
+            case DynamicEntityKind::Fallout: {
+                if (e.sub_state == 0 && !ball.is_stunned) {
+                    const float horiz = std::hypot(ball.position.x - e.home_pos.x,
+                                                   ball.position.z - e.home_pos.z);
+                    const bool near_cutout =
+                        (horiz <= kFalloutTriggerRadius &&
+                         std::abs(ball.position.y - e.home_pos.y) <= 120.0f);
+                    if (hit_alert_saw2 || near_cutout) {
+                        e.sub_state = 1;
+                        e.state_ticks = 0;
+                    }
+                }
+                if (e.sub_state >= 2 && e.flag_up) {
+                    e.flag_up = false;
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.home_pos, "BreakBridge");
+                }
+                break;
+            }
             case DynamicEntityKind::Judge:
                 e.base_rot_rad.y = std::atan2(ball.position.x - e.position.x,
                                               ball.position.z - e.position.z);
@@ -3722,6 +3768,10 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             continue;
         }
         if (e.kind == DynamicEntityKind::Bridge && e.is_break_bridge && e.sub_state >= 2) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::Fallout && e.sub_state >= 2 &&
+            e.position.y <= e.home_pos.y - kFalloutMaxDropDepth + 1.0f) {
             continue;
         }
 

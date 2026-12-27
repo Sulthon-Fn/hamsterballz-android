@@ -6180,6 +6180,326 @@ void test_race9_piston_lifter_and_pipe_exit_grow() {
 #endif
 }
 
+void test_race10_fallout_4s_permanent_hole() {
+    auto add_quad_geom = [](hb::core::MeshWorld& mw,
+                            const std::string& name,
+                            const hb::math::Vec3& a,
+                            const hb::math::Vec3& b,
+                            const hb::math::Vec3& c,
+                            const hb::math::Vec3& d,
+                            bool no_render) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        for (const auto& p : {a, b, c, d}) {
+            hb::core::MeshVertex v;
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            v.ny = 1.0f;
+            mw.vertices.push_back(v);
+        }
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.no_render = no_render;
+        g.indices = {base, base + 2, base + 1, base, base + 3, base + 2};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. CI-safe synthetic: outer solid floor ring + open center hole + FALLOUT1 disc + E:ALERTSAW2
+    {
+        hb::core::MeshWorld mw;
+        // Outer solid floor leaving a [-50, 50] x [-50, 50] open hole at (0, 0, 0).
+        add_quad_geom(mw, "RimNorth",
+                      {-200.0f, 0.0f, -200.0f}, {200.0f, 0.0f, -200.0f},
+                      {200.0f, 0.0f, -50.0f}, {-200.0f, 0.0f, -50.0f}, false);
+        add_quad_geom(mw, "RimSouth",
+                      {-200.0f, 0.0f, 50.0f}, {200.0f, 0.0f, 50.0f},
+                      {200.0f, 0.0f, 200.0f}, {-200.0f, 0.0f, 200.0f}, false);
+        add_quad_geom(mw, "RimWest",
+                      {-200.0f, 0.0f, -50.0f}, {-50.0f, 0.0f, -50.0f},
+                      {-50.0f, 0.0f, 50.0f}, {-200.0f, 0.0f, 50.0f}, false);
+        add_quad_geom(mw, "RimEast",
+                      {50.0f, 0.0f, -50.0f}, {200.0f, 0.0f, -50.0f},
+                      {200.0f, 0.0f, 50.0f}, {50.0f, 0.0f, 50.0f}, false);
+        // Far entry trigger volume outside kFalloutTriggerRadius (vertical plane spanning ball height).
+        add_quad_geom(mw, "E:ALERTSAW2",
+                      {340.0f, 0.0f, -40.0f}, {420.0f, 0.0f, -40.0f},
+                      {420.0f, 60.0f, 40.0f}, {340.0f, 60.0f, 40.0f}, true);
+        // Floor under trigger so ball rests cleanly.
+        add_quad_geom(mw, "EntryFloor",
+                      {300.0f, 0.0f, -100.0f}, {460.0f, 0.0f, -100.0f},
+                      {460.0f, 0.0f, 100.0f}, {300.0f, 0.0f, 100.0f}, false);
+
+        mw.ref_points.push_back(make_ref("FALLOUT1", 0.0f, 0.0f, 0.0f));
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level8");
+
+        auto plug_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        hb::physics::CollisionTriangle t0, t1;
+        t0.v0 = {-50.0f, 0.0f, -50.0f}; t0.v1 = {50.0f, 0.0f, 50.0f}; t0.v2 = {50.0f, 0.0f, -50.0f};
+        t0.normal = {0.0f, 1.0f, 0.0f};
+        t1.v0 = {-50.0f, 0.0f, -50.0f}; t1.v1 = {-50.0f, 0.0f, 50.0f}; t1.v2 = {50.0f, 0.0f, 50.0f};
+        t1.normal = {0.0f, 1.0f, 0.0f};
+        tris.push_back(t0);
+        tris.push_back(t1);
+        plug_cw->build_from_triangles(std::move(tris));
+        dw.register_prefab_collider("Levels/Level8-Fallout.MESHWORLD", plug_cw);
+
+        EXPECT_TRUE(dw.size() == 1);
+        if (dw.size() != 1) return;
+        const auto& fallout = dw.entities()[0];
+        EXPECT_TRUE(fallout.kind == hb::game::DynamicEntityKind::Fallout);
+        EXPECT_TRUE(fallout.sub_state == 0 && fallout.state_ticks == 0);
+
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        std::vector<hb::game::GameEvent> events;
+        int32_t bonus = 0;
+
+        // Before trigger: center plug is 100% solid and stays INTACT when ball is far away.
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {380.0f, 26.5f, 150.0f});
+        for (int t = 0; t < 15; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+        }
+        EXPECT_TRUE(fallout.sub_state == 0);
+        EXPECT_TRUE(events.empty());
+
+        // Enter E:ALERTSAW2 trigger -> starts one-shot 400-tick countdown.
+        hb::physics::BallPhysics::reset(ball, {380.0f, 26.5f, 0.0f});
+        dw.step_interactions_post_physics(ball, cw, bonus, &events);
+        EXPECT_TRUE(fallout.sub_state == 1 && fallout.state_ticks == 0);
+
+        // Advance ticks 1..399 while re-entering trigger at tick 150 and hovering center at tick 350.
+        int break_sfx_count = 0;
+        for (int t = 1; t < hb::game::DynamicWorld::kFalloutDelayTicks; ++t) {
+            if (t == 150) {
+                hb::physics::BallPhysics::reset(ball, {380.0f, 26.5f, 0.0f});
+            } else if (t >= 350) {
+                if (t == 350) {
+                    hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+                }
+            } else {
+                hb::physics::BallPhysics::reset(ball, {380.0f, 26.5f, 150.0f});
+            }
+            cols.clear();
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "BreakBridge") ++break_sfx_count;
+            }
+            EXPECT_TRUE(fallout.sub_state == 1);
+            EXPECT_TRUE(fallout.state_ticks == t);
+        }
+        // Still solid at tick 399 (center ball supported).
+        EXPECT_TRUE(ball.on_ground && ball.position.y > 24.0f && ball.position.y < 28.0f);
+        EXPECT_TRUE(break_sfx_count == 0);
+
+        // Tick 400: opens permanently and emits BreakBridge exactly once.
+        cols.clear();
+        events.clear();
+        dw.step_kinematics_pre_physics();
+        dw.collect_colliders(cols);
+        hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+        dw.step_interactions_post_physics(ball, cw, bonus, &events);
+        for (const auto& ev : events) {
+            if (ev.sfx_hint == "BreakBridge") ++break_sfx_count;
+        }
+        EXPECT_TRUE(fallout.sub_state == 2);
+        EXPECT_TRUE(break_sfx_count == 1);
+        EXPECT_TRUE(cols.empty());
+
+        // Center ball falls straight through the opened hole.
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 60; ++t) {
+            cols.clear();
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "BreakBridge") ++break_sfx_count;
+            }
+        }
+        EXPECT_TRUE(ball.position.y < -100.0f);
+        EXPECT_TRUE(break_sfx_count == 1);
+
+        // Surrounding rim floor stays 100% solid.
+        hb::physics::BallPhysics::reset(ball, {90.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 30; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.on_ground && std::abs(ball.position.y - 26.0f) < 1.0f);
+
+        // After 600 more ticks plug is hidden and stays permanently open across mid-race respawns.
+        for (int t = 0; t < 600; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.empty());
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(fallout.sub_state == 2);
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.empty());
+
+        // Full RESET restores INTACT, visible, and solid.
+        dw.reset();
+        EXPECT_TRUE(fallout.sub_state == 0 && fallout.state_ticks == 0);
+        items.clear();
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.size() == 1);
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 20; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.on_ground && std::abs(ball.position.y - 26.0f) < 1.0f);
+    }
+
+#ifdef HAMSTERBALL_ASSETS_DIR
+    // 2. Real asset verification on Race 10 (Level8.MESHWORLD)
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path level_path = levels_dir / "Level8.MESHWORLD";
+        if (!fs::exists(level_path)) {
+            return;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level_path.string());
+        EXPECT_TRUE(wres.ok);
+        if (!wres.ok) return;
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level8");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        size_t fallout_idx = dw.size();
+        size_t saw_idx = dw.size();
+        size_t saw2_idx = dw.size();
+        for (size_t i = 0; i < dw.size(); ++i) {
+            const auto& e = dw.entities()[i];
+            if (e.kind == hb::game::DynamicEntityKind::Fallout) fallout_idx = i;
+            if (e.name == "SAW") saw_idx = i;
+            if (e.name == "SAW2") saw2_idx = i;
+        }
+        EXPECT_TRUE(fallout_idx < dw.size());
+        EXPECT_TRUE(saw_idx < dw.size() && saw2_idx < dw.size());
+        if (fallout_idx >= dw.size() || saw_idx >= dw.size() || saw2_idx >= dw.size()) return;
+
+        const auto& fallout = dw.entities()[fallout_idx];
+        const auto saw_start = dw.entities()[saw_idx].position;
+        const auto saw2_start = dw.entities()[saw2_idx].position;
+        EXPECT_TRUE(fallout.sub_state == 0);
+
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        std::vector<hb::game::GameEvent> events;
+        int32_t bonus = 0;
+
+        // Before countdown ends, FALLOUT1 supports ball over hole center.
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {652.8f, -1443.0f, -605.2f});
+        for (int t = 0; t < 20; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.on_ground && ball.position.y > -1450.0f);
+
+        // Full reset so we test clean E:ALERTSAW2 trigger -> exact 400 ticks.
+        dw.reset();
+        EXPECT_TRUE(fallout.sub_state == 0);
+        hb::physics::BallPhysics::reset(ball, {840.0f, -1440.0f, -300.0f});
+        dw.step_interactions_post_physics(ball, cw, bonus, &events);
+        EXPECT_TRUE(fallout.sub_state == 1 && fallout.state_ticks == 0);
+
+        int break_sfx_count = 0;
+        for (int t = 1; t < hb::game::DynamicWorld::kFalloutDelayTicks; ++t) {
+            cols.clear();
+            events.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "BreakBridge") ++break_sfx_count;
+            }
+            EXPECT_TRUE(fallout.sub_state == 1);
+        }
+        // SAW and SAW2 still animate continuously during countdown.
+        EXPECT_TRUE((dw.entities()[saw_idx].position - saw_start).length() > 1.0f);
+        EXPECT_TRUE((dw.entities()[saw2_idx].position - saw2_start).length() > 1.0f);
+
+        // Tick 400: FALLOUT1 opens permanently.
+        cols.clear();
+        events.clear();
+        dw.step_kinematics_pre_physics();
+        dw.collect_colliders(cols);
+        dw.step_interactions_post_physics(ball, cw, bonus, &events);
+        for (const auto& ev : events) {
+            if (ev.sfx_hint == "BreakBridge") ++break_sfx_count;
+        }
+        EXPECT_TRUE(fallout.sub_state == 2);
+        EXPECT_TRUE(break_sfx_count == 1);
+
+        // Ball over hole falls through permanently.
+        hb::physics::BallPhysics::reset(ball, {652.8f, -1443.0f, -605.2f});
+        for (int t = 0; t < 60; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.position.y < -1520.0f);
+
+        // Ball outside cutout rim stays solid on static floor.
+        hb::physics::BallPhysics::reset(ball, {750.0f, -1443.0f, -605.2f});
+        for (int t = 0; t < 30; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, cols);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.on_ground && std::abs(ball.position.y - (-1444.0f)) < 2.5f);
+
+        // Mid-race respawn keeps hole permanently open.
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(fallout.sub_state == 2);
+
+        // Full RESET restores FALLOUT1 to INTACT.
+        dw.reset();
+        EXPECT_TRUE(fallout.sub_state == 0 && fallout.state_ticks == 0);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -6220,6 +6540,7 @@ int main() {
     test_race1_no_stray_pink_chomper_and_goal_passable();
     test_race8_cpb_respawn_outside_hammer_zone();
     test_race9_piston_lifter_and_pipe_exit_grow();
+    test_race10_fallout_4s_permanent_hole();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

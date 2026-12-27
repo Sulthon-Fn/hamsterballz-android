@@ -265,6 +265,11 @@ public:
     static constexpr float kHandsawSmallPathSpeed = 1.00f;       // units/tick along SmallSawPath (closed circle loop)
     static constexpr float kHandsawMildBounceSpeed = 1.85f;      // gentle horizontal rebound away from blade normal (no dizzy/shatter)
     static constexpr int32_t kHandsawHitCooldownTicks = 35;      // 0.35 s hit & SFX cooldown @ 100 Hz
+    // Race 10 (Level8 / Toob): permanent circular floor cutout (FALLOUT1) opens 4.0 s after player enters saw area
+    static constexpr int32_t kFalloutDelayTicks = 400;           // 4.00 s one-shot countdown @ 100 Hz
+    static constexpr float kFalloutTriggerRadius = 260.0f;       // fallback proximity radius around FALLOUT1
+    static constexpr float kFalloutDropGravity = 0.24f;          // units/tick^2 downward plug drop acceleration
+    static constexpr float kFalloutMaxDropDepth = 1800.0f;       // hide dropped plug below track
     static constexpr float kImpossibleLooperAngularSpeed = 0.0065f;  // rad/tick @ 100 Hz (0.65 rad/s, ~37.2 deg/s; rim v_tan ~0.90 u/tick)
     static constexpr float kWobblySpringK = 0.00055f;          // restoring spring toward level
     static constexpr float kWobblyAngDamp = 0.960f;            // angular damping per tick
