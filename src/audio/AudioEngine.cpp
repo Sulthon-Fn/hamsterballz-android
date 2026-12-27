@@ -446,7 +446,7 @@ void AudioEngine::preload_core_sfx() {
         "GlueStuck", "Whistle", "Fwing", "Bing", "ting",
         "BonusPop", "buzzbonus", "Unlock", "Shrink", "Grow", "Whoosh", "Zip",
         "bubble1", "bubble2", "popup", "minipop", "Clink", "tweet", "Zoopdown",
-        "Snap", "Catapult", "SpeedCylinder", "GlassBonus", "Bell",
+        "Snap", "Catapult", "SpeedCylinder", "SawStartup", "GlassBonus", "Bell",
         "Chomp", "SawCut", "GearClank", "Trapdoor", "DawgSmash", "sizzle", "fan-blow",
         "Vac-o-sux", "NeonRide", "explode",
     };

@@ -868,6 +868,10 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_anim_angle = 0.0f;
                 break;
             case DynamicEntityKind::SpeedCylinder:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                break;
             case DynamicEntityKind::WaterWheel:
             case DynamicEntityKind::Swirl:
             case DynamicEntityKind::Tipper:
@@ -1441,6 +1445,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.kind = DynamicEntityKind::Lifter;
             e.phase = 0.0f;
             e.initial_phase = 0.0f;
+            e.lifter_fast_drop = (stem_upper == "LEVELUP");
             if (stem_upper == "LEVEL6" || stem_upper == "LEVELIMPOSSIBLE") {
                 e.primary_asset = "Levels/Level6-Lifter.MESHWORLD";
                 // Level6-Lifter top sits at local +6.25; drop home_pos.y so bottom is flush with lower floor (-1421.7)
@@ -1466,6 +1471,9 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             // Convert DirectX LH yaw to OpenGL RH so SPEEDCYLINDER01 (rotY=+90) launches along -X matching T:ARROW01.
             e.base_rot_rad.y = -rp.rotation.y * hb::math::kDegToRad;
             e.radius = 75.0f;
+            e.sub_state = 0;
+            e.state_ticks = 0;
+            e.cooldown_ticks = 0;
         } else if (starts_with(match_name, "TIMEBUTTON")) {
             e.kind = DynamicEntityKind::TimeButton;
             e.primary_asset = "Levels/LevelUp-Button.MESHWORLD";
@@ -1896,9 +1904,17 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle += spin;
             break;
         }
-        case DynamicEntityKind::SpeedCylinder:
-            e.anim_angle += 0.24f;
+        case DynamicEntityKind::SpeedCylinder: {
+            float spin = 0.24f;
+            if (e.sub_state == 1) {
+                const float charge = std::clamp(
+                    static_cast<float>(e.state_ticks) / static_cast<float>(kSpeedCylinderChargeTicks),
+                    0.0f, 1.0f);
+                spin = 0.24f + 0.96f * charge;
+            }
+            e.anim_angle += spin;
             break;
+        }
         case DynamicEntityKind::Secret:
         case DynamicEntityKind::SecretUnlock:
             e.anim_angle += 0.045f;
@@ -1914,22 +1930,30 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.scale = 0.14f + 0.14f * (0.5f + 0.5f * std::sin(e.phase * 3.2f));
             break;
         case DynamicEntityKind::Lifter: {
-            // Smooth bottom-to-top elevator cycle [home_pos.y, home_pos.y + travel]:
+            // Elevator cycle [home_pos.y, home_pos.y + travel]:
             // [0.0..1.5s) dwell flush at bottom -> [1.5..3.5s) smooth rise ->
-            // [3.5..5.0s) dwell flush at top -> [5.0..7.0s) smooth lower.
+            // [3.5..5.0s) dwell flush at top -> [5.0..5.0+drop_dur) lower (50 ms on Race 6, 2.0 s default).
             const float travel = (e.param_home > 1.0f) ? e.param_home : kLifterDefaultTravel;
-            const float t_mod = std::fmod(std::max(0.0f, e.phase), kLifterCycleSec);
+            const float drop_dur = e.lifter_fast_drop ? kLevelUpLifterDropDurSec : kLifterDefaultDropDurSec;
+            constexpr float t_rise_start = kLifterBottomHoldSec;
+            constexpr float t_rise_end = kLifterBottomHoldSec + kLifterRiseDurSec;
+            constexpr float t_top_end = t_rise_end + kLifterTopHoldSec;
+            const float cycle_sec = t_top_end + drop_dur;
+            const float t_mod = std::fmod(std::max(0.0f, e.phase), cycle_sec);
             float u = 0.0f;
-            if (t_mod < 1.5f) {
+            if (t_mod < t_rise_start) {
                 u = 0.0f;
-            } else if (t_mod < 3.5f) {
-                const float s = (t_mod - 1.5f) / 2.0f;
+            } else if (t_mod < t_rise_end) {
+                const float s = (t_mod - t_rise_start) / kLifterRiseDurSec;
                 u = s * s * (3.0f - 2.0f * s);
-            } else if (t_mod < 5.0f) {
+            } else if (t_mod < t_top_end) {
                 u = 1.0f;
             } else {
-                const float s = (t_mod - 5.0f) / 2.0f;
-                u = 1.0f - (s * s * (3.0f - 2.0f * s));
+                const float s = std::clamp((t_mod - t_top_end) / drop_dur, 0.0f, 1.0f);
+                u = e.lifter_fast_drop ? (1.0f - s) : (1.0f - (s * s * (3.0f - 2.0f * s)));
+                if (u < 1e-3f) {
+                    u = 0.0f;
+                }
             }
             e.position.y = e.home_pos.y + travel * u;
             break;
@@ -2861,6 +2885,10 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
         }
 
         if (!ball_interactable) {
+            if (e.kind == DynamicEntityKind::SpeedCylinder && e.sub_state != 0) {
+                e.sub_state = 0;
+                e.state_ticks = 0;
+            }
             continue;
         }
 
@@ -2886,29 +2914,50 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 break;
             }
             case DynamicEntityKind::SpeedCylinder: {
-                if (e.cooldown_ticks == 0) {
-                    const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
-                    const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
-                    const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
-                    const hb::math::Vec3 local_p = inv_base_q.rotate(ball.position - e.position) * inv_scale;
-                    if (local_p.x >= -12.0f && local_p.x <= 157.0f &&
-                        local_p.y >= -28.0f && local_p.y <= 58.0f &&
-                        local_p.z >= -20.0f && local_p.z <= 48.0f) {
-                        const hb::math::Vec3 boost_dir = speed_cylinder_boost_dir(e);
-                        const float cur_along = ball.velocity.dot(boost_dir);
-                        if (cur_along < kSpeedCylinderLaunchSpeed) {
-                            ball.velocity += boost_dir * (kSpeedCylinderLaunchSpeed - cur_along);
+                const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
+                const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+                const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
+                const hb::math::Vec3 local_p = inv_base_q.rotate(ball.position - e.position) * inv_scale;
+                const bool in_trigger_zone =
+                    local_p.x >= -12.0f && local_p.x <= 157.0f &&
+                    local_p.y >= -28.0f && local_p.y <= 58.0f &&
+                    local_p.z >= -20.0f && local_p.z <= 48.0f;
+                const bool in_hold_zone =
+                    local_p.x >= -55.0f && local_p.x <= 200.0f &&
+                    local_p.y >= -55.0f && local_p.y <= 110.0f &&
+                    local_p.z >= -85.0f && local_p.z <= 115.0f;
+
+                if (e.sub_state == 0) {
+                    if (e.cooldown_ticks == 0 && in_trigger_zone) {
+                        e.sub_state = 1;
+                        e.state_ticks = 0;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "SawStartup");
+                    }
+                } else {
+                    if (!in_hold_zone) {
+                        e.sub_state = 0;
+                        e.state_ticks = 0;
+                    } else {
+                        ++e.state_ticks;
+                        if (e.state_ticks >= kSpeedCylinderChargeTicks) {
+                            const hb::math::Vec3 boost_dir = speed_cylinder_boost_dir(e);
+                            const float cur_along = ball.velocity.dot(boost_dir);
+                            if (cur_along < kSpeedCylinderLaunchSpeed) {
+                                ball.velocity += boost_dir * (kSpeedCylinderLaunchSpeed - cur_along);
+                            }
+                            // Keep ball hugging the curved ramp floor instead of popping airborne off the entry lip.
+                            if (ball.velocity.y > 0.5f) {
+                                ball.velocity.y = 0.5f;
+                            }
+                            // Brief no-control window protects the 180-deg overhead loop-back from accidental forward braking;
+                            // dizzy immunity covers the full high-speed arc and upper-deck touchdown.
+                            ball.no_control_timer = std::max(ball.no_control_timer, 110);
+                            hb::physics::BallPhysics::grant_dizzy_immunity(ball, 260);
+                            e.sub_state = 0;
+                            e.state_ticks = 0;
+                            e.cooldown_ticks = kSpeedCylinderPostLaunchLockoutTicks;
+                            push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position, "SpeedCylinder");
                         }
-                        // Keep ball hugging the curved ramp floor instead of popping airborne off the entry lip.
-                        if (ball.velocity.y > 0.5f) {
-                            ball.velocity.y = 0.5f;
-                        }
-                        // Brief no-control window protects the 180-deg overhead loop-back from accidental forward braking;
-                        // dizzy immunity covers the full high-speed arc and upper-deck touchdown.
-                        ball.no_control_timer = std::max(ball.no_control_timer, 110);
-                        hb::physics::BallPhysics::grant_dizzy_immunity(ball, 260);
-                        e.cooldown_ticks = kSpeedCylinderCooldownTicks;
-                        push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position, "SpeedCylinder");
                     }
                 }
                 break;

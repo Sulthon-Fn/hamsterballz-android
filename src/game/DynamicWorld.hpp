@@ -139,6 +139,7 @@ struct DynamicEntity {
     bool flag_up = false;
     bool flag_super = false;
     bool flag_slow = false;
+    bool lifter_fast_drop = false;
     bool is_walkable_collider = false;
     bool is_spinner_bridge = false;
     bool is_one_shot_drawbridge = false;
@@ -216,11 +217,20 @@ public:
     static constexpr float kRace5WindmillAngularSpeed =
         kWindmillDefaultAngularSpeed * 0.75f;                          // 0.021 rad/tick (75% speed for Race 5)
     static constexpr hb::math::Vec3 kCatapultLaunchLocalVel{0.0f, 14.0f, -8.0f};
-    static constexpr float kLifterCycleSec = 7.0f;           // 1.5s bottom -> 2.0s rise -> 1.5s top -> 2.0s lower
+    static constexpr float kLifterBottomHoldSec = 1.50f;
+    static constexpr float kLifterRiseDurSec = 2.00f;
+    static constexpr float kLifterTopHoldSec = 1.50f;
+    static constexpr float kLifterDefaultDropDurSec = 2.00f;
+    static constexpr float kLevelUpLifterDropDurSec = 0.05f;   // 50 ms near-instant drop (5 ticks @ 100 Hz) for Race 6
+    static constexpr float kLifterCycleSec =
+        kLifterBottomHoldSec + kLifterRiseDurSec + kLifterTopHoldSec + kLifterDefaultDropDurSec;  // 7.0 s default
+    static constexpr float kLevelUpLifterCycleSec =
+        kLifterBottomHoldSec + kLifterRiseDurSec + kLifterTopHoldSec + kLevelUpLifterDropDurSec;  // 5.05 s Race 6
     static constexpr float kLifterDefaultTravel = 150.0f;    // Rotator_ctor_sound (0x436920): default 0x96 = 150
     static constexpr float kLevel6LifterTravel = 104.0f;     // Level6-Lifter lower floor (-1421.7) -> upper ledge (-1317.0)
     static constexpr float kSpeedCylinderLaunchSpeed = 26.5f;  // clears both LevelUp curved ramps cleanly
-    static constexpr int32_t kSpeedCylinderCooldownTicks = 300;  // 3.00 s cooldown @ 100 Hz after launch triggers
+    static constexpr int32_t kSpeedCylinderChargeTicks = 300;  // 3.00 s pre-launch charging delay @ 100 Hz
+    static constexpr int32_t kSpeedCylinderPostLaunchLockoutTicks = 50;  // 0.50 s anti-retrigger lockout after launch
     static constexpr float kNeonPlatformTopOffsetY = 9.5f;     // LevelDark-NeonPlatform.MESHWORLD top surface Y
     static constexpr float kNeonPlatformDefaultDrop = 380.0f;  // fallback drop when no static lower floor exists
     static constexpr float kNeonPlatformDescentSpeed = 3.6f;   // units/tick downward ride speed
