@@ -730,6 +730,119 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
 
     rebuild_octree();
 
+    // Filter out SAFESPOTs inside an active E:HAMMERCHASE / HAMMERAREA strike zone (e.g. Race 8 CP (B))
+    // whenever the same zone filter has at least one safe outside spot, and gently nudge safe tunnel-mouth
+    // spots off slight downhill lips onto flat floor so an idle respawn never drifts into the hammer zone.
+    const auto ha1 = find_ref_point("HAMMERAREA1");
+    const auto ha2 = find_ref_point("HAMMERAREA2");
+    const auto ha3 = find_ref_point("HAMMERAREA3");
+    const auto ha4 = find_ref_point("HAMMERAREA4");
+    bool has_hammer_chase = false;
+    for (const auto& tri : trigger_triangles_) {
+        if (tri.trigger == TriggerKind::HammerChase) {
+            has_hammer_chase = true;
+            break;
+        }
+    }
+    if (ha1.has_value() && ha2.has_value() && ha3.has_value() && ha4.has_value() && has_hammer_chase) {
+        const hb::math::Vec3 u_vec{ha2->x - ha1->x, 0.0f, ha2->z - ha1->z};
+        const hb::math::Vec3 v_vec{ha3->x - ha1->x, 0.0f, ha3->z - ha1->z};
+        const float u_len = std::max(1.0f, u_vec.length());
+        const float v_len = std::max(1.0f, v_vec.length());
+        const hb::math::Vec3 u_hat = u_vec * (1.0f / u_len);
+        const hb::math::Vec3 v_hat = v_vec * (1.0f / v_len);
+
+        auto is_in_hammer_zone = [&](const hb::math::Vec3& pos) -> bool {
+            const auto ovs = query_triggers(pos + hb::math::Vec3{0.0f, 26.5f, 0.0f}, 26.0f);
+            for (const auto& ov : ovs) {
+                if (ov.kind == TriggerKind::HammerChase) {
+                    return true;
+                }
+            }
+            const hb::math::Vec3 rel{pos.x - ha1->x, 0.0f, pos.z - ha1->z};
+            const float bu = rel.dot(u_hat);
+            const float bv = rel.dot(v_hat);
+            return (bu >= -40.0f && bu <= u_len + 40.0f &&
+                    bv >= -95.0f && bv <= v_len + 40.0f &&
+                    std::abs(pos.y - ha1->y) <= 25.0f);
+        };
+
+        auto safespot_filter_key = [](const std::string& name) -> std::string {
+            const size_t paren = name.find('(');
+            if (paren == std::string::npos || paren + 1 >= name.size()) {
+                return "";
+            }
+            return name.substr(paren, 2);
+        };
+
+        std::vector<std::string> keys_with_safe_spot;
+        for (const auto& sp : safespots_) {
+            if (!is_in_hammer_zone(sp.position)) {
+                const std::string key = safespot_filter_key(sp.name);
+                if (std::find(keys_with_safe_spot.begin(), keys_with_safe_spot.end(), key) ==
+                    keys_with_safe_spot.end()) {
+                    keys_with_safe_spot.push_back(key);
+                }
+            }
+        }
+
+        std::vector<Safespot> filtered_safespots;
+        filtered_safespots.reserve(safespots_.size());
+        for (auto sp : safespots_) {
+            const std::string key = safespot_filter_key(sp.name);
+            const bool has_safe_alt =
+                std::find(keys_with_safe_spot.begin(), keys_with_safe_spot.end(), key) !=
+                keys_with_safe_spot.end();
+            if (is_in_hammer_zone(sp.position) && has_safe_alt) {
+                continue;
+            }
+            const hb::math::Vec3 rel{sp.position.x - ha1->x, 0.0f, sp.position.z - ha1->z};
+            const float bu = rel.dot(u_hat);
+            const float bv = rel.dot(v_hat);
+            if (std::abs(sp.position.y - ha1->y) <= 120.0f &&
+                bu >= -60.0f && bu <= u_len + 60.0f &&
+                bv >= -350.0f && bv < -95.0f) {
+                const auto hit = raycast(sp.position + hb::math::Vec3{0.0f, 30.0f, 0.0f},
+                                         {0.0f, -1.0f, 0.0f}, 100.0f, false);
+                if (hit.has_value() && std::hypot(hit->normal.x, hit->normal.z) > 0.005f) {
+                    const hb::math::Vec3 uphill_raw{-hit->normal.x, 0.0f, -hit->normal.z};
+                    const float uphill_len = uphill_raw.length();
+                    if (uphill_len > 1e-5f) {
+                        const hb::math::Vec3 uphill = uphill_raw * (1.0f / uphill_len);
+                        for (float dist = 10.0f; dist <= 60.0f; dist += 10.0f) {
+                            const hb::math::Vec3 cand = sp.position + uphill * dist;
+                            const auto cand_hit =
+                                raycast(cand + hb::math::Vec3{0.0f, 30.0f, 0.0f},
+                                        {0.0f, -1.0f, 0.0f}, 100.0f, false);
+                            if (cand_hit.has_value() &&
+                                std::hypot(cand_hit->normal.x, cand_hit->normal.z) <= 0.005f &&
+                                std::abs(cand_hit->point.y - sp.position.y) <= 3.0f &&
+                                !is_in_hammer_zone(cand_hit->point)) {
+                                hb::math::Vec3 chosen{cand.x, cand_hit->point.y, cand.z};
+                                if (dist + 10.0f <= 60.0f) {
+                                    const hb::math::Vec3 extra = sp.position + uphill * (dist + 10.0f);
+                                    const auto extra_hit =
+                                        raycast(extra + hb::math::Vec3{0.0f, 30.0f, 0.0f},
+                                                {0.0f, -1.0f, 0.0f}, 100.0f, false);
+                                    if (extra_hit.has_value() &&
+                                        std::hypot(extra_hit->normal.x, extra_hit->normal.z) <= 0.005f &&
+                                        std::abs(extra_hit->point.y - sp.position.y) <= 3.0f &&
+                                        !is_in_hammer_zone(extra_hit->point)) {
+                                        chosen = {extra.x, extra_hit->point.y, extra.z};
+                                    }
+                                }
+                                sp.position = chosen;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            filtered_safespots.push_back(std::move(sp));
+        }
+        safespots_ = std::move(filtered_safespots);
+    }
+
     // Compute reliable lower dead border from SAFESPOTs & N:GOAL (not just static world_bounds_.min.y),
     // and push bottom-tier E:LIMIT planes safely below the lowest valid track deck (fixes Race 11 OUT!).
     bool has_ref_floor = false;

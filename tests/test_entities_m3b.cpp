@@ -5684,6 +5684,259 @@ void test_race1_no_stray_pink_chomper_and_goal_passable() {
 #endif
 }
 
+void test_race8_cpb_respawn_outside_hammer_zone() {
+    auto add_quad_geom = [](hb::core::MeshWorld& mw,
+                            const std::string& name,
+                            const hb::math::Vec3& a,
+                            const hb::math::Vec3& b,
+                            const hb::math::Vec3& c,
+                            const hb::math::Vec3& d,
+                            bool no_render) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        auto push_v = [&](const hb::math::Vec3& p) {
+            hb::core::MeshVertex v;
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            v.ny = 1.0f;
+            mw.vertices.push_back(v);
+        };
+        push_v(a);
+        push_v(b);
+        push_v(c);
+        push_v(d);
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.flags.no_render = no_render;
+        g.indices = {base, base + 2, base + 1, base, base + 3, base + 2};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. CI-safe synthetic check mirroring Race 8 CP (B) tunnel mouth + open hammer floor
+    {
+        hb::core::MeshWorld mw;
+        // Elevated flat tunnel floor (z: 0..200, y: -580.7) + slightly sloped lip (z: -60..0)
+        add_quad_geom(mw, "TunnelFloor",
+                      {-200.0f, -580.7f, 0.0f}, {200.0f, -580.7f, 0.0f},
+                      {200.0f, -580.7f, 200.0f}, {-200.0f, -580.7f, 200.0f}, false);
+        add_quad_geom(mw, "TunnelLip",
+                      {-200.0f, -581.6f, -60.0f}, {200.0f, -581.6f, -60.0f},
+                      {200.0f, -580.7f, 0.0f}, {-200.0f, -580.7f, 0.0f}, false);
+        // Open lower hammer floor (z: -700..-60, y: -621.8)
+        add_quad_geom(mw, "HammerFloor",
+                      {-400.0f, -621.8f, -700.0f}, {400.0f, -621.8f, -700.0f},
+                      {400.0f, -621.8f, -60.0f}, {-400.0f, -621.8f, -60.0f}, false);
+        // E:HAMMERCHASE trigger covering the open lower floor near the tunnel mouth
+        add_quad_geom(mw, "E:HAMMERCHASE",
+                      {-250.0f, -621.8f, -320.0f}, {250.0f, -621.8f, -320.0f},
+                      {250.0f, -621.8f, -200.0f}, {-250.0f, -621.8f, -200.0f}, true);
+
+        mw.ref_points.push_back(make_ref("HAMMERAREA1", -200.0f, -621.8f, -280.0f));
+        mw.ref_points.push_back(make_ref("HAMMERAREA2",  200.0f, -621.8f, -280.0f));
+        mw.ref_points.push_back(make_ref("HAMMERAREA3", -200.0f, -621.8f, -680.0f));
+        mw.ref_points.push_back(make_ref("HAMMERAREA4",  200.0f, -621.8f, -680.0f));
+        mw.ref_points.push_back(make_ref("Bonk", 0.0f, -547.9f, -200.0f));
+        // Safe tunnel-mouth spot slightly on sloped lip + 2 unsafe open-floor spots inside hammer zone
+        mw.ref_points.push_back(make_ref("SAFESPOT(B)", 0.0f, -580.9f, -13.0f));
+        mw.ref_points.push_back(make_ref("SAFESPOT(B)", 0.0f, -621.8f, -250.0f));
+        mw.ref_points.push_back(make_ref("SAFESPOT(B)", 50.0f, -621.8f, -340.0f));
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level5");
+
+        EXPECT_TRUE(cw.safespots().size() == 1);
+        EXPECT_TRUE(cw.safespots()[0].position.y > -582.0f && cw.safespots()[0].position.z >= 0.0f);
+
+        const auto sp = cw.find_closest_safespot({0.0f, -595.8f, -340.0f}, 26.0f, "(B", 0);
+        EXPECT_TRUE(sp.has_value());
+        if (sp.has_value()) {
+            EXPECT_TRUE(sp->y > -560.0f && sp->z >= 0.0f);
+            EXPECT_TRUE(cw.query_triggers(*sp, 26.0f).empty());
+        }
+
+        // Verify hammer head target stays clamped to HAMMERAREA (bv >= 20 -> z <= -300)
+        const hb::game::DynamicEntity* bonk = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Bonk) bonk = &e;
+        }
+        EXPECT_TRUE(bonk != nullptr && bonk->bonk_requires_trigger && !bonk->bonk_revealed);
+
+        const auto cat = hb::game::RaceCatalog::built_in_defaults();
+        const auto* race8 = cat.at(7);
+        EXPECT_TRUE(race8 != nullptr);
+        hb::physics::BallState ball;
+        hb::game::RaceController rc;
+        rc.start_race(*race8, *sp, ball, true);
+        ball.safespot_filter = "(B";
+        ball.last_valid_safespot_filter = "(B";
+
+        // Reveal hammer on open floor and get SMASHED!
+        hb::physics::BallPhysics::reset(ball, {0.0f, -595.8f, -260.0f});
+        ball.safespot_filter = "(B";
+        int32_t bonus = 0;
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(bonk->bonk_revealed);
+        for (int t = 0; t < hb::game::DynamicWorld::kBonkRaiseTicks; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(hb::game::DynamicWorld::bonk_head_world_pos(*bonk).z <= -300.0f + 1.0f);
+
+        hb::physics::BallPhysics::reset(ball, hb::game::DynamicWorld::bonk_head_world_pos(*bonk));
+        ball.safespot_filter = "(B";
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(ball.needs_respawn && ball.death_pending && ball.shatter_hold_ticks == 100);
+
+        // Wait through 1.0s shatter hold + respawn
+        std::vector<hb::game::GameEvent> evs;
+        for (int t = 0; t < 105 && ball.needs_respawn; ++t) {
+            evs.clear();
+            rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, &evs, &dw);
+        }
+        EXPECT_TRUE(!ball.needs_respawn && !ball.death_pending);
+        EXPECT_TRUE(ball.position.y > -560.0f && ball.position.z >= 0.0f);
+        EXPECT_TRUE(!bonk->bonk_revealed);
+
+        // Idle 300 ticks (3.0s): zero additional deaths/SMASHED events
+        int extra_deaths = 0;
+        for (int t = 0; t < 300; ++t) {
+            evs.clear();
+            rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, &evs, &dw);
+            for (const auto& ev : evs) {
+                if (ev.kind == hb::game::GameEvent::Kind::Shatter ||
+                    ev.kind == hb::game::GameEvent::Kind::Respawn) {
+                    ++extra_deaths;
+                }
+            }
+        }
+        EXPECT_TRUE(extra_deaths == 0 && !ball.needs_respawn && !ball.death_pending && !bonk->bonk_revealed);
+    }
+
+#ifdef HAMSTERBALL_ASSETS_DIR
+    // 2. Real Level5.MESHWORLD (EXPERT RACE) CP (B) verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path level5_path = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels" / "Level5.MESHWORLD";
+        if (!fs::exists(level5_path)) {
+            return;
+        }
+        const auto wres = hb::core::MeshWorldLoader::load_from_file(level5_path.string());
+        EXPECT_TRUE(wres.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(wres.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(wres.world, "Level5");
+
+        const auto ha1 = cw.find_ref_point("HAMMERAREA1");
+        const auto ha2 = cw.find_ref_point("HAMMERAREA2");
+        const auto ha3 = cw.find_ref_point("HAMMERAREA3");
+        EXPECT_TRUE(ha1.has_value() && ha2.has_value() && ha3.has_value());
+        const hb::math::Vec3 v_hat =
+            hb::math::Vec3{ha3->x - ha1->x, 0.0f, ha3->z - ha1->z}.normalized();
+
+        // Only the 2 safe tunnel-mouth SAFESPOT(B)s remain (0 on open lower floor y ~ -621.8)
+        size_t cpb_count = 0;
+        for (const auto& sp : cw.safespots()) {
+            if (sp.name.find("(B") != std::string::npos) {
+                ++cpb_count;
+                EXPECT_TRUE(sp.position.y > -585.0f);
+                const float bv = hb::math::Vec3{sp.position.x - ha1->x, 0.0f, sp.position.z - ha1->z}.dot(v_hat);
+                EXPECT_TRUE(bv < -200.0f);
+                for (const auto& ov : cw.query_triggers(sp.position + hb::math::Vec3{0.0f, 26.5f, 0.0f}, 26.0f)) {
+                    EXPECT_TRUE(ov.kind != hb::physics::TriggerKind::HammerChase);
+                }
+            }
+        }
+        EXPECT_TRUE(cpb_count == 2);
+
+        // Respawn queries from open floor always resolve to safe tunnel mouths
+        const hb::math::Vec3 open_queries[] = {
+            {688.3f, -595.8f, -595.1f},
+            {846.7f, -595.8f, -871.0f},
+            {1050.0f, -595.8f, -1080.0f},
+        };
+        for (const auto& q : open_queries) {
+            const auto sp = cw.find_closest_safespot(q, 26.0f, "(B", 0);
+            EXPECT_TRUE(sp.has_value());
+            if (sp.has_value()) {
+                EXPECT_TRUE(sp->y > -560.0f);
+                const float bv = hb::math::Vec3{sp->x - ha1->x, 0.0f, sp->z - ha1->z}.dot(v_hat);
+                EXPECT_TRUE(bv < -200.0f);
+                for (const auto& ov : cw.query_triggers(*sp, 26.0f)) {
+                    EXPECT_TRUE(ov.kind != hb::physics::TriggerKind::HammerChase);
+                }
+            }
+        }
+
+        // Full RaceController flow: Tunnel 1 -> E:HAMMERCHASE -> SMASHED! -> 1.0s hold -> Respawn -> 300t idle
+        const hb::game::DynamicEntity* bonk = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Bonk) bonk = &e;
+        }
+        EXPECT_TRUE(bonk != nullptr);
+
+        const auto cat = hb::game::RaceCatalog::built_in_defaults();
+        const auto* race8 = cat.at(7);
+        EXPECT_TRUE(race8 != nullptr);
+        hb::physics::BallState ball;
+        hb::game::RaceController rc;
+        rc.start_race(*race8, {607.4f, -554.2f, -305.4f}, ball, true);
+
+        // Step 1 tick on E:SAFESWITCH(B)
+        rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, nullptr, &dw);
+        EXPECT_TRUE(ball.safespot_filter == "(B");
+
+        // Enter E:HAMMERCHASE on open floor -> reveal hammer
+        hb::physics::BallPhysics::reset(ball, {625.0f, -595.8f, -655.0f});
+        ball.safespot_filter = "(B";
+        ball.last_valid_safespot_filter = "(B";
+        int32_t bonus = 0;
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(bonk->bonk_revealed);
+
+        // Get SMASHED! by hammer head
+        hb::physics::BallPhysics::reset(ball, hb::game::DynamicWorld::bonk_head_world_pos(*bonk));
+        ball.safespot_filter = "(B";
+        ball.last_valid_safespot_filter = "(B";
+        ball.last_grounded_pos = {688.3f, -595.8f, -595.1f};
+        ball.has_lgp = true;
+        dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        EXPECT_TRUE(ball.needs_respawn && ball.death_pending && ball.shatter_hold_ticks == 100);
+
+        // Step through 1.0s shatter hold until respawn
+        std::vector<hb::game::GameEvent> evs;
+        for (int t = 0; t < 105 && ball.needs_respawn; ++t) {
+            evs.clear();
+            rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, &evs, &dw);
+        }
+        EXPECT_TRUE(!ball.needs_respawn && !ball.death_pending);
+        EXPECT_TRUE(ball.position.y > -560.0f);
+        EXPECT_TRUE(!bonk->bonk_revealed);
+        const float resp_bv =
+            hb::math::Vec3{ball.position.x - ha1->x, 0.0f, ball.position.z - ha1->z}.dot(v_hat);
+        EXPECT_TRUE(resp_bv < -200.0f);
+
+        // 300 idle ticks (3.0s): zero additional deaths/SMASHED events and ball stays safe
+        int extra_deaths = 0;
+        for (int t = 0; t < 300; ++t) {
+            evs.clear();
+            rc.step_fixed(ball, cw, {0.0f, 0.0f, 0.0f}, 0.0f, &evs, &dw);
+            for (const auto& ev : evs) {
+                if (ev.kind == hb::game::GameEvent::Kind::Shatter ||
+                    ev.kind == hb::game::GameEvent::Kind::Respawn) {
+                    ++extra_deaths;
+                }
+            }
+        }
+        EXPECT_TRUE(extra_deaths == 0 && !ball.needs_respawn && !ball.death_pending &&
+                    !bonk->bonk_revealed && ball.position.y > -560.0f);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -5722,6 +5975,7 @@ int main() {
     test_race11_wobbly_seams_and_cpb_diagonal_lock();
     test_race14_cpa_breakbridge_and_bonk();
     test_race1_no_stray_pink_chomper_and_goal_passable();
+    test_race8_cpb_respawn_outside_hammer_zone();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

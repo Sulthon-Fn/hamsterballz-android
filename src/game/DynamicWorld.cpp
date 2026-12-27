@@ -3355,11 +3355,11 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     const float bv = rel.dot(v_hat);
                     corridor_bv = bv;
                     in_corridor = (bu >= -40.0f && bu <= u_len + 40.0f &&
-                                   bv >= -120.0f && bv <= v_len + 40.0f &&
+                                   bv >= -60.0f && bv <= v_len + 40.0f &&
                                    std::abs(ball.position.y - a1.y) <= 180.0f);
                     if (in_corridor) {
                         const float tu = std::clamp(bu, 30.0f, std::max(30.0f, u_len - 30.0f));
-                        const float tv = std::clamp(bv, -20.0f, std::max(0.0f, v_len - 15.0f));
+                        const float tv = std::clamp(bv, 20.0f, std::max(20.0f, v_len - 15.0f));
                         const hb::math::Vec3 target_head_xz{
                             a1.x + u_hat.x * tu + v_hat.x * tv,
                             e.home_pos.y,
