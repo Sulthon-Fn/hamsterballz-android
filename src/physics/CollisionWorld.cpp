@@ -587,6 +587,7 @@ void CollisionWorld::clear() {
     nodes_.clear();
     geom_names_.clear();
     start_points_.clear();
+    start_decal_positions_.clear();
     safespots_.clear();
     named_ref_points_.clear();
     world_bounds_ = {};
@@ -621,6 +622,30 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
     // Extract collision and trigger triangles from all geoms.
     for (uint32_t gi = 0; gi < world.geoms.size(); ++gi) {
         const auto& geom = world.geoms[gi];
+        // Record green start-pad decal centers (Decal-Start.png) so find_spawn_position can
+        // catch displaced START1-1 markers (e.g. Level1.MESHWORLD Warm-Up Race).
+        if (!geom.indices.empty() &&
+            to_upper_trimmed(geom.material.texture_filename).find("DECAL-START") != std::string::npos) {
+            hb::math::Vec3 mn{1e9f, 1e9f, 1e9f};
+            hb::math::Vec3 mx{-1e9f, -1e9f, -1e9f};
+            bool any_valid = false;
+            for (uint32_t idx : geom.indices) {
+                if (idx >= world.vertices.size()) {
+                    continue;
+                }
+                const auto& v = world.vertices[idx];
+                mn.x = std::min(mn.x, v.x);
+                mn.y = std::min(mn.y, v.y);
+                mn.z = std::min(mn.z, v.z);
+                mx.x = std::max(mx.x, v.x);
+                mx.y = std::max(mx.y, v.y);
+                mx.z = std::max(mx.z, v.z);
+                any_valid = true;
+            }
+            if (any_valid) {
+                start_decal_positions_.push_back((mn + mx) * 0.5f);
+            }
+        }
         // Exclude NOCOLLIDE and visual T: decals (e.g. T:TUBETOP* sealing spiral tube entrances).
         if ((geom.flags.no_collide || geom.flags.is_decal) && !geom.flags.no_render) {
             continue;
@@ -1244,7 +1269,7 @@ std::optional<hb::math::Vec3> CollisionWorld::find_spawn_position(
     float ball_radius,
     const hb::math::Vec3& gravity_dir,
     const std::string& preferred_start) const {
-    if (start_points_.empty()) {
+    if (start_points_.empty() && start_decal_positions_.empty()) {
         return std::nullopt;
     }
 
@@ -1256,21 +1281,63 @@ std::optional<hb::math::Vec3> CollisionWorld::find_spawn_position(
             break;
         }
     }
-    if (chosen == nullptr) {
+    if (chosen == nullptr && !start_points_.empty()) {
         chosen = &start_points_.front();
     }
 
     const hb::math::Vec3 gdir = gravity_dir.normalized({0.0f, -1.0f, 0.0f});
     const hb::math::Vec3 up = -gdir;
 
-    // Probe downward from slightly above the START marker so we land cleanly on the track
-    // even when START lies flush with or slightly above the floor (07-REIMPL-LESSONS.md §5).
-    const hb::math::Vec3 probe_origin = chosen->position + up * (ball_radius * 2.5f);
+    hb::math::Vec3 spawn_marker =
+        (chosen != nullptr) ? chosen->position : start_decal_positions_.front();
+
+    if (!start_decal_positions_.empty()) {
+        constexpr float kStartDecalNearDistSq = 150.0f * 150.0f;
+        bool near_any_decal = false;
+        if (chosen != nullptr) {
+            for (const auto& pad : start_decal_positions_) {
+                if ((pad - chosen->position).length_sq() <= kStartDecalNearDistSq) {
+                    near_any_decal = true;
+                    break;
+                }
+            }
+        }
+        if (!near_any_decal) {
+            // Displaced START1-1 (e.g. Level1.MESHWORLD sits 1158u mid-track from T:StartSpot):
+            // prefer the highest-elevation Decal-Start pad backed by solid floor.
+            bool found_floored = false;
+            float best_floored_h = -std::numeric_limits<float>::max();
+            hb::math::Vec3 best_floored_pad{};
+            float best_any_h = -std::numeric_limits<float>::max();
+            hb::math::Vec3 best_any_pad = start_decal_positions_.front();
+
+            for (const auto& pad : start_decal_positions_) {
+                const float h = pad.dot(up);
+                if (h > best_any_h) {
+                    best_any_h = h;
+                    best_any_pad = pad;
+                }
+                const hb::math::Vec3 pad_probe = pad + up * (ball_radius * 2.5f);
+                if (raycast(pad_probe, gdir, 600.0f, false).has_value()) {
+                    if (!found_floored || h > best_floored_h) {
+                        found_floored = true;
+                        best_floored_h = h;
+                        best_floored_pad = pad;
+                    }
+                }
+            }
+            spawn_marker = found_floored ? best_floored_pad : best_any_pad;
+        }
+    }
+
+    // Probe downward from slightly above the chosen marker so we land cleanly on the track
+    // even when the marker lies flush with or slightly above the floor (07-REIMPL-LESSONS.md §5).
+    const hb::math::Vec3 probe_origin = spawn_marker + up * (ball_radius * 2.5f);
     if (const auto hit = raycast(probe_origin, gdir, 600.0f, false)) {
         return hit->point + up * (ball_radius + 0.5f);
     }
 
-    return chosen->position + up * (ball_radius + 0.5f);
+    return spawn_marker + up * (ball_radius + 0.5f);
 }
 
 std::optional<hb::math::Vec3> CollisionWorld::find_closest_safespot(

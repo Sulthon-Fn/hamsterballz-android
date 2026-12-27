@@ -1603,6 +1603,220 @@ void test_batch3_ramp_climbing_and_slippery_glass() {
 #endif
 }
 
+void test_race1_true_start_spawn_and_reset() {
+    std::cout << "\n=== Test 11: Race 1 True Start Spawn & Reset ===\n";
+
+    auto add_quad = [](hb::core::MeshWorld& mw,
+                       const hb::math::Vec3& a,
+                       const hb::math::Vec3& b,
+                       const hb::math::Vec3& c,
+                       const hb::math::Vec3& d,
+                       const std::string& name,
+                       const std::string& tex,
+                       bool is_decal) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        auto push_v = [&](const hb::math::Vec3& p) {
+            hb::core::MeshVertex v;
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            v.ny = 1.0f;
+            mw.vertices.push_back(v);
+        };
+        push_v(a);
+        push_v(b);
+        push_v(c);
+        push_v(d);
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.material.texture_filename = tex;
+        g.material.has_texture = !tex.empty();
+        g.flags.is_decal = is_decal;
+        g.flags.no_collide = is_decal;
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    constexpr float kR = hb::physics::BallState::kNormalRadius;
+
+    // 1. Synthetic displaced START1-1 mirroring Level1.MESHWORLD
+    {
+        hb::core::MeshWorld mw;
+        // Upper start floor Y=-40
+        add_quad(mw, {0.0f, -40.0f, -650.0f}, {0.0f, -40.0f, -350.0f},
+                 {350.0f, -40.0f, -350.0f}, {350.0f, -40.0f, -650.0f},
+                 "FloorStart", "PinkChecker.bmp", false);
+        // Start decal pad centered at (180, -39.5, -500)
+        add_quad(mw, {110.0f, -39.5f, -570.0f}, {110.0f, -39.5f, -430.0f},
+                 {250.0f, -39.5f, -430.0f}, {250.0f, -39.5f, -570.0f},
+                 "T:StartSpot(NOCOLLIDE)", "Decal-Start.png", true);
+        // Lower mid-track floor Y=-230
+        add_quad(mw, {1150.0f, -230.0f, -700.0f}, {1150.0f, -230.0f, -400.0f},
+                 {1500.0f, -230.0f, -400.0f}, {1500.0f, -230.0f, -700.0f},
+                 "FloorMid", "PinkChecker.bmp", false);
+
+        hb::core::RefPoint rp_start;
+        rp_start.name = "START1-1";
+        rp_start.position = {1325.0f, -230.0f, -560.0f};
+        mw.ref_points.push_back(rp_start);
+
+        hb::core::RefPoint rp_safe;
+        rp_safe.name = "SAFESPOT";
+        rp_safe.position = {250.0f, -40.0f, -500.0f};
+        mw.ref_points.push_back(rp_safe);
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+
+        const auto sp_opt = cw.find_spawn_position(kR);
+        expect_true(sp_opt.has_value(), "Displaced START1-1 synthetic world resolves a spawn");
+        if (sp_opt.has_value()) {
+            const bool on_pad = std::abs(sp_opt->x - 180.0f) < 1.0f &&
+                                std::abs(sp_opt->y - (-40.0f + kR + 0.5f)) < 1.0f &&
+                                std::abs(sp_opt->z - (-500.0f)) < 1.0f;
+            expect_true(on_pad, "Spawn resolves to Decal-Start pad (180, -14.5, -500) instead of displaced START1-1");
+
+            hb::game::RaceDefinition race;
+            race.index = 0;
+            race.xml_tag = "BEGINNERRACE";
+            race.display_name = "Warm-up Race";
+            race.level_file = "Level1.MESHWORLD";
+
+            hb::game::RaceController rc;
+            hb::physics::BallState ball;
+            rc.start_race(race, *sp_opt, ball, false);
+            expect_true(rc.phase() == hb::game::RacePhase::Countdown, "Starts in Countdown (READY!)");
+            expect_true(ball.safespot_filter.empty(), "Checkpoint filter cleared at start");
+
+            // Step 50 ticks inside READY! countdown
+            for (int t = 0; t < 50; ++t) {
+                rc.step_fixed(ball, cw, {}, 0.0f, nullptr);
+            }
+            expect_true(std::abs(ball.position.x - 180.0f) < 0.01f &&
+                        std::abs(ball.position.y - (-40.0f + kR + 0.5f)) < 0.01f &&
+                        std::abs(ball.position.z - (-500.0f)) < 0.01f,
+                        "Ball pinned solidly on start pad during READY! countdown");
+
+            // Finish countdown & settle on floor during Racing
+            for (int t = 0; t < hb::game::RaceController::kCountdownDurationTicks; ++t) {
+                rc.step_fixed(ball, cw, {}, 0.0f, nullptr);
+            }
+            expect_true(rc.phase() == hb::game::RacePhase::Racing && ball.on_ground && !ball.death_pending,
+                        "Ball settles grounded on start floor when Racing starts");
+
+            // Simulate checkpoint advance + progress, then retry_race()
+            ball.safespot_filter = "(B";
+            ball.position = {1325.0f, -200.0f, -560.0f};
+            rc.retry_race(ball);
+            expect_true(rc.phase() == hb::game::RacePhase::Countdown, "RESET returns to Countdown");
+            expect_true(ball.safespot_filter.empty(), "RESET clears checkpoint filter back to start");
+            expect_true((ball.position - *sp_opt).length() < 0.01f &&
+                        (ball.last_valid_safespot - *sp_opt).length() < 0.01f,
+                        "RESET restores ball and last_valid_safespot to true start pad");
+        }
+    }
+
+    // 2. Synthetic aligned START1-1 (near Decal-Start pad): keeps exact START1-1 XY
+    {
+        hb::core::MeshWorld mw;
+        add_quad(mw, {-200.0f, 0.0f, -200.0f}, {-200.0f, 0.0f, 200.0f},
+                 {200.0f, 0.0f, 200.0f}, {200.0f, 0.0f, -200.0f},
+                 "Floor", "GreyChecker.bmp", false);
+        add_quad(mw, {-70.0f, 0.5f, -70.0f}, {-70.0f, 0.5f, 70.0f},
+                 {70.0f, 0.5f, 70.0f}, {70.0f, 0.5f, -70.0f},
+                 "T:STARTSPOT", "Decal-Start.png", true);
+        hb::core::RefPoint rp_start;
+        rp_start.name = "START1-1";
+        rp_start.position = {18.0f, 0.0f, -12.0f};
+        mw.ref_points.push_back(rp_start);
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+        const auto sp_opt = cw.find_spawn_position(kR);
+        expect_true(sp_opt.has_value() &&
+                    std::abs(sp_opt->x - 18.0f) < 0.1f &&
+                    std::abs(sp_opt->z - (-12.0f)) < 0.1f,
+                    "Aligned START1-1 near Decal-Start pad preserves exact START1-1 XY (Races 2-15 parity)");
+    }
+
+    // 3. Real asset checks (Level1 + Races 2-15 parity)
+    const std::string assets_root = find_optional_assets_root();
+    if (!assets_root.empty()) {
+        namespace fs = std::filesystem;
+        hb::game::RaceCatalog cat;
+        std::string err;
+        const bool loaded_cat =
+            hb::game::RaceCatalog::load_from_file((fs::path(assets_root) / "RaceData.xml").string(), cat, err);
+        expect_true(loaded_cat, "RaceData.xml loads for 15-race start-spawn parity audit");
+        if (loaded_cat) {
+            const fs::path levels_dir = fs::path(assets_root) / "Levels";
+            for (const auto& race : cat.races()) {
+                const auto mw_res =
+                    hb::core::MeshWorldLoader::load_from_file((levels_dir / race.level_file).string());
+                expect_true(mw_res.ok, race.level_file + " loads for start-spawn check");
+                if (!mw_res.ok) {
+                    continue;
+                }
+                hb::physics::CollisionWorld cw;
+                cw.build_from_meshworld(mw_res.world);
+                const auto sp_opt = cw.find_spawn_position(kR);
+                expect_true(sp_opt.has_value(), race.level_file + " resolves a valid spawn");
+                if (!sp_opt.has_value()) {
+                    continue;
+                }
+
+                if (race.index == 0) {
+                    // Race 1 (Warm-Up Race): T:StartSpot pad at (181.8, -40.4 + 25.5 = -14.9, -509.1)
+                    const hb::math::Vec3 expected{181.8f, -14.86f, -509.1f};
+                    expect_true((*sp_opt - expected).length() <= 2.0f,
+                                "Race 1 spawns at T:StartSpot (181.8, -14.86, -509.1), not mid-track START1-1");
+
+                    hb::game::RaceController rc;
+                    hb::physics::BallState ball;
+                    rc.start_race(race, *sp_opt, ball, false);
+                    for (int t = 0; t < hb::game::RaceController::kCountdownDurationTicks + 60; ++t) {
+                        rc.step_fixed(ball, cw, {}, 0.0f, nullptr);
+                    }
+                    expect_true(rc.phase() == hb::game::RacePhase::Racing &&
+                                ball.on_ground && !ball.death_pending && !ball.needs_respawn,
+                                "Race 1 ball sits grounded on start platform through READY! and 60 ticks of Racing");
+
+                    const auto ss = cw.find_closest_safespot(*sp_opt, kR, "", 0);
+                    expect_true(ss.has_value() && ss->y > -30.0f && ss->x < 350.0f,
+                                "Race 1 closest safespot from start stays on top start platform");
+
+                    ball.safespot_filter = "(B";
+                    ball.position = {1326.7f, -204.9f, -561.7f};
+                    rc.retry_race(ball);
+                    expect_true((*sp_opt - ball.position).length() < 0.01f && ball.safespot_filter.empty(),
+                                "Race 1 RESET returns ball and checkpoint filter to true start pad");
+                } else {
+                    // Races 2-15: must remain anchored within <= 40 units of their START1-1 refpoint
+                    bool found_s1 = false;
+                    hb::math::Vec3 s1_pos{};
+                    for (const auto& rp : mw_res.world.ref_points) {
+                        std::string u = rp.name;
+                        for (char& c : u) {
+                            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+                        }
+                        if (u == "START1-1") {
+                            s1_pos = hb::math::Vec3(rp.position);
+                            found_s1 = true;
+                            break;
+                        }
+                    }
+                    if (found_s1) {
+                        expect_true((*sp_opt - s1_pos).length() <= 40.0f,
+                                    "Race " + std::to_string(race.index + 1) +
+                                        " spawn remains anchored to START1-1 (no regression)");
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1616,6 +1830,7 @@ int main() {
     test_virtual_analog_stick();
     test_antiskip_respawn_and_race_modes();
     test_batch3_ramp_climbing_and_slippery_glass();
+    test_race1_true_start_spawn_and_reset();
     test_real_assets_if_available();
 
     if (g_failures > 0) {

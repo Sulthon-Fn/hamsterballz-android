@@ -272,6 +272,7 @@ private:
     std::vector<SpatialNode> nodes_;
     std::vector<std::string> geom_names_;
     std::vector<Safespot> start_points_;
+    std::vector<hb::math::Vec3> start_decal_positions_;
     std::vector<Safespot> safespots_;
     std::vector<Safespot> named_ref_points_;
     hb::math::AABB world_bounds_{};
