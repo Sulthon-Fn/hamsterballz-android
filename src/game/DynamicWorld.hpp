@@ -154,7 +154,13 @@ struct DynamicEntity {
 class DynamicWorld {
 public:
     static constexpr float kBadBallMeshBaseRadius = 25.0f;   // exact vertex radius of Meshes/8Ball.MESH
-    static constexpr float kHingedBridgeCycleSec = 6.0f;     // full closed->open->closed period
+    static constexpr float kHingedBridgeClosedHoldSec = 2.00f;  // flat closed hold before opening
+    static constexpr float kHingedBridgeOpenDurSec = 0.80f;     // closed -> open upward transition
+    static constexpr float kHingedBridgeOpenHoldSec = 1.80f;    // fully open upward hold
+    static constexpr float kHingedBridgeCloseDurSec = 0.25f;    // fast 250 ms open -> closed transition
+    static constexpr float kHingedBridgeCycleSec =
+        kHingedBridgeClosedHoldSec + kHingedBridgeOpenDurSec +
+        kHingedBridgeOpenHoldSec + kHingedBridgeCloseDurSec;    // 4.85 s total cycle
     static constexpr float kHingedBridgeMaxOpenRad = 1.30f;  // ~74.5 deg upward barrier
     static constexpr float kTrapdoorCycleSec = 5.4f;                   // closed -> open 90 deg -> hold -> close
     static constexpr float kTrapdoorMaxOpenRad = hb::math::kPi * 0.5f; // exact 90 deg downward floor opening

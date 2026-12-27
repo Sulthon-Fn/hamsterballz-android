@@ -3296,6 +3296,154 @@ void test_race15_looper_hollow_drum_rotation_and_collision() {
 #endif
 }
 
+void test_race3_hinged_bridge_250ms_close_and_2s_hold() {
+    auto make_tri = [](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+        hb::physics::CollisionTriangle t;
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        return t;
+    };
+
+    // 1. CI-safe synthetic timing + fast-close edge collision safety test
+    {
+        auto deck_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> deck_tris;
+        deck_tris.push_back(make_tri({-300.0f, 0.0f, -100.0f}, {0.0f, 0.0f, 100.0f}, {0.0f, 0.0f, -100.0f}));
+        deck_tris.push_back(make_tri({-300.0f, 0.0f, -100.0f}, {-300.0f, 0.0f, 100.0f}, {0.0f, 0.0f, 100.0f}));
+        deck_cw->build_from_triangles(std::move(deck_tris));
+
+        hb::physics::CollisionWorld adj_floor;
+        std::vector<hb::physics::CollisionTriangle> floor_tris;
+        floor_tris.push_back(make_tri({0.0f, 0.0f, -100.0f}, {250.0f, 0.0f, 100.0f}, {250.0f, 0.0f, -100.0f}));
+        floor_tris.push_back(make_tri({0.0f, 0.0f, -100.0f}, {0.0f, 0.0f, 100.0f}, {250.0f, 0.0f, 100.0f}));
+        adj_floor.build_from_triangles(std::move(floor_tris));
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("BRIDGE", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level2");
+        dw.register_prefab_collider("Levels/Level2-Bridge.MESHWORLD", deck_cw);
+        EXPECT_TRUE(dw.size() == 1);
+
+        const float max_open = hb::game::DynamicWorld::kHingedBridgeMaxOpenRad;
+        // Walk tick-by-tick across 2 full cycles (970 ticks @ 100 Hz)
+        float prev_angle = 0.0f;
+        for (int tick = 1; tick <= 720; ++tick) {
+            dw.step_idle();
+            const float ang = dw.entities()[0].anim_angle;
+            if (tick <= 199) {
+                EXPECT_TRUE(ang == 0.0f);
+            } else if (tick >= 201 && tick <= 279) {
+                // Opening phase (0.80s, unchanged) moves monotonically upward toward -max_open
+                EXPECT_TRUE(ang <= prev_angle + 1e-5f);
+            } else if (tick >= 281 && tick <= 459) {
+                // Open hold (1.80s, unchanged)
+                EXPECT_TRUE(std::abs(ang - (-max_open)) < 1e-4f);
+            } else if (tick == 472) {
+                // Mid fast-close (250ms transition)
+                EXPECT_TRUE(std::abs(ang) > 0.2f && std::abs(ang) < 1.1f);
+            } else if (tick == 485) {
+                // Close completes within 25 ticks (250ms)
+                EXPECT_TRUE(std::abs(ang) < 0.02f);
+            } else if (tick >= 486 && tick <= 684) {
+                // Closed hold lasts 2.00s (200 ticks) flat at 0.0
+                EXPECT_TRUE(ang == 0.0f);
+            } else if (tick == 695) {
+                // Reopens after the 2.00s closed hold
+                EXPECT_TRUE(std::abs(ang) > 0.01f);
+            }
+            prev_angle = ang;
+        }
+
+        // Edge collision safety during fast 250ms close + crossing during 2.0s closed hold
+        dw.reset();
+        for (int t = 0; t < 455; ++t) {
+            dw.step_idle();
+        }
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {20.0f, 25.5f, 0.0f});
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        int32_t bonus = 0;
+        for (int t = 455; t < 510; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, adj_floor, nullptr, cols);
+            dw.step_interactions_post_physics(ball, adj_floor, bonus, nullptr);
+            EXPECT_TRUE(is_finite_vec3(ball.position) && is_finite_vec3(ball.velocity));
+            EXPECT_TRUE(ball.velocity.length() < 10.0f);
+            EXPECT_TRUE(!ball.death_pending && !ball.needs_respawn);
+        }
+        // Now bridge is closed flat during 2.0s hold: roll cleanly across past x=-50
+        for (int t = 0; t < 120; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::apply_force_v2(ball, {-1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, adj_floor, nullptr, cols);
+            dw.step_interactions_post_physics(ball, adj_floor, bonus, nullptr);
+        }
+        EXPECT_TRUE(ball.position.x < -50.0f && ball.position.y > -5.0f && !ball.death_pending);
+
+        // Reset restores phase & angle cleanly
+        dw.reset();
+        for (int t = 0; t < 350; ++t) {
+            dw.step_idle();
+        }
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle) > 1.0f);
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[0].anim_angle == 0.0f && dw.entities()[0].phase == 0.0f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level2.MESHWORLD (Intermediate Race) hinged '!' platform timing verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto mw_res =
+            hb::core::MeshWorldLoader::load_from_file((levels_dir / "Level2.MESHWORLD").string());
+        EXPECT_TRUE(mw_res.ok);
+        if (!mw_res.ok) {
+            return;
+        }
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw_res.world, "Level2");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        size_t bridge_idx = dw.entities().size();
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].kind == hb::game::DynamicEntityKind::Bridge &&
+                !dw.entities()[i].is_spinner_bridge) {
+                bridge_idx = i;
+                break;
+            }
+        }
+        EXPECT_TRUE(bridge_idx < dw.entities().size());
+        if (bridge_idx >= dw.entities().size()) {
+            return;
+        }
+
+        const float max_open = hb::game::DynamicWorld::kHingedBridgeMaxOpenRad;
+        for (int tick = 1; tick <= 700; ++tick) {
+            dw.step_idle();
+            const float ang = dw.entities()[bridge_idx].anim_angle;
+            if (tick == 199) {
+                EXPECT_TRUE(ang == 0.0f);
+            } else if (tick == 280 || tick == 460) {
+                EXPECT_TRUE(std::abs(ang - (-max_open)) < 0.01f);
+            } else if (tick == 485) {
+                EXPECT_TRUE(std::abs(ang) < 0.02f);
+            } else if (tick == 684) {
+                EXPECT_TRUE(ang == 0.0f);
+            } else if (tick == 700) {
+                EXPECT_TRUE(std::abs(ang) > 0.02f);
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3324,6 +3472,7 @@ int main() {
     test_race11_wobbly_axes_speed_cloth_alignment_and_dead_border();
     test_race13_pokey_pipes_16_independent_cycle_and_collision();
     test_race15_looper_hollow_drum_rotation_and_collision();
+    test_race3_hinged_bridge_250ms_close_and_2s_hold();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

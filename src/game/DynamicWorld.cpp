@@ -1529,18 +1529,22 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 // dynamics are implemented. Isolated strictly to Level5-Bridge.
                 e.anim_angle = 0.0f;
             } else {
-                // Automatic upward-opening cycle: closed flat -> open UP (+Y) -> hold -> close flat.
+                // Automatic upward-opening cycle: closed hold (2.0s) -> open UP (+Y, 0.8s) ->
+                // open hold (1.8s) -> fast close (0.25s = 250ms).
                 const float t_mod = std::fmod(std::max(0.0f, e.phase), kHingedBridgeCycleSec);
+                constexpr float t_open_start = kHingedBridgeClosedHoldSec;                    // 2.00s
+                constexpr float t_open_end = t_open_start + kHingedBridgeOpenDurSec;          // 2.80s
+                constexpr float t_close_start = t_open_end + kHingedBridgeOpenHoldSec;        // 4.60s
                 float open_t = 0.0f;
-                if (t_mod < 2.2f) {
+                if (t_mod < t_open_start) {
                     open_t = 0.0f;
-                } else if (t_mod < 3.0f) {
-                    const float u = (t_mod - 2.2f) / 0.8f;
+                } else if (t_mod < t_open_end) {
+                    const float u = std::clamp((t_mod - t_open_start) / kHingedBridgeOpenDurSec, 0.0f, 1.0f);
                     open_t = u * u * (3.0f - 2.0f * u);
-                } else if (t_mod < 4.8f) {
+                } else if (t_mod < t_close_start) {
                     open_t = 1.0f;
                 } else {
-                    const float u = (t_mod - 4.8f) / 1.2f;
+                    const float u = std::clamp((t_mod - t_close_start) / kHingedBridgeCloseDurSec, 0.0f, 1.0f);
                     const float s = u * u * (3.0f - 2.0f * u);
                     open_t = 1.0f - s;
                 }
