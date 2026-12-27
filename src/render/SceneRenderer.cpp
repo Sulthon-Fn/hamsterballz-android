@@ -1,4 +1,5 @@
 #include "render/SceneRenderer.hpp"
+#include "game/DynamicWorld.hpp"
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_log.h>
@@ -529,7 +530,9 @@ void SceneRenderer::clear_world() {
     }
 }
 
-bool SceneRenderer::upload_world(const hb::core::MeshWorld& world, std::string& error_out) {
+bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
+                                 std::string& error_out,
+                                 std::string_view level_stem) {
     if (!initialized_) {
         error_out = "SceneRenderer not initialized";
         return false;
@@ -577,54 +580,94 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world, std::string& 
         if (geom.indices.empty()) {
             continue;
         }
-        DrawBatch batch;
-        batch.material = geom.material;
-        batch.is_alpha_test = geom.flags.is_alpha_test;
+        PassBucket bucket = PassBucket::Opaque;
         if (geom.flags.is_hidden() || geom.material.diffuse.a <= 0.01f) {
-            batch.bucket = PassBucket::Trigger;
+            bucket = PassBucket::Trigger;
         } else if (geom.flags.is_decal) {
-            batch.bucket = PassBucket::Decal;
+            bucket = PassBucket::Decal;
         } else if (geom.flags.is_translucent || geom.flags.is_alpha_test ||
                    geom.material.diffuse.a < 0.99f) {
-            batch.bucket = PassBucket::Translucent;
+            bucket = PassBucket::Translucent;
         } else {
-            batch.bucket = PassBucket::Opaque;
+            bucket = PassBucket::Opaque;
         }
 
-        batch.texture_id = (geom.material.has_texture && !geom.material.texture_filename.empty())
-                               ? textures_.get_or_load(geom.material.texture_filename)
-                               : textures_.white_texture();
+        const GLuint tex_id = (geom.material.has_texture && !geom.material.texture_filename.empty())
+                                  ? textures_.get_or_load(geom.material.texture_filename)
+                                  : textures_.white_texture();
 
-        gl_.GenBuffers(1, &batch.tri_ebo);
-        gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, batch.tri_ebo);
-        gl_.BufferData(GL_ELEMENT_ARRAY_BUFFER,
-                       static_cast<GLsizeiptr>(geom.indices.size() * sizeof(uint32_t)),
-                       geom.indices.data(),
-                       GL_STATIC_DRAW);
-        batch.tri_index_count = static_cast<GLsizei>(geom.indices.size());
-
-        std::vector<uint32_t> line_indices;
-        line_indices.reserve(geom.indices.size() * 2);
-        for (size_t i = 0; i + 2 < geom.indices.size(); i += 3) {
-            const uint32_t i0 = geom.indices[i];
-            const uint32_t i1 = geom.indices[i + 1];
-            const uint32_t i2 = geom.indices[i + 2];
-            line_indices.push_back(i0);
-            line_indices.push_back(i1);
-            line_indices.push_back(i1);
-            line_indices.push_back(i2);
-            line_indices.push_back(i2);
-            line_indices.push_back(i0);
+        std::array<std::vector<uint32_t>, 3> group_tris;
+        if (!level_stem.empty()) {
+            for (size_t i = 0; i + 2 < geom.indices.size(); i += 3) {
+                const uint32_t i0 = geom.indices[i];
+                const uint32_t i1 = geom.indices[i + 1];
+                const uint32_t i2 = geom.indices[i + 2];
+                uint8_t gid = 0;
+                if (i0 < world.vertices.size() && i1 < world.vertices.size() && i2 < world.vertices.size()) {
+                    const auto& mv0 = world.vertices[i0];
+                    const auto& mv1 = world.vertices[i1];
+                    const auto& mv2 = world.vertices[i2];
+                    gid = hb::game::DynamicWorld::classify_vanishing_floor_group(
+                        level_stem, geom,
+                        {mv0.x, mv0.y, mv0.z},
+                        {mv1.x, mv1.y, mv1.z},
+                        {mv2.x, mv2.y, mv2.z});
+                    if (gid >= group_tris.size()) {
+                        gid = 0;
+                    }
+                }
+                auto& dst = group_tris[gid];
+                dst.push_back(i0);
+                dst.push_back(i1);
+                dst.push_back(i2);
+            }
+        } else {
+            group_tris[0] = geom.indices;
         }
-        gl_.GenBuffers(1, &batch.line_ebo);
-        gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, batch.line_ebo);
-        gl_.BufferData(GL_ELEMENT_ARRAY_BUFFER,
-                       static_cast<GLsizeiptr>(line_indices.size() * sizeof(uint32_t)),
-                       line_indices.data(),
-                       GL_STATIC_DRAW);
-        batch.line_index_count = static_cast<GLsizei>(line_indices.size());
 
-        batches_.push_back(std::move(batch));
+        for (size_t gid = 0; gid < group_tris.size(); ++gid) {
+            const auto& tri_indices = group_tris[gid];
+            if (tri_indices.empty()) {
+                continue;
+            }
+            DrawBatch batch;
+            batch.material = geom.material;
+            batch.is_alpha_test = geom.flags.is_alpha_test;
+            batch.bucket = bucket;
+            batch.texture_id = tex_id;
+            batch.visual_group_id = static_cast<uint8_t>(gid);
+
+            gl_.GenBuffers(1, &batch.tri_ebo);
+            gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, batch.tri_ebo);
+            gl_.BufferData(GL_ELEMENT_ARRAY_BUFFER,
+                           static_cast<GLsizeiptr>(tri_indices.size() * sizeof(uint32_t)),
+                           tri_indices.data(),
+                           GL_STATIC_DRAW);
+            batch.tri_index_count = static_cast<GLsizei>(tri_indices.size());
+
+            std::vector<uint32_t> line_indices;
+            line_indices.reserve(tri_indices.size() * 2);
+            for (size_t i = 0; i + 2 < tri_indices.size(); i += 3) {
+                const uint32_t i0 = tri_indices[i];
+                const uint32_t i1 = tri_indices[i + 1];
+                const uint32_t i2 = tri_indices[i + 2];
+                line_indices.push_back(i0);
+                line_indices.push_back(i1);
+                line_indices.push_back(i1);
+                line_indices.push_back(i2);
+                line_indices.push_back(i2);
+                line_indices.push_back(i0);
+            }
+            gl_.GenBuffers(1, &batch.line_ebo);
+            gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, batch.line_ebo);
+            gl_.BufferData(GL_ELEMENT_ARRAY_BUFFER,
+                           static_cast<GLsizeiptr>(line_indices.size() * sizeof(uint32_t)),
+                           line_indices.data(),
+                           GL_STATIC_DRAW);
+            batch.line_index_count = static_cast<GLsizei>(line_indices.size());
+
+            batches_.push_back(std::move(batch));
+        }
     }
 
     gl_.BindVertexArray(0);
@@ -948,6 +991,10 @@ void SceneRenderer::render(const CameraView& camera,
     const int fill_shader_mode = (settings.mode == RenderMode::Normals) ? 1
                                  : (settings.mode == RenderMode::UVs)   ? 2
                                                                         : 0;
+    const auto is_batch_hidden = [&](const DrawBatch& b) -> bool {
+        return b.visual_group_id != 0 &&
+               (settings.hidden_visual_group_mask & (1u << b.visual_group_id)) != 0u;
+    };
 
     if (draw_filled && world_vao_ != 0) {
         gl_.BindVertexArray(world_vao_);
@@ -957,7 +1004,7 @@ void SceneRenderer::render(const CameraView& camera,
         gl_.DepthMask(GL_TRUE);
         gl_.Disable(GL_POLYGON_OFFSET_FILL);
         for (const DrawBatch& b : batches_) {
-            if (b.bucket == PassBucket::Opaque) {
+            if (b.bucket == PassBucket::Opaque && !is_batch_hidden(b)) {
                 draw_world_batch(b, fill_shader_mode);
             }
         }
@@ -969,7 +1016,7 @@ void SceneRenderer::render(const CameraView& camera,
         gl_.Enable(GL_POLYGON_OFFSET_FILL);
         gl_.PolygonOffset(-2.0f, -2.0f);
         for (const DrawBatch& b : batches_) {
-            if (b.bucket == PassBucket::Decal) {
+            if (b.bucket == PassBucket::Decal && !is_batch_hidden(b)) {
                 draw_world_batch(b, fill_shader_mode);
             }
         }
@@ -1023,7 +1070,7 @@ void SceneRenderer::render(const CameraView& camera,
         gl_.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         gl_.DepthMask(GL_FALSE);
         for (const DrawBatch& b : batches_) {
-            if (b.bucket == PassBucket::Translucent) {
+            if (b.bucket == PassBucket::Translucent && !is_batch_hidden(b)) {
                 draw_world_batch(b, fill_shader_mode);
             }
         }
@@ -1067,6 +1114,9 @@ void SceneRenderer::render(const CameraView& camera,
             settings.mode == RenderMode::TexturedWireframe) {
             gl_.DepthMask(settings.mode == RenderMode::WireframeOnly ? GL_TRUE : GL_FALSE);
             for (const DrawBatch& b : batches_) {
+                if (is_batch_hidden(b)) {
+                    continue;
+                }
                 if (b.bucket == PassBucket::Opaque) {
                     draw_world_wireframe(b, 0.08f, 0.12f, 0.16f, 0.75f);
                 } else if (b.bucket == PassBucket::Decal) {

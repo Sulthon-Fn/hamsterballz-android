@@ -502,6 +502,12 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "E:ZOOP")) {
             return TriggerKind::Zoop;
         }
+        if (starts_with(upper, "E:LIGHTSOFF")) {
+            return TriggerKind::LightsOff;
+        }
+        if (starts_with(upper, "E:LIGHTSON")) {
+            return TriggerKind::LightsOn;
+        }
         if (starts_with(upper, "E:BRANCH")) {
             if (out_tag != nullptr) {
                 const size_t paren = upper.find('(');

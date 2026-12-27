@@ -570,14 +570,14 @@ int main(int argc, char** argv) {
             log_error("Failed to load level '" + target_path + "': " + world_res.error);
             return false;
         }
+        const std::string level_stem = std::filesystem::path(target_path).stem().string();
         std::string uerr;
-        if (!renderer.upload_world(world_res.world, uerr)) {
+        if (!renderer.upload_world(world_res.world, uerr, level_stem)) {
             log_error("SceneRenderer::upload_world failed: " + uerr);
             return false;
         }
 
         collision_world.build_from_meshworld(world_res.world);
-        const std::string level_stem = std::filesystem::path(target_path).stem().string();
         dynamic_world.build_from_meshworld(world_res.world, level_stem);
         const std::string coll_levels_dir = opts.levels_dir.empty()
             ? std::filesystem::path(target_path).parent_path().string()
@@ -839,6 +839,7 @@ int main(int argc, char** argv) {
         }
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
+        render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
         renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f), render_settings, &blob_shadow);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, opts.width, opts.height);
@@ -1413,6 +1414,7 @@ int main(int argc, char** argv) {
         }
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);
+        render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
         renderer.render(cam_view, win_w, win_h, build_ball_instances(interp), render_settings, &blob_shadow);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, win_w, win_h);

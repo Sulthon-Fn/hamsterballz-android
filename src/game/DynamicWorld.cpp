@@ -334,9 +334,115 @@ void apply_radial_knockback(hb::physics::BallState& ball,
 void DynamicWorld::clear() {
     initial_entities_.clear();
     entities_.clear();
+    initial_vanishing_segments_.clear();
+    vanishing_segments_.clear();
+    trode_sfx_cooldown_ticks_ = 0;
     prefab_colliders_.clear();
     wavy_colliders_.clear();
     reset_pokey_scheduler();
+}
+
+void DynamicWorld::add_vanishing_floor_segment(const VanishingFloorSegment& seg) {
+    initial_vanishing_segments_.push_back(seg);
+    vanishing_segments_.push_back(seg);
+}
+
+bool DynamicWorld::is_dfloor_solid(const DynamicEntity& e) noexcept {
+    if (e.kind != DynamicEntityKind::DFloor) {
+        return true;
+    }
+    if (e.is_border_only) {
+        return false;
+    }
+    return e.state_ticks < (kDFloorVisibleTicks + kDFloorBlinkTicks);
+}
+
+bool DynamicWorld::is_dfloor_blinking(const DynamicEntity& e) noexcept {
+    return e.kind == DynamicEntityKind::DFloor && !e.is_border_only &&
+           e.state_ticks >= kDFloorVisibleTicks &&
+           e.state_ticks < (kDFloorVisibleTicks + kDFloorBlinkTicks);
+}
+
+bool DynamicWorld::is_dfloor_visible(const DynamicEntity& e) noexcept {
+    if (e.kind != DynamicEntityKind::DFloor || e.is_border_only) {
+        return true;
+    }
+    if (e.state_ticks < kDFloorVisibleTicks) {
+        return true;
+    }
+    if (e.state_ticks < kDFloorVisibleTicks + kDFloorBlinkTicks) {
+        return (((e.state_ticks - kDFloorVisibleTicks) / kDFloorBlinkHalfPeriodTicks) % 2) == 0;
+    }
+    return false;
+}
+
+bool DynamicWorld::is_vanishing_segment_visible(uint8_t group_id) const noexcept {
+    for (const auto& seg : vanishing_segments_) {
+        if (seg.group_id != group_id) {
+            continue;
+        }
+        if (seg.state == VanishSegmentState::Visible || seg.state == VanishSegmentState::Delay) {
+            return true;
+        }
+        if (seg.state == VanishSegmentState::Blinking) {
+            return ((seg.state_ticks / kVanishBlinkHalfPeriodTicks) % 2) == 0;
+        }
+        return false;
+    }
+    return true;
+}
+
+uint32_t DynamicWorld::hidden_visual_group_mask() const noexcept {
+    uint32_t mask = 0u;
+    for (const auto& seg : vanishing_segments_) {
+        if (seg.group_id == 0 || seg.group_id >= 32) {
+            continue;
+        }
+        const bool visible =
+            (seg.state == VanishSegmentState::Visible || seg.state == VanishSegmentState::Delay) ||
+            (seg.state == VanishSegmentState::Blinking &&
+             ((seg.state_ticks / kVanishBlinkHalfPeriodTicks) % 2) == 0);
+        if (!visible) {
+            mask |= (1u << seg.group_id);
+        }
+    }
+    return mask;
+}
+
+uint8_t DynamicWorld::classify_vanishing_floor_group(std::string_view level_stem,
+                                                     const hb::core::MeshGeom& geom,
+                                                     const hb::math::Vec3& v0,
+                                                     const hb::math::Vec3& v1,
+                                                     const hb::math::Vec3& v2) noexcept {
+    if (level_stem.empty() || geom.flags.no_render) {
+        return 0;
+    }
+    if (to_upper(level_stem) != "LEVELDARK") {
+        return 0;
+    }
+    if (to_lower(geom.material.texture_filename) != "blackchecker.png") {
+        return 0;
+    }
+    const hb::math::Vec3 e1 = v1 - v0;
+    const hb::math::Vec3 e2 = v2 - v0;
+    const hb::math::Vec3 n = e1.cross(e2).normalized();
+    if (n.y <= 0.4f) {
+        return 0;
+    }
+    const hb::math::Vec3 c = (v0 + v1 + v2) * (1.0f / 3.0f);
+    // Segment 1: curved checkerboard track leading into vertical loop/ring (E:ZOOP)
+    if (c.x >= 3165.0f && c.x <= 3960.0f &&
+        c.y >= -3705.0f && c.y <= -3485.0f &&
+        c.z >= -3895.0f && c.z <= -3593.0f) {
+        return 1;
+    }
+    // Segment 2: curved/angled checkerboard floor in CP (A) area (outlined by permanent DFLOOR4)
+    if (c.x >= 3468.0f && c.x <= 4427.0f &&
+        c.y >= -4200.0f && c.y <= -3980.0f &&
+        c.z >= -4340.0f && c.z <= -3790.0f) {
+        return 2;
+    }
+    return 0;
 }
 
 void DynamicWorld::set_pokey_seed(uint32_t seed) noexcept {
@@ -450,6 +556,8 @@ void DynamicWorld::advance_pop_cylinder_wave() {
 
 void DynamicWorld::reset() {
     entities_ = initial_entities_;
+    vanishing_segments_ = initial_vanishing_segments_;
+    trode_sfx_cooldown_ticks_ = 0;
     reset_pokey_scheduler();
     rebuild_all_wavy_colliders();
 }
@@ -578,6 +686,14 @@ void DynamicWorld::reset_ball_interactions() {
                 e.pop_selected = false;
                 e.cooldown_ticks = 0;
                 break;
+            case DynamicEntityKind::DFloor:
+                if (!e.is_border_only) {
+                    e.state_ticks = 0;
+                    e.phase = 0.0f;
+                    e.prev_phase = 0.0f;
+                    e.cooldown_ticks = 0;
+                }
+                break;
             case DynamicEntityKind::SpeedCylinder:
             case DynamicEntityKind::WaterWheel:
             case DynamicEntityKind::Swirl:
@@ -588,6 +704,12 @@ void DynamicWorld::reset_ball_interactions() {
                 break;
         }
     }
+    for (auto& seg : vanishing_segments_) {
+        seg.state = VanishSegmentState::Visible;
+        seg.state_ticks = 0;
+        seg.triggered = false;
+    }
+    trode_sfx_cooldown_ticks_ = 0;
     reset_pokey_scheduler();
     rebuild_all_wavy_colliders();
 }
@@ -1254,6 +1376,10 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             const int idx = std::clamp(parse_trailing_digit(match_name, "DFLOOR", 1), 1, 4);
             e.primary_asset = "Levels/LevelDark-DFloor" + std::to_string(idx) + ".MESHWORLD";
             e.radius = 90.0f;
+            e.state_ticks = 0;
+            // DFLOOR4 is exclusively the permanent yellow neon border outline around CP (A);
+            // static g[129] provides the solid floor collision underneath.
+            e.is_border_only = (idx == 4);
         } else if (starts_with(match_name, "NEONPLATFORM")) {
             e.kind = DynamicEntityKind::NeonPlatform;
             e.primary_asset = "Levels/LevelDark-NeonPlatform.MESHWORLD";
@@ -1322,7 +1448,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             const std::string asset_low = to_lower(e.primary_asset);
             const bool is_mw = (asset_low.size() >= 10 &&
                                 asset_low.compare(asset_low.size() - 10, 10, ".meshworld") == 0);
-            e.is_walkable_collider = is_mw && is_walkable_meshworld_kind(e.kind);
+            e.is_walkable_collider = is_mw && is_walkable_meshworld_kind(e.kind) && !e.is_border_only;
             e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
             e.prev_world_rot = e.world_rot;
             initial_entities_.push_back(std::move(e));
@@ -1411,6 +1537,33 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                 e.path_points = {*ha1, *ha2, *ha3, *ha4};
             }
         }
+    }
+
+    // Race 7 (LevelDark): register the two visual-only vanishing bordered checkerboard track segments.
+    if (stem_upper == "LEVELDARK") {
+        // Segment 1: curved track toward vertical loop/ring — blinks immediately for 500 ms, then hides floor only.
+        initial_vanishing_segments_.push_back(VanishingFloorSegment{
+            1,
+            {3800.0f, -3545.0f, -3710.0f},
+            {3970.0f, -3450.0f, -3595.0f},
+            kSeg1DelayTicks,
+            kSeg1BlinkTicks,
+            VanishSegmentState::Visible,
+            0,
+            false,
+        });
+        // Segment 2: CP (A) curved/angled track — waits 500 ms, blinks 500 ms, then hides floor only (DFLOOR4 border stays visible).
+        initial_vanishing_segments_.push_back(VanishingFloorSegment{
+            2,
+            {3420.0f, -4070.0f, -4230.0f},
+            {3515.0f, -3940.0f, -3990.0f},
+            kSeg2DelayTicks,
+            kSeg2BlinkTicks,
+            VanishSegmentState::Visible,
+            0,
+            false,
+        });
+        vanishing_segments_ = initial_vanishing_segments_;
     }
 
     entities_ = initial_entities_;
@@ -1804,6 +1957,15 @@ void DynamicWorld::step_kinematics_pre_physics() {
             e.phase += kDt;
             continue;
         }
+        if (e.kind == DynamicEntityKind::DFloor && !e.is_border_only) {
+            e.prev_phase = e.phase;
+            e.state_ticks = (e.state_ticks + 1) % kDFloorCycleTicks;
+            e.phase = static_cast<float>(e.state_ticks) * kDt;
+            if (e.cooldown_ticks > 0) {
+                --e.cooldown_ticks;
+            }
+            continue;
+        }
         step_kinematic_only(e);
         if (e.kind == DynamicEntityKind::Wavy) {
             rebuild_wavy_collider(i);
@@ -1826,6 +1988,9 @@ void DynamicWorld::collect_colliders(
         }
         if (e.kind == DynamicEntityKind::PopCylinder &&
             e.pop_floor_resolved && e.position.y <= e.pop_retracted_y + 0.5f) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::DFloor && !is_dfloor_solid(e)) {
             continue;
         }
         const hb::physics::CollisionWorld* cw_ptr = nullptr;
@@ -1872,6 +2037,98 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                                                   std::vector<GameEvent>* out_events) {
     out_bonus_ticks = 0;
     const bool ball_interactable = !ball.needs_respawn && !ball.goal_reached;
+
+    if (trode_sfx_cooldown_ticks_ > 0) {
+        --trode_sfx_cooldown_ticks_;
+    }
+
+    // Advance already-triggered visual-only vanishing floor segments (Race 7) before checking new triggers.
+    for (auto& seg : vanishing_segments_) {
+        if (seg.state == VanishSegmentState::Delay) {
+            ++seg.state_ticks;
+            if (seg.state_ticks >= seg.delay_ticks) {
+                seg.state = VanishSegmentState::Blinking;
+                seg.state_ticks = 0;
+                push_event(out_events, GameEvent::Kind::BumperHit, "", 0, ball.position, "NeonFlicker");
+            }
+        } else if (seg.state == VanishSegmentState::Blinking) {
+            ++seg.state_ticks;
+            if (seg.state_ticks >= seg.blink_ticks) {
+                seg.state = VanishSegmentState::Hidden;
+                seg.state_ticks = 0;
+                push_event(out_events, GameEvent::Kind::BumperHit, "", 0, ball.position, "lightsoff");
+            }
+        }
+    }
+    if (ball_interactable && !ball.is_stunned) {
+        for (auto& seg : vanishing_segments_) {
+            if (seg.state != VanishSegmentState::Visible || seg.triggered) {
+                continue;
+            }
+            const float r = ball.radius;
+            if (ball.position.x >= seg.trigger_min.x - r && ball.position.x <= seg.trigger_max.x + r &&
+                ball.position.y >= seg.trigger_min.y - r && ball.position.y <= seg.trigger_max.y + r &&
+                ball.position.z >= seg.trigger_min.z - r && ball.position.z <= seg.trigger_max.z + r) {
+                seg.triggered = true;
+                seg.state_ticks = 0;
+                if (seg.delay_ticks > 0) {
+                    seg.state = VanishSegmentState::Delay;
+                } else {
+                    seg.state = VanishSegmentState::Blinking;
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, ball.position, "NeonFlicker");
+                }
+            }
+        }
+    }
+
+    // Yellow-dot checkerboard zone (TRODE): normalized max field across nearby discs (no stacking)
+    // providing mild horizontal slow and light floating hover instead of harsh knockback.
+    float trode_factor = 0.0f;
+    float nearest_trode_y = 0.0f;
+    for (const auto& te : entities_) {
+        if (!te.active || te.kind != DynamicEntityKind::Trode) {
+            continue;
+        }
+        const float r_xz = std::hypot(ball.position.x - te.position.x,
+                                      ball.position.z - te.position.z);
+        const float dy = ball.position.y - te.position.y;
+        if (dy < -10.0f || dy > 110.0f || r_xz > kTrodeFieldRadius) {
+            continue;
+        }
+        const float f = (r_xz <= kTrodeFullEffectRadius)
+            ? 1.0f
+            : (kTrodeFieldRadius - r_xz) / (kTrodeFieldRadius - kTrodeFullEffectRadius);
+        if (f > trode_factor) {
+            trode_factor = f;
+            nearest_trode_y = te.position.y;
+        }
+    }
+    if (ball_interactable && !ball.is_stunned && !ball.in_tube && trode_factor > 0.0f) {
+        const float h_damp = 1.0f - (1.0f - kTrodeHorizontalDamping) * trode_factor;
+        ball.velocity.x *= h_damp;
+        ball.velocity.z *= h_damp;
+
+        const float hover_clearance = (ball.position.y - ball.radius) - nearest_trode_y;
+        const float height_err = kTrodeTargetHoverHeight - hover_clearance;
+        const float lift_accel = std::clamp(
+            kTrodeGravityCounter + height_err * kTrodeHoverSpringK - ball.velocity.y * kTrodeVerticalDamp,
+            0.04f, 0.21f);
+        ball.velocity.y += lift_accel * trode_factor;
+        ball.velocity.y = std::clamp(ball.velocity.y, -1.8f, 1.35f);
+        ball.gravity_state = std::min(ball.gravity_state, 2.0f);
+        if (ball.velocity.y > 0.05f && hover_clearance > 0.5f) {
+            ball.on_ground = false;
+        }
+        ball.fall_distance = 0.0f;
+        hb::physics::BallPhysics::grant_dizzy_immunity(ball, 20);
+        if (trode_sfx_cooldown_ticks_ == 0) {
+            trode_sfx_cooldown_ticks_ = 90;
+            if (out_events != nullptr) {
+                out_events->push_back(GameEvent{
+                    GameEvent::Kind::SpeedPad, "", 0, ball.position, 0.40f, "sizzle"});
+            }
+        }
+    }
 
     if (pokey_wave_sfx_pending_) {
         pokey_wave_sfx_pending_ = false;
@@ -2581,10 +2838,17 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
+            case DynamicEntityKind::DFloor:
+                if (!e.is_border_only && e.state_ticks == kDFloorVisibleTicks && dist <= 900.0f) {
+                    if (out_events != nullptr) {
+                        out_events->push_back(GameEvent{
+                            GameEvent::Kind::BumperHit, "", 0, e.position, 0.45f, "NeonFlicker"});
+                    }
+                }
+                break;
             case DynamicEntityKind::Chomper:
             case DynamicEntityKind::Windmill:
             case DynamicEntityKind::Sawblade:
-            case DynamicEntityKind::Trode:
             case DynamicEntityKind::Pendulum:
             case DynamicEntityKind::BlockDawg:
                 if (e.cooldown_ticks == 0 && dist <= (ball.radius + e.radius * 0.65f)) {
@@ -2597,7 +2861,6 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         case DynamicEntityKind::Sawblade: sfx = "SawCut"; break;
                         case DynamicEntityKind::Bonk: sfx = "Thwomp"; break;
                         case DynamicEntityKind::BlockDawg: sfx = "DawgSmash"; break;
-                        case DynamicEntityKind::Trode: sfx = "sizzle"; break;
                         default: break;
                     }
                     apply_radial_knockback(ball, e.position, 4.2f, 2.2f, is_sharp);
@@ -2684,6 +2947,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             (e.kind == DynamicEntityKind::Secret ||
              e.kind == DynamicEntityKind::SecretUnlock ||
              e.kind == DynamicEntityKind::TimeButton)) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::DFloor && !is_dfloor_visible(e)) {
             continue;
         }
 

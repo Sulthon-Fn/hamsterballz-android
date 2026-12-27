@@ -3811,6 +3811,483 @@ void test_race6_speed_cylinder_3s_cooldown() {
 #endif
 }
 
+std::shared_ptr<hb::physics::CollisionWorld> make_slab_collider(
+    float x0, float x1, float y0, float y1, float z0, float z1) {
+    auto cw = std::make_shared<hb::physics::CollisionWorld>();
+    std::vector<hb::physics::CollisionTriangle> tris;
+    auto push_quad = [&](hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c, hb::math::Vec3 d) {
+        auto add_tri = [&](hb::math::Vec3 v0, hb::math::Vec3 v1, hb::math::Vec3 v2) {
+            hb::physics::CollisionTriangle tri;
+            tri.v0 = v0;
+            tri.v1 = v1;
+            tri.v2 = v2;
+            tri.normal = (v1 - v0).cross(v2 - v0).normalized();
+            tri.bounds = hb::math::AABB::from_triangle(v0, v1, v2);
+            tris.push_back(tri);
+        };
+        add_tri(a, b, c);
+        add_tri(a, c, d);
+    };
+    // Top face (+Y normal in RH: +Z x +X = +Y)
+    push_quad({x0, y1, z0}, {x0, y1, z1}, {x1, y1, z1}, {x1, y1, z0});
+    // Bottom face (-Y normal in RH)
+    push_quad({x0, y0, z0}, {x1, y0, z0}, {x1, y0, z1}, {x0, y0, z1});
+    cw->build_from_triangles(std::move(tris));
+    return cw;
+}
+
+void test_race7_disappearing_yellow_bridges() {
+    // 1. Synthetic CI-safe verification of 6.0s repeating cycle & DFLOOR4 border-only separation
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("DFLOOR1", 0.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("DFLOOR4", 500.0f, 0.0f, 0.0f));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelDark");
+        auto slab = make_slab_collider(-100.0f, 100.0f, -4.0f, 0.0f, -100.0f, 100.0f);
+        dw.register_prefab_collider("Levels/LevelDark-DFloor1.MESHWORLD", slab);
+        dw.register_prefab_collider("Levels/LevelDark-DFloor4.MESHWORLD", slab);
+
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::DFloor) == 2);
+        size_t df1_idx = 0;
+        size_t df4_idx = 1;
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].is_border_only) {
+                df4_idx = i;
+            } else {
+                df1_idx = i;
+            }
+        }
+        EXPECT_TRUE(!dw.entities()[df1_idx].is_border_only);
+        EXPECT_TRUE(dw.entities()[df4_idx].is_border_only);
+        EXPECT_TRUE(!dw.entities()[df4_idx].is_walkable_collider);
+
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        std::vector<hb::game::DynamicRenderItem> items;
+
+        // Tick 0 initial state: visible & solid
+        dw.collect_colliders(cols);
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(cols.size() == 1);
+        EXPECT_TRUE(items.size() == 2);
+
+        bool saw_blink_on = false;
+        bool saw_blink_off = false;
+        for (int t = 1; t <= 600; ++t) {
+            dw.step_kinematics_pre_physics();
+            const auto& df1 = dw.entities()[df1_idx];
+            const auto& df4 = dw.entities()[df4_idx];
+            cols.clear();
+            items.clear();
+            dw.collect_colliders(cols);
+            dw.collect_render_items(1.0f, items);
+
+            // DFLOOR4 border-only must stay visible always and never produce a dynamic collider.
+            EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_visible(df4));
+            EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_solid(df4));
+
+            if (t < 200) {
+                EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_visible(df1));
+                EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_solid(df1));
+                EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_blinking(df1));
+                EXPECT_TRUE(cols.size() == 1 && items.size() == 2);
+            } else if (t < 300) {
+                EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_blinking(df1));
+                EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_solid(df1));
+                EXPECT_TRUE(cols.size() == 1);
+                if (hb::game::DynamicWorld::is_dfloor_visible(df1)) {
+                    saw_blink_on = true;
+                    EXPECT_TRUE(items.size() == 2);
+                } else {
+                    saw_blink_off = true;
+                    EXPECT_TRUE(items.size() == 1);
+                }
+            } else if (t < 600) {
+                EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_visible(df1));
+                EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_solid(df1));
+                EXPECT_TRUE(cols.empty() && items.size() == 1);
+            } else {
+                // Tick 600 wraps cleanly back to 0: visible & solid
+                EXPECT_TRUE(df1.state_ticks == 0);
+                EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_visible(df1));
+                EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_solid(df1));
+                EXPECT_TRUE(cols.size() == 1 && items.size() == 2);
+            }
+        }
+        EXPECT_TRUE(saw_blink_on && saw_blink_off);
+
+        // Countdown / step_idle must NOT advance disappearing bridge timers before GO!
+        dw.step_idle();
+        EXPECT_TRUE(dw.entities()[df1_idx].state_ticks == 0);
+
+        // Physics ball support during [0..2s) and [2..3s), fall-through during [3..6s)
+        hb::physics::CollisionWorld empty_cw;
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.0f, 0.0f});
+        for (int t = 0; t < 280; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_cw, nullptr, cols);
+        }
+        // Still supported near end of blinking warning (tick 280)
+        EXPECT_TRUE(ball.position.y > 20.0f);
+
+        for (int t = 0; t < 80; ++t) {
+            cols.clear();
+            dw.step_kinematics_pre_physics();
+            dw.collect_colliders(cols);
+            hb::physics::BallPhysics::step_fixed(ball, empty_cw, nullptr, cols);
+        }
+        // By tick 360 (inside vanished window 300..599), ball must have fallen through
+        EXPECT_TRUE(ball.position.y < -10.0f);
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.entities()[df1_idx].state_ticks == 0);
+        EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_solid(dw.entities()[df1_idx]));
+        EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_visible(dw.entities()[df1_idx]));
+
+        for (int t = 0; t < 350; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_solid(dw.entities()[df1_idx]));
+        dw.reset();
+        EXPECT_TRUE(dw.entities()[df1_idx].state_ticks == 0);
+        EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_solid(dw.entities()[df1_idx]));
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real LevelDark.MESHWORLD check: 4 disappearing bridges (DFLOOR1 x2, DFLOOR2 x1, DFLOOR3 x1) + 1 DFLOOR4 border
+    {
+        const std::filesystem::path levels_dir = std::filesystem::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto dark_path = levels_dir / "LevelDark.MESHWORLD";
+        if (std::filesystem::exists(dark_path)) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(dark_path.string());
+            EXPECT_TRUE(wres.ok);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(wres.world, "LevelDark");
+            dw.load_prefab_colliders(levels_dir.string());
+
+            size_t bridge_count = 0;
+            size_t border_count = 0;
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::DFloor) {
+                    if (e.is_border_only) {
+                        ++border_count;
+                        EXPECT_TRUE(!e.is_walkable_collider);
+                    } else {
+                        ++bridge_count;
+                        EXPECT_TRUE(e.is_walkable_collider);
+                    }
+                }
+            }
+            EXPECT_TRUE(bridge_count == 4);
+            EXPECT_TRUE(border_count == 1);
+
+            for (int t = 0; t < 320; ++t) {
+                dw.step_kinematics_pre_physics();
+            }
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::DFloor) {
+                    if (e.is_border_only) {
+                        EXPECT_TRUE(hb::game::DynamicWorld::is_dfloor_visible(e));
+                    } else {
+                        EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_visible(e));
+                        EXPECT_TRUE(!hb::game::DynamicWorld::is_dfloor_solid(e));
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
+
+void test_race7_trode_mild_slow_and_float() {
+    // 1. Synthetic CI-safe verification: mild slow + light float, clean crossing without knockback/dizzy
+    {
+        auto floor_cw = make_slab_collider(-200.0f, 1200.0f, -10.0f, 0.0f, -200.0f, 200.0f);
+
+        hb::core::MeshWorld empty_mw;
+        hb::game::DynamicWorld ctrl_dw;
+        ctrl_dw.build_from_meshworld(empty_mw, "LevelDark");
+
+        hb::core::MeshWorld trode_mw;
+        for (int i = 0; i < 6; ++i) {
+            const float x = 120.0f + static_cast<float>(i) * 60.0f;
+            const float z = (i % 2 == 0) ? -32.0f : 32.0f;
+            trode_mw.ref_points.push_back(make_ref("TRODE0" + std::to_string(i + 1), x, 0.0f, z));
+        }
+        hb::game::DynamicWorld trode_dw;
+        trode_dw.build_from_meshworld(trode_mw, "LevelDark");
+        EXPECT_TRUE(trode_dw.count_kind(hb::game::DynamicEntityKind::Trode) == 6);
+
+        hb::physics::BallState ctrl_ball;
+        hb::physics::BallPhysics::reset(ctrl_ball, {0.0f, 26.0f, 0.0f});
+        hb::physics::BallState trode_ball;
+        hb::physics::BallPhysics::reset(trode_ball, {0.0f, 26.0f, 0.0f});
+
+        float ctrl_vx_sum = 0.0f;
+        int ctrl_in_zone = 0;
+        float trode_vx_sum = 0.0f;
+        int trode_in_zone = 0;
+        float max_clearance = 0.0f;
+        int32_t bonus = 0;
+
+        for (int t = 0; t < 300; ++t) {
+            ctrl_dw.step_kinematics_pre_physics();
+            hb::physics::BallPhysics::apply_force_v2(ctrl_ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ctrl_ball, *floor_cw);
+            ctrl_dw.step_interactions_post_physics(ctrl_ball, *floor_cw, bonus, nullptr);
+            if (ctrl_ball.position.x >= 140.0f && ctrl_ball.position.x <= 420.0f) {
+                ctrl_vx_sum += ctrl_ball.velocity.x;
+                ++ctrl_in_zone;
+            }
+
+            trode_dw.step_kinematics_pre_physics();
+            hb::physics::BallPhysics::apply_force_v2(trode_ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(trode_ball, *floor_cw);
+            trode_dw.step_interactions_post_physics(trode_ball, *floor_cw, bonus, nullptr);
+            if (trode_ball.position.x >= 140.0f && trode_ball.position.x <= 420.0f) {
+                trode_vx_sum += trode_ball.velocity.x;
+                ++trode_in_zone;
+                max_clearance = std::max(max_clearance, (trode_ball.position.y - trode_ball.radius) - 0.0f);
+            }
+        }
+
+        EXPECT_TRUE(ctrl_in_zone > 0 && trode_in_zone > 0);
+        const float ctrl_avg = ctrl_vx_sum / static_cast<float>(ctrl_in_zone);
+        const float trode_avg = trode_vx_sum / static_cast<float>(trode_in_zone);
+        EXPECT_TRUE(trode_avg > 0.25f * ctrl_avg && trode_avg < 0.90f * ctrl_avg);
+        EXPECT_TRUE(max_clearance >= 3.0f && max_clearance <= 40.0f);
+        EXPECT_TRUE(trode_ball.position.x > 480.0f);
+        EXPECT_TRUE(trode_ball.impact_count == 0 && !trode_ball.needs_respawn);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real LevelDark.MESHWORLD TRODE cluster traversal
+    {
+        const std::filesystem::path levels_dir = std::filesystem::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto dark_path = levels_dir / "LevelDark.MESHWORLD";
+        if (std::filesystem::exists(dark_path)) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(dark_path.string());
+            EXPECT_TRUE(wres.ok);
+            hb::physics::CollisionWorld cw;
+            cw.build_from_meshworld(wres.world);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(wres.world, "LevelDark");
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Trode) == 13);
+
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, {3600.0f, -3487.4f + 26.0f, -3473.7f});
+            int32_t bonus = 0;
+            float max_clearance = 0.0f;
+            float vx_sum = 0.0f;
+            int in_zone = 0;
+            for (int t = 0; t < 250; ++t) {
+                dw.step_kinematics_pre_physics();
+                hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.12f);
+                hb::physics::BallPhysics::step_fixed(ball, cw);
+                dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+                if (ball.position.x >= 3630.0f && ball.position.x <= 3750.0f) {
+                    vx_sum += ball.velocity.x;
+                    ++in_zone;
+                    max_clearance = std::max(max_clearance, (ball.position.y - ball.radius) - (-3488.3f));
+                }
+            }
+            EXPECT_TRUE(in_zone > 0);
+            const float avg_vx = vx_sum / static_cast<float>(in_zone);
+            EXPECT_TRUE(avg_vx > 0.8f && avg_vx < 4.3f);
+            EXPECT_TRUE(max_clearance >= 3.0f && max_clearance <= 40.0f);
+            EXPECT_TRUE(ball.position.x > 3800.0f);
+            EXPECT_TRUE(ball.impact_count == 0 && !ball.needs_respawn);
+        }
+    }
+#endif
+}
+
+void test_race7_visual_only_vanishing_bordered_tracks() {
+    // 1. Synthetic CI-safe verification of Segment 1 (immediate 500ms blink) & Segment 2 (500ms delay + 500ms blink)
+    {
+        auto floor_cw = make_slab_collider(-500.0f, 1500.0f, -10.0f, 0.0f, -200.0f, 200.0f);
+        hb::game::DynamicWorld dw;
+        dw.add_vanishing_floor_segment(hb::game::VanishingFloorSegment{
+            1, {100.0f, -10.0f, -50.0f}, {150.0f, 60.0f, 50.0f},
+            0, 50, hb::game::VanishSegmentState::Visible, 0, false});
+        dw.add_vanishing_floor_segment(hb::game::VanishingFloorSegment{
+            2, {600.0f, -10.0f, -50.0f}, {650.0f, 60.0f, 50.0f},
+            50, 50, hb::game::VanishSegmentState::Visible, 0, false});
+
+        EXPECT_TRUE(dw.hidden_visual_group_mask() == 0u);
+        int32_t bonus = 0;
+
+        // Trigger Segment 1: immediate 500ms blink -> Hidden at tick 50
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {125.0f, 26.0f, 0.0f});
+        dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+        EXPECT_TRUE(dw.vanishing_segments()[0].state == hb::game::VanishSegmentState::Blinking);
+        EXPECT_TRUE(dw.is_vanishing_segment_visible(1));
+
+        bool s1_on = dw.is_vanishing_segment_visible(1);
+        bool s1_off = !s1_on;
+        hb::physics::BallPhysics::reset(b, {0.0f, 26.0f, 0.0f});
+        for (int t = 1; t < 50; ++t) {
+            dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+            EXPECT_TRUE(dw.vanishing_segments()[0].state == hb::game::VanishSegmentState::Blinking);
+            if (dw.is_vanishing_segment_visible(1)) {
+                s1_on = true;
+            } else {
+                s1_off = true;
+            }
+        }
+        EXPECT_TRUE(s1_on && s1_off);
+        dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+        EXPECT_TRUE(dw.vanishing_segments()[0].state == hb::game::VanishSegmentState::Hidden);
+        EXPECT_TRUE((dw.hidden_visual_group_mask() & (1u << 1)) != 0u);
+        EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Visible);
+
+        // Trigger Segment 2: 500ms delay (visible) -> 500ms blink -> Hidden at tick 100
+        hb::physics::BallPhysics::reset(b, {625.0f, 26.0f, 0.0f});
+        dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+        EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Delay);
+        EXPECT_TRUE(dw.is_vanishing_segment_visible(2));
+
+        hb::physics::BallPhysics::reset(b, {0.0f, 26.0f, 0.0f});
+        for (int t = 1; t < 50; ++t) {
+            dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+            EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Delay);
+            EXPECT_TRUE(dw.is_vanishing_segment_visible(2));
+            EXPECT_TRUE((dw.hidden_visual_group_mask() & (1u << 2)) == 0u);
+        }
+        // Tick 50 enters Blinking
+        dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+        EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Blinking);
+        bool s2_on = dw.is_vanishing_segment_visible(2);
+        bool s2_off = !s2_on;
+        for (int t = 1; t < 50; ++t) {
+            dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+            EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Blinking);
+            if (dw.is_vanishing_segment_visible(2)) {
+                s2_on = true;
+            } else {
+                s2_off = true;
+            }
+        }
+        EXPECT_TRUE(s2_on && s2_off);
+        // Tick 100 enters Hidden
+        dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+        EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Hidden);
+        EXPECT_TRUE(dw.hidden_visual_group_mask() == ((1u << 1) | (1u << 2)));
+
+        // Floor collision remains 100% solid while both segments are visually hidden
+        for (float px : {125.0f, 625.0f}) {
+            hb::physics::BallPhysics::reset(b, {px, 26.0f, 0.0f});
+            for (int t = 0; t < 30; ++t) {
+                hb::physics::BallPhysics::step_fixed(b, *floor_cw);
+                dw.step_interactions_post_physics(b, *floor_cw, bonus, nullptr);
+            }
+            EXPECT_TRUE(b.on_ground && b.position.y >= 25.0f);
+        }
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(dw.hidden_visual_group_mask() == 0u);
+        EXPECT_TRUE(dw.vanishing_segments()[0].state == hb::game::VanishSegmentState::Visible);
+        EXPECT_TRUE(dw.vanishing_segments()[1].state == hb::game::VanishSegmentState::Visible);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real LevelDark.MESHWORLD submesh separation, border preservation, solid floor & reset
+    {
+        const std::filesystem::path levels_dir = std::filesystem::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const auto dark_path = levels_dir / "LevelDark.MESHWORLD";
+        if (std::filesystem::exists(dark_path)) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(dark_path.string());
+            EXPECT_TRUE(wres.ok);
+            const auto& mw = wres.world;
+
+            int seg1_tris = 0;
+            int seg2_tris = 0;
+            int border_leaked_tris = 0;
+            for (size_t gi = 0; gi < mw.geoms.size(); ++gi) {
+                const auto& g = mw.geoms[gi];
+                const bool is_seg1_border = (gi == 173 || gi == 170 || gi == 163 || gi == 121 || gi == 2);
+                for (size_t t = 0; t + 2 < g.indices.size(); t += 3) {
+                    const auto& mv0 = mw.vertices[g.indices[t]];
+                    const auto& mv1 = mw.vertices[g.indices[t + 1]];
+                    const auto& mv2 = mw.vertices[g.indices[t + 2]];
+                    const uint8_t gid = hb::game::DynamicWorld::classify_vanishing_floor_group(
+                        "LevelDark", g,
+                        {mv0.x, mv0.y, mv0.z},
+                        {mv1.x, mv1.y, mv1.z},
+                        {mv2.x, mv2.y, mv2.z});
+                    if (is_seg1_border && gid != 0) {
+                        ++border_leaked_tris;
+                    }
+                    if (gid == 1) {
+                        ++seg1_tris;
+                    } else if (gid == 2) {
+                        ++seg2_tris;
+                    }
+                }
+            }
+            EXPECT_TRUE(seg1_tris == 62);
+            EXPECT_TRUE(seg2_tris == 144);
+            EXPECT_TRUE(border_leaked_tris == 0);
+
+            hb::physics::CollisionWorld cw;
+            cw.build_from_meshworld(mw);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(mw, "LevelDark");
+            dw.load_prefab_colliders(levels_dir.string());
+
+            int32_t bonus = 0;
+            hb::physics::BallState b;
+            // Trigger Segment 1 entry (right side of curve)
+            hb::physics::BallPhysics::reset(b, {3880.0f, -3487.4f + 26.0f, -3650.0f});
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            // Trigger Segment 2 entry (CP A / E:LIGHTSOFF doorway)
+            hb::physics::BallPhysics::reset(b, {3469.0f, -4026.5f + 26.0f, -4115.0f});
+            dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+
+            // Advance until both are Hidden
+            hb::physics::BallPhysics::reset(b, {319.6f, -1067.5f + 26.0f, -695.0f});
+            for (int t = 0; t < 105; ++t) {
+                dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+            }
+            EXPECT_TRUE(dw.hidden_visual_group_mask() == ((1u << 1) | (1u << 2)));
+
+            // DFLOOR4 yellow border for Segment 2 must still be emitted in render items
+            std::vector<hb::game::DynamicRenderItem> items;
+            dw.collect_render_items(1.0f, items);
+            bool found_dfloor4 = false;
+            for (const auto& it : items) {
+                if (it.asset_path.find("DFloor4") != std::string::npos) {
+                    found_dfloor4 = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(found_dfloor4);
+
+            // Both hidden checkerboard floors must remain 100% solid
+            for (const hb::math::Vec3& p : {
+                     hb::math::Vec3{3794.9f, -3570.3f + 26.0f, -3771.3f},
+                     hb::math::Vec3{3664.7f, -4026.5f + 26.0f, -3991.0f}}) {
+                hb::physics::BallPhysics::reset(b, p);
+                for (int t = 0; t < 40; ++t) {
+                    hb::physics::BallPhysics::step_fixed(b, cw);
+                    dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+                }
+                EXPECT_TRUE(!b.needs_respawn && b.on_ground);
+            }
+
+            // Full reset restores floor visibility cleanly
+            dw.reset();
+            EXPECT_TRUE(dw.hidden_visual_group_mask() == 0u);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -3842,6 +4319,9 @@ int main() {
     test_race3_hinged_bridge_250ms_close_and_2s_hold();
     test_race5_drawbridge_mace_and_windmill_75pct();
     test_race6_speed_cylinder_3s_cooldown();
+    test_race7_disappearing_yellow_bridges();
+    test_race7_trode_mild_slow_and_float();
+    test_race7_visual_only_vanishing_bordered_tracks();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

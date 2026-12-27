@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace hb::render {
@@ -26,6 +27,8 @@ struct RenderSettings {
     bool backface_culling = true;
     bool show_triggers = false;
     bool mirror_mode = false;
+    /** Bitmask of visual-only vanishing floor group IDs (bit = 1 << group_id) currently hidden. */
+    uint32_t hidden_visual_group_mask = 0;
 };
 
 struct CameraView {
@@ -86,7 +89,9 @@ public:
               const std::string& textures_hd_dir = "");
     void shutdown();
 
-    bool upload_world(const hb::core::MeshWorld& world, std::string& error_out);
+    bool upload_world(const hb::core::MeshWorld& world,
+                      std::string& error_out,
+                      std::string_view level_stem = "");
     void clear_world();
 
     [[nodiscard]] bool upload_mesh_model(const hb::core::MeshModel& model,
@@ -138,6 +143,7 @@ private:
         hb::core::Material material{};
         PassBucket bucket = PassBucket::Opaque;
         bool is_alpha_test = false;
+        uint8_t visual_group_id = 0;
     };
 
     struct UniformLocations {

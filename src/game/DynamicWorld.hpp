@@ -59,6 +59,26 @@ enum class DynamicEntityKind : uint8_t {
     VacuumTube,
 };
 
+/** Visual-only vanishing state machine for Race 7 yellow-bordered checkerboard segments. */
+enum class VanishSegmentState : uint8_t {
+    Visible = 0,
+    Delay = 1,
+    Blinking = 2,
+    Hidden = 3,
+};
+
+/** Trigger zone & state for a visual-only vanishing floor segment (collision stays solid). */
+struct VanishingFloorSegment {
+    uint8_t group_id = 0;
+    hb::math::Vec3 trigger_min{};
+    hb::math::Vec3 trigger_max{};
+    int32_t delay_ticks = 0;
+    int32_t blink_ticks = 50;
+    VanishSegmentState state = VanishSegmentState::Visible;
+    int32_t state_ticks = 0;
+    bool triggered = false;
+};
+
 /** Single renderable instance emitted by DynamicWorld for SceneRenderer. */
 struct DynamicRenderItem {
     std::string asset_path;  // Relative to assets root: "Meshes/..." or "Levels/..."
@@ -120,6 +140,7 @@ struct DynamicEntity {
     bool is_walkable_collider = false;
     bool is_spinner_bridge = false;
     bool is_one_shot_drawbridge = false;
+    bool is_border_only = false;
 
     bool active = true;
     bool consumed = false;
@@ -209,6 +230,27 @@ public:
     static constexpr int32_t kPopCylinderTransitionTicks = 25; // 250 ms snappy raise/lower @ 100 Hz
     static constexpr size_t kPopCylinderMinActive = 4;         // minimum active tubes per wave (for 16-tube grid)
     static constexpr size_t kPopCylinderMaxActive = 12;        // maximum active tubes per wave (for 16-tube grid)
+    // Race 7 (LevelDark): disappearing yellow bridges (DFLOOR1..3; DFLOOR4 is permanent border-only outline)
+    static constexpr int32_t kDFloorVisibleTicks = 200;        // 0.0s - 2.0s: solid & fully visible
+    static constexpr int32_t kDFloorBlinkTicks = 100;          // 2.0s - 3.0s: solid & fast blinking warning
+    static constexpr int32_t kDFloorHiddenTicks = 300;         // 3.0s - 6.0s: hidden & non-solid
+    static constexpr int32_t kDFloorCycleTicks =
+        kDFloorVisibleTicks + kDFloorBlinkTicks + kDFloorHiddenTicks;  // 6.0s total cycle @ 100 Hz
+    static constexpr int32_t kDFloorBlinkHalfPeriodTicks = 6;  // ~8.3 Hz fast blink warning
+    // Race 7 (LevelDark): yellow-dot checkerboard zone (TRODE) mild slow & light float
+    static constexpr float kTrodeFieldRadius = 72.0f;
+    static constexpr float kTrodeFullEffectRadius = 54.0f;
+    static constexpr float kTrodeHorizontalDamping = 0.984f;   // gentle horizontal slow
+    static constexpr float kTrodeTargetHoverHeight = 14.0f;    // gentle float height above disc surface
+    static constexpr float kTrodeGravityCounter = 0.132f;      // offsets gravity for light float feel
+    static constexpr float kTrodeHoverSpringK = 0.0045f;       // soft cushion spring toward hover height
+    static constexpr float kTrodeVerticalDamp = 0.075f;        // prevents vertical oscillation
+    // Race 7 (LevelDark): visual-only vanishing bordered checkerboard segments (collision stays solid)
+    static constexpr int32_t kVanishBlinkHalfPeriodTicks = 5;  // 10 Hz crisp blink (5 pulses in 500 ms)
+    static constexpr int32_t kSeg1DelayTicks = 0;              // Seg 1 blinks immediately on entry
+    static constexpr int32_t kSeg1BlinkTicks = 50;             // 500 ms blink before hiding visually
+    static constexpr int32_t kSeg2DelayTicks = 50;             // Seg 2 (CP A) waits 500 ms before blinking
+    static constexpr int32_t kSeg2BlinkTicks = 50;             // 500 ms blink before hiding visually
 
     void clear();
 
@@ -266,6 +308,30 @@ public:
 
     [[nodiscard]] const hb::math::Vec3& race_theme_color() const noexcept { return race_theme_color_; }
     [[nodiscard]] const std::string& race_checker_texture() const noexcept { return race_checker_texture_; }
+    [[nodiscard]] const std::vector<VanishingFloorSegment>& vanishing_segments() const noexcept {
+        return vanishing_segments_;
+    }
+
+    /** Registers a custom/synthetic visual-only vanishing floor segment. */
+    void add_vanishing_floor_segment(const VanishingFloorSegment& seg);
+
+    /** Bitmask of visual group IDs (bit = 1 << group_id) currently hidden/blink-off. */
+    [[nodiscard]] uint32_t hidden_visual_group_mask() const noexcept;
+
+    /** Returns true if a vanishing visual segment is currently drawn (false during blink-off/hidden). */
+    [[nodiscard]] bool is_vanishing_segment_visible(uint8_t group_id) const noexcept;
+
+    /** Race 7 disappearing bridge state helpers (DFLOOR1..3 cycle; DFLOOR4 border-only is always visible, non-solid). */
+    [[nodiscard]] static bool is_dfloor_solid(const DynamicEntity& e) noexcept;
+    [[nodiscard]] static bool is_dfloor_visible(const DynamicEntity& e) noexcept;
+    [[nodiscard]] static bool is_dfloor_blinking(const DynamicEntity& e) noexcept;
+
+    /** Classifies a static .MESHWORLD triangle into a Race 7 visual-only vanishing group (0 = always visible). */
+    [[nodiscard]] static uint8_t classify_vanishing_floor_group(std::string_view level_stem,
+                                                                const hb::core::MeshGeom& geom,
+                                                                const hb::math::Vec3& v0,
+                                                                const hb::math::Vec3& v1,
+                                                                const hb::math::Vec3& v2) noexcept;
 
     /** Counts entities matching a given kind. */
     [[nodiscard]] size_t count_kind(DynamicEntityKind kind) const noexcept;
@@ -299,6 +365,9 @@ private:
 
     std::vector<DynamicEntity> initial_entities_;
     std::vector<DynamicEntity> entities_;
+    std::vector<VanishingFloorSegment> initial_vanishing_segments_;
+    std::vector<VanishingFloorSegment> vanishing_segments_;
+    int32_t trode_sfx_cooldown_ticks_ = 0;
     std::unordered_map<std::string, std::shared_ptr<hb::physics::CollisionWorld>> prefab_colliders_;
     std::unordered_map<size_t, std::shared_ptr<hb::physics::CollisionWorld>> wavy_colliders_;
     hb::math::Vec3 race_theme_color_{0.42f, 0.62f, 0.91f};

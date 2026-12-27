@@ -41,6 +41,8 @@ enum class TriggerKind : uint8_t {
     PipeRandom,    // E:PIPERANDOM (Odd Race PIPERANDOM1/2)
     Launch,        // E:LAUNCH (Master Race LAUNCHPOINT cannon)
     Zoop,          // E:ZOOP (Neon Race tube boost SFX/cue)
+    LightsOff,     // E:LIGHTSOFF (Neon Race CP A lights off trigger)
+    LightsOn,      // E:LIGHTSON (Neon Race CP A lights on trigger)
     Branch,        // E:BRANCH(X) (Toob Race pipe branch teleport)
     GenericEvent,  // Any other E:* trigger
 };
