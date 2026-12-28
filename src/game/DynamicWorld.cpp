@@ -423,6 +423,7 @@ void DynamicWorld::clear() {
     trode_sfx_cooldown_ticks_ = 0;
     prefab_colliders_.clear();
     wavy_colliders_.clear();
+    level_stem_upper_.clear();
     reset_pokey_scheduler();
     reset_bridge_scheduler();
 }
@@ -1161,6 +1162,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                                         std::string_view level_stem) {
     clear();
     const std::string stem_upper = to_upper(level_stem);
+    level_stem_upper_ = stem_upper;
 
     // Derive active race theme color & dominant checker texture for per-race dynamic platforms.
     race_checker_texture_.clear();
@@ -1229,6 +1231,15 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             race_theme_color_ = {0.14f, 0.62f, 0.94f};
         } else if (stem_upper == "LEVEL10") {
             race_theme_color_ = {0.84f, 0.70f, 0.31f};
+        }
+        // Master Race (Level10): calibrate theme color so theme_color * mx (0.91) on cross-level
+        // prefabs (Level3-Tipper, Level2-Bridge) matches static S:WALLS gold (0.84, 0.70, 0.31)
+        // and dark trim (0.42, 0.37, 0.15) per Level_AssignTexturesAndScales (0x00411BA0).
+        if (stem_upper == "LEVEL10") {
+            race_theme_color_ = {0.923f, 0.769f, 0.341f};
+            if (race_checker_texture_.empty()) {
+                race_checker_texture_ = "GreyOutlineChecker.png";
+            }
         }
     }
 
@@ -3366,12 +3377,24 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 if (e.sub_state == 0 && e.cooldown_ticks == 0 && !ball.needs_respawn) {
                     const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
                     const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
-                    const hb::math::Vec3 local = inv_base_q.rotate(ball.position - e.position);
-                    const bool in_trap =
-                        (std::abs(local.x) <= 75.0f &&
-                         local.z >= -40.0f && local.z <= 145.0f &&
-                         local.y >= -10.0f && local.y <= 68.0f);
-                    if (in_trap) {
+                    const float inv_scale = (e.scale > 1e-4f) ? (1.0f / e.scale) : 1.0f;
+                    const hb::math::Vec3 local_cur = inv_base_q.rotate(ball.position - e.position) * inv_scale;
+                    const hb::math::Vec3 local_prev = inv_base_q.rotate(ball.prev_position - e.position) * inv_scale;
+                    const hb::math::Vec3 local_mid = (local_cur + local_prev) * 0.5f;
+                    constexpr hb::math::Vec3 kTrapMin{-80.0f, 0.0f, -157.5f};
+                    constexpr hb::math::Vec3 kTrapMax{80.0f, 40.0f, 157.5f};
+                    const float trigger_r = (ball.radius + 5.0f) * inv_scale;
+                    const float trigger_r_sq = trigger_r * trigger_r;
+                    auto touches_trap = [&](const hb::math::Vec3& p) {
+                        if (p.y < -15.0f || p.y > 90.0f) {
+                            return false;
+                        }
+                        const float dx = std::max({kTrapMin.x - p.x, 0.0f, p.x - kTrapMax.x});
+                        const float dy = std::max({kTrapMin.y - p.y, 0.0f, p.y - kTrapMax.y});
+                        const float dz = std::max({kTrapMin.z - p.z, 0.0f, p.z - kTrapMax.z});
+                        return (dx * dx + dy * dy + dz * dz) <= trigger_r_sq;
+                    };
+                    if (touches_trap(local_cur) || touches_trap(local_mid) || touches_trap(local_prev)) {
                         e.sub_state = 1;
                         e.state_ticks = 0;
                         e.cooldown_ticks = 30;
@@ -4177,8 +4200,14 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             false,
             {},
         };
-        if (e.kind == DynamicEntityKind::Bridge && !e.is_spinner_bridge &&
-            contains(to_upper(e.primary_asset), "LEVEL2-BRIDGE")) {
+        const bool recolor_bridge =
+            (e.kind == DynamicEntityKind::Bridge && !e.is_spinner_bridge &&
+             contains(to_upper(e.primary_asset), "LEVEL2-BRIDGE"));
+        const bool recolor_tipper =
+            (e.kind == DynamicEntityKind::Tipper &&
+             contains(to_upper(e.primary_asset), "LEVEL3-TIPPER") &&
+             level_stem_upper_ != "LEVEL3");
+        if (recolor_bridge || recolor_tipper) {
             render_item.theme_color = race_theme_color_;
             render_item.use_theme_recolor = true;
             render_item.override_texture = race_checker_texture_;

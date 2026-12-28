@@ -7008,6 +7008,300 @@ void test_race13_sky_cp_h_chaser_ball() {
 #endif
 }
 
+void test_race14_mousetraps_and_cpc_tipper_palette() {
+    auto add_quad = [](hb::core::MeshWorld& mw, const std::string& name,
+                       hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c, hb::math::Vec3 d) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        auto push_v = [&](const hb::math::Vec3& p) {
+            hb::core::MeshVertex v{};
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            mw.vertices.push_back(v);
+        };
+        push_v(a);
+        push_v(b);
+        push_v(c);
+        push_v(d);
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        mw.geoms.push_back(std::move(g));
+    };
+
+    // 1. CI-safe synthetic: rotated Level10 MouseTrap with solid 25-unit board collider
+    //    must snap on ground-level contact (not get blocked by its own side wall),
+    //    play Snap + BallBreak, trigger 1.0s shatter hold, and re-arm cleanly.
+    {
+        hb::core::MeshWorld world;
+        add_quad(world, "",
+                 {-600.0f, 0.0f, -600.0f}, {-600.0f, 0.0f, 600.0f},
+                 {600.0f, 0.0f, 600.0f}, {600.0f, 0.0f, -600.0f});
+        hb::core::RefPoint mt_rp = make_ref("MOUSETRAP", 0.0f, 0.0f, 0.0f);
+        mt_rp.rotation = {0.0f, -73.1f, 0.0f};
+        world.ref_points.push_back(mt_rp);
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(world);
+
+        hb::core::MeshWorld trap_mw;
+        // Solid box matching real MouseTrap.MESHWORLD board footprint [-80,80] x [0,25] x [-157.5,157.5]
+        add_quad(trap_mw, "N:MOUSETRAP", {-80.0f, 25.0f, -157.5f}, {-80.0f, 25.0f, 157.5f}, {80.0f, 25.0f, 157.5f}, {80.0f, 25.0f, -157.5f});
+        add_quad(trap_mw, "N:MOUSETRAP", {-80.0f, 0.0f, -157.5f}, {-80.0f, 25.0f, -157.5f}, {-80.0f, 25.0f, 157.5f}, {-80.0f, 0.0f, 157.5f});
+        add_quad(trap_mw, "N:MOUSETRAP", {80.0f, 0.0f, 157.5f}, {80.0f, 25.0f, 157.5f}, {80.0f, 25.0f, -157.5f}, {80.0f, 0.0f, -157.5f});
+        add_quad(trap_mw, "N:MOUSETRAP", {80.0f, 0.0f, -157.5f}, {80.0f, 25.0f, -157.5f}, {-80.0f, 25.0f, -157.5f}, {-80.0f, 0.0f, -157.5f});
+        add_quad(trap_mw, "N:MOUSETRAP", {-80.0f, 0.0f, 157.5f}, {-80.0f, 25.0f, 157.5f}, {80.0f, 25.0f, 157.5f}, {80.0f, 0.0f, 157.5f});
+        auto trap_cw = std::make_shared<hb::physics::CollisionWorld>();
+        trap_cw->build_from_meshworld(trap_mw);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "Level10");
+        dw.register_prefab_collider("Levels/MouseTrap.MESHWORLD", trap_cw);
+
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::MouseTrap) == 1);
+        const auto& trap = dw.entities()[0];
+        const hb::math::Quat q =
+            hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, trap.base_rot_rad.y);
+
+        // Standing safely outside at local_x = 135 must NOT trigger
+        hb::physics::BallState safe_ball;
+        hb::physics::BallPhysics::reset(safe_ball, trap.position + q.rotate({135.0f, 26.0f, 0.0f}));
+        int32_t bonus = 0;
+        std::vector<hb::game::GameEvent> events;
+        dw.step_interactions_post_physics(safe_ball, cw, bonus, &events);
+        EXPECT_TRUE(!safe_ball.needs_respawn && trap.sub_state == 0);
+
+        // Roll from flat ground into the rotated solid trap board
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -260.0f});
+        ball.velocity = {0.0f, 0.0f, 3.5f};
+        bool saw_snap = false;
+        bool saw_break = false;
+        for (int t = 0; t < 200; ++t) {
+            dw.step_kinematics_pre_physics();
+            std::vector<hb::physics::DynamicColliderInstance> dcs;
+            dw.collect_colliders(dcs);
+            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, 1.0f}, 1.0f);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, dcs);
+            events.clear();
+            dw.step_interactions_post_physics(ball, cw, bonus, &events);
+            for (const auto& ev : events) {
+                if (ev.sfx_hint == "Snap") saw_snap = true;
+                if (ev.kind == hb::game::GameEvent::Kind::Shatter && ev.sfx_hint == "BallBreak") {
+                    saw_break = true;
+                }
+            }
+            if (ball.needs_respawn) {
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_snap && saw_break);
+        EXPECT_TRUE(ball.needs_respawn && ball.shatter_hold_ticks == hb::physics::BallState::kShatterHoldTicks);
+        EXPECT_TRUE(trap.sub_state == 1);
+
+        for (int t = 0; t < hb::game::DynamicWorld::kMouseTrapSnapTicks; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        EXPECT_TRUE(trap.sub_state == 2 && std::abs(trap.anim_angle - hb::math::kPi) < 1e-4f);
+
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(trap.sub_state == 0 && std::abs(trap.anim_angle) < 1e-6f);
+        dw.reset();
+        EXPECT_TRUE(trap.sub_state == 0 && std::abs(trap.anim_angle) < 1e-6f);
+    }
+
+    // 2. CI-safe synthetic: Tipper palette isolation between Race 14 (Level10) and Race 4 (Level3)
+    {
+        hb::core::MeshWorld mw10;
+        mw10.ref_points.push_back(make_ref("Tipper", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw10;
+        dw10.build_from_meshworld(mw10, "Level10");
+        std::vector<hb::game::DynamicRenderItem> items10;
+        dw10.collect_render_items(1.0f, items10);
+        EXPECT_TRUE(items10.size() == 1);
+        EXPECT_TRUE(items10[0].use_theme_recolor);
+        EXPECT_TRUE(items10[0].override_texture == "GreyOutlineChecker.png");
+        EXPECT_TRUE(items10[0].theme_color.x > 0.85f &&
+                    items10[0].theme_color.y > 0.70f &&
+                    items10[0].theme_color.z < 0.40f);
+
+        hb::core::MeshWorld mw3;
+        mw3.ref_points.push_back(make_ref("Tipper", 0.0f, 0.0f, 0.0f));
+        hb::game::DynamicWorld dw3;
+        dw3.build_from_meshworld(mw3, "Level3");
+        std::vector<hb::game::DynamicRenderItem> items3;
+        dw3.collect_render_items(1.0f, items3);
+        EXPECT_TRUE(items3.size() == 1);
+        EXPECT_TRUE(!items3[0].use_theme_recolor);
+        EXPECT_TRUE(items3[0].override_texture.empty());
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+
+    // 3. Real Level10.MESHWORLD (Race 14 Master): 2 MouseTraps in CP(Q), SAFESPOT(Q) safe,
+    //    8/8 cardinal ground approaches snap cleanly, 4 Tippers in CP(C) recolored to Master gold.
+    if (fs::exists(levels_dir / "Level10.MESHWORLD") &&
+        fs::exists(levels_dir / "MouseTrap.MESHWORLD")) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(
+            (levels_dir / "Level10.MESHWORLD").string());
+        EXPECT_TRUE(loaded.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(loaded.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(loaded.world, "Level10");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::MouseTrap) == 2);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Tipper) == 4);
+
+        // Verify no SAFESPOT(Q) triggers any MouseTrap
+        for (const auto& rp : loaded.world.ref_points) {
+            std::string u = rp.name;
+            std::transform(u.begin(), u.end(), u.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (u.rfind("SAFESPOT(Q)", 0) != 0) {
+                continue;
+            }
+            dw.reset();
+            hb::physics::BallState sb;
+            hb::physics::BallPhysics::reset(sb, {rp.position.x, rp.position.y + sb.radius + 0.5f, rp.position.z});
+            int32_t bonus = 0;
+            dw.step_interactions_post_physics(sb, cw, bonus, nullptr);
+            EXPECT_TRUE(!sb.needs_respawn);
+        }
+
+        // Verify all 4 cardinal ground approaches trigger BOTH Level10 MouseTraps
+        std::vector<size_t> trap_indices;
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].kind == hb::game::DynamicEntityKind::MouseTrap) {
+                trap_indices.push_back(i);
+            }
+        }
+        const hb::math::Vec3 dirs[4] = {{1, 0, 0}, {-1, 0, 0}, {0, 0, 1}, {0, 0, -1}};
+        for (size_t ti : trap_indices) {
+            for (const auto& dir : dirs) {
+                dw.reset();
+                const auto& mt = dw.entities()[ti];
+                const auto hit = cw.raycast({mt.position.x, mt.position.y + 150.0f, mt.position.z},
+                                            {0.0f, -1.0f, 0.0f}, 300.0f);
+                const float floor_y = hit.has_value() ? hit->point.y : mt.position.y;
+                hb::physics::BallState b;
+                hb::physics::BallPhysics::reset(
+                    b, {mt.position.x - dir.x * 220.0f, floor_y + b.radius + 0.5f, mt.position.z - dir.z * 220.0f});
+                b.velocity = dir * 3.5f;
+                b.on_ground = true;
+                bool snapped = false;
+                for (int t = 0; t < 250; ++t) {
+                    dw.step_kinematics_pre_physics();
+                    std::vector<hb::physics::DynamicColliderInstance> dcs;
+                    dw.collect_colliders(dcs);
+                    hb::physics::BallPhysics::apply_force_v2(b, dir, 1.0f);
+                    hb::physics::BallPhysics::step_fixed(b, cw, nullptr, dcs);
+                    std::vector<hb::game::GameEvent> evs;
+                    int32_t bonus = 0;
+                    dw.step_interactions_post_physics(b, cw, bonus, &evs);
+                    if (b.needs_respawn && dw.entities()[ti].sub_state == 1) {
+                        snapped = true;
+                        break;
+                    }
+                }
+                EXPECT_TRUE(snapped);
+                EXPECT_TRUE(b.shatter_hold_ticks == hb::physics::BallState::kShatterHoldTicks);
+            }
+        }
+        dw.reset_ball_interactions();
+        for (size_t ti : trap_indices) {
+            EXPECT_TRUE(dw.entities()[ti].sub_state == 0 && std::abs(dw.entities()[ti].anim_angle) < 1e-6f);
+        }
+
+        // Verify all 4 CP(C) Tippers use Race 14 gold palette + GreyOutlineChecker.png
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        size_t tipper_count = 0;
+        for (const auto& it : items) {
+            if (it.asset_path.find("Level3-Tipper") != std::string::npos) {
+                ++tipper_count;
+                EXPECT_TRUE(it.use_theme_recolor);
+                EXPECT_TRUE(it.override_texture == "GreyOutlineChecker.png");
+                EXPECT_TRUE(std::abs(it.theme_color.x * 0.91f - 0.84f) < 0.02f);
+                EXPECT_TRUE(std::abs(it.theme_color.y * 0.91f - 0.70f) < 0.02f);
+                EXPECT_TRUE(std::abs(it.theme_color.z * 0.91f - 0.31f) < 0.02f);
+            }
+        }
+        EXPECT_TRUE(tipper_count == 4);
+    }
+
+    // 4. Real Level2.MESHWORLD (Race 3): no regression on ground approaches to 3 MouseTraps
+    if (fs::exists(levels_dir / "Level2.MESHWORLD") &&
+        fs::exists(levels_dir / "MouseTrap.MESHWORLD")) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(
+            (levels_dir / "Level2.MESHWORLD").string());
+        EXPECT_TRUE(loaded.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(loaded.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(loaded.world, "Level2");
+        dw.load_prefab_colliders(levels_dir.string());
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::MouseTrap) == 3);
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].kind != hb::game::DynamicEntityKind::MouseTrap) {
+                continue;
+            }
+            dw.reset();
+            const auto& mt = dw.entities()[i];
+            const hb::math::Quat q =
+                hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, mt.base_rot_rad.y);
+            const hb::math::Vec3 dir = q.rotate({1.0f, 0.0f, 0.0f});
+            const auto hit = cw.raycast({mt.position.x, mt.position.y + 150.0f, mt.position.z},
+                                        {0.0f, -1.0f, 0.0f}, 300.0f);
+            const float floor_y = hit.has_value() ? hit->point.y : mt.position.y;
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(
+                b, {mt.position.x - dir.x * 160.0f, floor_y + b.radius + 0.5f, mt.position.z - dir.z * 160.0f});
+            b.velocity = dir * 3.5f;
+            b.on_ground = true;
+            bool snapped = false;
+            for (int t = 0; t < 200; ++t) {
+                dw.step_kinematics_pre_physics();
+                std::vector<hb::physics::DynamicColliderInstance> dcs;
+                dw.collect_colliders(dcs);
+                hb::physics::BallPhysics::apply_force_v2(b, dir, 1.0f);
+                hb::physics::BallPhysics::step_fixed(b, cw, nullptr, dcs);
+                int32_t bonus = 0;
+                dw.step_interactions_post_physics(b, cw, bonus, nullptr);
+                if (b.needs_respawn && dw.entities()[i].sub_state == 1) {
+                    snapped = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(snapped);
+        }
+    }
+
+    // 5. Real Level3.MESHWORLD (Race 4 Dizzy): all 3 Tippers MUST keep original green intact
+    if (fs::exists(levels_dir / "Level3.MESHWORLD")) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(
+            (levels_dir / "Level3.MESHWORLD").string());
+        EXPECT_TRUE(loaded.ok);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(loaded.world, "Level3");
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        size_t tipper_count = 0;
+        for (const auto& it : items) {
+            if (it.asset_path.find("Level3-Tipper") != std::string::npos) {
+                ++tipper_count;
+                EXPECT_TRUE(!it.use_theme_recolor);
+                EXPECT_TRUE(it.override_texture.empty());
+            }
+        }
+        EXPECT_TRUE(tipper_count == 3);
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -7051,6 +7345,7 @@ int main() {
     test_race10_fallout_4s_permanent_hole();
     test_race11_wobbly3_l_seam_and_crossing();
     test_race13_sky_cp_h_chaser_ball();
+    test_race14_mousetraps_and_cpc_tipper_palette();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

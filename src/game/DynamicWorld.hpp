@@ -455,6 +455,7 @@ private:
     std::unordered_map<size_t, std::shared_ptr<hb::physics::CollisionWorld>> wavy_colliders_;
     hb::math::Vec3 race_theme_color_{0.42f, 0.62f, 0.91f};
     std::string race_checker_texture_;
+    std::string level_stem_upper_;
     uint32_t pokey_rng_seed_ = 0x51A79EEDu;
     uint32_t pokey_rng_state_ = 0x51A79EEDu;
     int32_t pokey_cycle_ticks_ = 0;
