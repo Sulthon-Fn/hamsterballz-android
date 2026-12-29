@@ -1,5 +1,6 @@
 #include "core/MeshWorldLoader.hpp"
 #include "game/DynamicWorld.hpp"
+#include "physics/BallPhysics.hpp"
 #include "physics/CollisionWorld.hpp"
 #include "render/ShaderSources.hpp"
 #include "render/VisualProfile.hpp"
@@ -225,15 +226,33 @@ void test_lighting_and_material_classification() {
     const auto neon_bd = hb::render::resolve_race_backdrop("LevelDark", {0.0f, 0.0f, 0.0f});
     const auto neon_lt = hb::render::resolve_race_lighting("LevelDark", neon_bd, {0.0f, 0.0f, 0.0f});
     expect_true(neon_lt.enable_ball_spotlight, "Neon Race enables dynamic ball spotlight");
-    expect_true(neon_lt.spotlight_radius > 400.0f, "Neon spotlight radius > 400");
-    expect_true(neon_lt.spotlight_intensity > 1.0f, "Neon spotlight intensity > 1.0");
-    expect_true(neon_lt.neon_emissive_boost > 1.2f, "Neon emissive boost > 1.2");
-    expect_true(neon_lt.sky_ambient.r < 0.25f, "Neon keeps dark ambient for dramatic contrast");
+    expect_true(neon_lt.spotlight_radius >= 250.0f && neon_lt.spotlight_radius <= 420.0f,
+                "Neon spotlight radius focused in [250, 420]");
+    expect_true(neon_lt.spotlight_intensity > 0.75f, "Neon spotlight intensity > 0.75");
+    expect_true(neon_lt.neon_emissive_boost >= 1.2f, "Neon emissive boost >= 1.2");
+    expect_true(neon_lt.sky_ambient.r <= 0.06f && neon_lt.ground_ambient.r <= 0.03f,
+                "Neon Race keeps truly dark ambient atmosphere");
+    expect_true(neon_lt.directional_scale <= 0.25f,
+                "Neon Race dims directional light for dramatic darkness");
+
+    const auto w1_bd = hb::render::resolve_race_backdrop("Level1", {0.80f, 0.54f, 0.86f});
+    const auto w1_lt = hb::render::resolve_race_lighting("Level1", w1_bd, {0.71f, 0.71f, 0.71f});
+    expect_true(!w1_lt.enable_ball_spotlight, "Warm-up Race disables Neon spotlight");
+    expect_near(w1_lt.directional_scale, 1.0f, 1e-4f, "Warm-up Race uses full vivid directional light");
+
+    const auto m14_bd = hb::render::resolve_race_backdrop("Level10", {0.0f, 0.0f, 0.0f});
+    const auto m14_lt = hb::render::resolve_race_lighting("Level10", m14_bd, {0.39f, 0.39f, 0.39f});
+    expect_true(!m14_lt.enable_ball_spotlight, "Master Race disables Neon spotlight");
+    expect_near(m14_lt.directional_scale, 1.0f, 1e-4f, "Master Race uses full vivid directional light");
 
     const auto sky_bd = hb::render::resolve_race_backdrop("Level9", {0.93f, 0.98f, 1.0f});
     const auto sky_lt = hb::render::resolve_race_lighting("Level9", sky_bd, {0.64f, 0.64f, 0.64f});
     expect_true(!sky_lt.enable_ball_spotlight, "Sky Race disables Neon spotlight");
     expect_true(sky_lt.sky_ambient.b >= sky_lt.ground_ambient.b, "Sky ambient brighter than ground ambient");
+
+    const std::string_view wf(hb::render::shaders::kWorldFragmentShaderSrc);
+    expect_true(wf.find("vec3 lit = clamp(emissiveTerm + ambientTerm + diffuseAccum, 0.0, 1.0);") != std::string_view::npos,
+                "World fragment shader clamps lit term to [0, 1] to prevent pale blowout");
 
     hb::core::MeshGeom glass_g;
     glass_g.name = "N:GLASS";
@@ -255,20 +274,140 @@ void test_lighting_and_material_classification() {
     chk_g.material.texture_filename = "PinkChecker.bmp";
     chk_g.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
     const auto chk_p = hb::render::classify_surface_material(chk_g, false);
-    expect_true(chk_p.spec_intensity < 0.25f, "Checker floor uses restrained semi-gloss specular");
+    expect_near(chk_p.spec_intensity, 0.0f, 1e-4f,
+                "Checker floor skips forced white specular washout");
 
     hb::core::MeshGeom tar_g;
     tar_g.material.has_texture = true;
     tar_g.material.texture_filename = "Tar.png";
     tar_g.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
     const auto tar_p = hb::render::classify_surface_material(tar_g, false);
-    expect_true(tar_p.spec_intensity > 0.45f, "Tar surface uses glossy specular highlight");
+    expect_true(tar_p.spec_intensity >= 0.40f, "Tar surface uses glossy specular highlight");
 
     hb::core::MeshGeom neon_g;
     neon_g.name = "T:NEONSTRIP";
     neon_g.material.emissive = {1.0f, 0.92f, 0.0f, 1.0f};
     const auto neon_p = hb::render::classify_surface_material(neon_g, true);
-    expect_true(neon_p.emissive_boost > 1.2f, "Neon emissive geom receives glow boost");
+    expect_true(neon_p.emissive_boost >= 1.2f, "Neon emissive geom receives glow boost");
+}
+
+void test_hamster_and_ball_rolling_animation() {
+    hb::physics::CollisionWorld cw;
+    cw.build_from_triangles({
+        make_tri({-1000.0f, 0.0f, -1000.0f}, {-1000.0f, 0.0f, 1000.0f}, {1000.0f, 0.0f, 1000.0f}),
+        make_tri({-1000.0f, 0.0f, -1000.0f}, {1000.0f, 0.0f, 1000.0f}, {1000.0f, 0.0f, -1000.0f}),
+    });
+
+    // 1. Quaternion rolling stays unit-length, rotates proportionally, and interpolates cleanly.
+    hb::physics::BallState ball;
+    hb::physics::BallPhysics::reset(ball, {0.0f, 26.0f, 0.0f});
+    const auto q0 = ball.sphere_rotation;
+    for (int t = 0; t < 25; ++t) {
+        hb::physics::BallPhysics::apply_force_v2(ball, {1.0f, 0.0f, 0.0f}, 0.25f);
+        hb::physics::BallPhysics::step_fixed(ball, cw);
+    }
+    const auto& q1 = ball.sphere_rotation;
+    const float q_norm = std::sqrt(q1.w * q1.w + q1.x * q1.x + q1.y * q1.y + q1.z * q1.z);
+    expect_true(std::isfinite(q_norm), "Sphere quaternion norm is finite");
+    expect_near(q_norm, 1.0f, 1e-3f, "Sphere quaternion remains normalized (|q| ~ 1.0)");
+    expect_true(std::fabs(q1.w - q0.w) > 0.02f || std::fabs(q1.z - q0.z) > 0.02f,
+                "Sphere quaternion rotates physically during roll");
+    const auto m_mid = ball.sphere_model_matrix(0.5f);
+    expect_true(std::isfinite(m_mid.at(0, 0)) && std::isfinite(m_mid.at(3, 0)),
+                "Interpolated sphere_model_matrix(0.5) is finite");
+
+    // 2. Speed-scaled hamster run cycle: faster velocity advances phase strictly faster.
+    hb::physics::BallState slow_b;
+    hb::physics::BallState fast_b;
+    hb::physics::BallPhysics::reset(slow_b, {0.0f, 26.0f, 0.0f});
+    hb::physics::BallPhysics::reset(fast_b, {0.0f, 26.0f, 0.0f});
+    float slow_total = 0.0f;
+    float fast_total = 0.0f;
+    for (int t = 0; t < 20; ++t) {
+        const float sp = slow_b.hamster_anim_phase;
+        const float fp = fast_b.hamster_anim_phase;
+        hb::physics::BallPhysics::apply_force_v2(slow_b, {0.0f, 0.0f, 1.0f}, 0.06f);
+        hb::physics::BallPhysics::step_fixed(slow_b, cw);
+        hb::physics::BallPhysics::apply_force_v2(fast_b, {0.0f, 0.0f, 1.0f}, 0.35f);
+        hb::physics::BallPhysics::step_fixed(fast_b, cw);
+        float ds = slow_b.hamster_anim_phase - sp;
+        if (ds < 0.0f) ds += 4.0f;
+        float df = fast_b.hamster_anim_phase - fp;
+        if (df < 0.0f) df += 4.0f;
+        slow_total += ds;
+        fast_total += df;
+    }
+    expect_true(fast_total > slow_total * 1.5f,
+                "Faster ball speed advances hamster run cycle strictly faster");
+
+    // 3. Smooth yaw steering & banking lean into sharp turns
+    hb::physics::BallState turn_b;
+    hb::physics::BallPhysics::reset(turn_b, {0.0f, 26.0f, 0.0f});
+    for (int t = 0; t < 25; ++t) {
+        hb::physics::BallPhysics::apply_force_v2(turn_b, {0.0f, 0.0f, 1.0f}, 0.25f);
+        hb::physics::BallPhysics::step_fixed(turn_b, cw);
+    }
+    const float yaw_before = turn_b.hamster_yaw;
+    bool saw_bank = false;
+    for (int t = 0; t < 15; ++t) {
+        hb::physics::BallPhysics::apply_force_v2(turn_b, {1.0f, 0.0f, 0.0f}, 0.25f);
+        hb::physics::BallPhysics::step_fixed(turn_b, cw);
+        if (std::fabs(turn_b.hamster_bank) > 0.01f) {
+            saw_bank = true;
+        }
+    }
+    expect_true(std::fabs(turn_b.hamster_yaw - yaw_before) > 0.2f,
+                "Hamster yaw steers smoothly toward new input direction");
+    expect_true(saw_bank, "Hamster banks/leans during sharp turns");
+
+    // 4. Medium-fall slow debuff induces dizzy wobble, idle breathes, reset() stabilizes cleanly.
+    hb::physics::BallPhysics::apply_temporary_slow(turn_b, 50, 0.6f, 0);
+    bool saw_wobble = false;
+    for (int t = 0; t < 25; ++t) {
+        hb::physics::BallPhysics::step_fixed(turn_b, cw);
+        if (std::fabs(turn_b.hamster_bank) > 0.02f) {
+            saw_wobble = true;
+        }
+    }
+    expect_true(saw_wobble, "Slow debuff triggers subtle dizzy body wobble");
+
+    hb::physics::BallPhysics::reset(turn_b, {0.0f, 26.0f, 0.0f});
+    expect_true(turn_b.hamster_frame == hb::physics::HamsterAnimFrame::Waiting,
+                "reset() returns hamster to Waiting frame");
+    expect_near(turn_b.hamster_bank, 0.0f, 1e-5f, "reset() zeros hamster_bank");
+    expect_near(turn_b.landing_squash, 0.0f, 1e-5f, "reset() zeros landing_squash");
+
+    // Idle breathing gently moves hamster_bob
+    bool saw_breath = false;
+    for (int t = 0; t < 60; ++t) {
+        hb::physics::BallPhysics::step_fixed(turn_b, cw);
+        if (std::fabs(turn_b.hamster_bob) > 0.05f) {
+            saw_breath = true;
+        }
+    }
+    expect_true(saw_breath, "Idle hamster shows subtle breathing bob");
+    expect_true(turn_b.hamster_frame == hb::physics::HamsterAnimFrame::Waiting,
+                "Idle hamster stays in Waiting frame");
+
+    // 5. Shifted gravity (Race 9 Odd Race) still updates normalized quaternion rolling.
+    hb::physics::BallState grav_b;
+    hb::physics::BallPhysics::reset(grav_b, {-26.0f, 0.0f, 0.0f});
+    grav_b.gravity_plane = hb::physics::GravityPlane::TiltedX;
+    grav_b.on_ground = true;
+    grav_b.ground_normal = {1.0f, 0.0f, 0.0f};
+    hb::physics::CollisionWorld wall_cw;
+    wall_cw.build_from_triangles({
+        make_tri({0.0f, -500.0f, -500.0f}, {0.0f, -500.0f, 500.0f}, {0.0f, 500.0f, 500.0f}),
+        make_tri({0.0f, -500.0f, -500.0f}, {0.0f, 500.0f, 500.0f}, {0.0f, 500.0f, -500.0f}),
+    });
+    for (int t = 0; t < 15; ++t) {
+        hb::physics::BallPhysics::apply_force_v2(grav_b, {0.0f, 0.0f, 1.0f}, 0.25f);
+        hb::physics::BallPhysics::step_fixed(grav_b, wall_cw);
+    }
+    const auto& qg = grav_b.sphere_rotation;
+    const float qg_norm = std::sqrt(qg.w * qg.w + qg.x * qg.x + qg.y * qg.y + qg.z * qg.z);
+    expect_near(qg_norm, 1.0f, 1e-3f, "Shifted-gravity sphere quaternion stays normalized");
+    expect_true(std::fabs(qg.w - 1.0f) > 0.005f, "Shifted-gravity ball rolls visibly");
 }
 
 }  // namespace
@@ -278,6 +417,7 @@ int main() {
     test_duplicate_static_geom_and_neon_clearance();
     test_ball_shadow_math();
     test_lighting_and_material_classification();
+    test_hamster_and_ball_rolling_animation();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] " << g_failures << " visual Stage 2 test(s) failed.\n";

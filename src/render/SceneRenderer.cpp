@@ -774,15 +774,13 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
         gl_.Uniform4f(uniforms_.uMatEmissive, m.emissive.r, m.emissive.g, m.emissive.b, m.emissive.a);
         gl_.Uniform1f(uniforms_.uMatPower, m.power);
         if (inst.translucent_glass) {
-            gl_.Uniform4f(uniforms_.uSurfaceParams, 0.78f, 64.0f, 1.0f, 1.0f);
+            gl_.Uniform4f(uniforms_.uSurfaceParams, 0.65f, 48.0f, 1.0f, 1.0f);
         } else {
             const float max_emi = std::max({m.emissive.r, m.emissive.g, m.emissive.b});
             if (lighting_.enable_ball_spotlight && max_emi > 0.05f) {
-                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.38f, 36.0f, 0.0f, lighting_.neon_emissive_boost);
-            } else if (m.has_texture) {
-                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.22f, 26.0f, 0.0f, 1.0f);
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.0f, 24.0f, 0.0f, lighting_.neon_emissive_boost);
             } else {
-                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.42f, 40.0f, 0.0f, 1.0f);
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.0f, 24.0f, 0.0f, 1.0f);
             }
         }
         gl_.Uniform1i(uniforms_.uHasTexture, m.has_texture ? 1 : 0);
@@ -848,7 +846,10 @@ void SceneRenderer::render(const CameraView& camera,
     gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
     gl_.Uniform3f(uniforms_.uCameraPos, camera.camera_pos.x, camera.camera_pos.y, camera.camera_pos.z);
     gl_.Uniform3f(uniforms_.uLightDir, light_dir_.x, light_dir_.y, light_dir_.z);
-    gl_.Uniform3f(uniforms_.uLightColor, light_color_.r, light_color_.g, light_color_.b);
+    gl_.Uniform3f(uniforms_.uLightColor,
+                  light_color_.r * lighting_.directional_scale,
+                  light_color_.g * lighting_.directional_scale,
+                  light_color_.b * lighting_.directional_scale);
     gl_.Uniform3f(uniforms_.uSkyAmbient,
                   lighting_.sky_ambient.r, lighting_.sky_ambient.g, lighting_.sky_ambient.b);
     gl_.Uniform3f(uniforms_.uGroundAmbient,

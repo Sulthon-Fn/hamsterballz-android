@@ -304,47 +304,45 @@ bool classify_decal_wrap_clamp(const hb::core::MeshWorld& world,
 }
 
 RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
-                                         const RaceBackdropConfig& backdrop,
+                                         const RaceBackdropConfig& /*backdrop*/,
                                          hb::core::ColorRGB world_ambient) {
     const std::string stem = to_upper(level_stem);
     RaceLightingConfig cfg;
 
     if (stem == "LEVELDARK") {
-        cfg.sky_ambient = {0.18f, 0.19f, 0.22f};
-        cfg.ground_ambient = {0.09f, 0.09f, 0.11f};
+        // Restore genuinely dark Race 7 Neon atmosphere with focused spotlight around the ball.
+        cfg.sky_ambient = {0.04f, 0.04f, 0.05f};
+        cfg.ground_ambient = {0.015f, 0.015f, 0.02f};
+        cfg.directional_scale = 0.20f;
         cfg.enable_ball_spotlight = true;
-        cfg.spotlight_radius = 520.0f;
-        cfg.spotlight_color = {1.0f, 0.96f, 0.78f};
-        cfg.spotlight_intensity = 1.25f;
-        cfg.neon_emissive_boost = 1.35f;
+        cfg.spotlight_radius = 360.0f;
+        cfg.spotlight_color = {1.0f, 0.96f, 0.84f};
+        cfg.spotlight_intensity = 0.95f;
+        cfg.neon_emissive_boost = 1.30f;
         return cfg;
     }
 
-    if (stem == "LEVEL10") {
-        cfg.sky_ambient = {0.56f, 0.56f, 0.58f};
-        cfg.ground_ambient = {0.30f, 0.27f, 0.22f};
-        cfg.enable_ball_spotlight = false;
-        cfg.spotlight_radius = 0.0f;
-        cfg.spotlight_intensity = 0.0f;
-        cfg.neon_emissive_boost = 1.0f;
-        return cfg;
-    }
-
+    // Restore vivid Stage 1 (6f702e5) hemisphere ambient balance across all non-Neon races.
     const hb::core::ColorRGB base{
-        std::max(clamp01(world_ambient.r), 0.34f),
-        std::max(clamp01(world_ambient.g), 0.34f),
-        std::max(clamp01(world_ambient.b), 0.34f),
+        std::max(clamp01(world_ambient.r), 0.28f),
+        std::max(clamp01(world_ambient.g), 0.28f),
+        std::max(clamp01(world_ambient.b), 0.28f),
     };
     cfg.sky_ambient = clamp_rgb({
-        base.r * 0.82f + backdrop.horizon_color.r * 0.18f,
-        base.g * 0.82f + backdrop.horizon_color.g * 0.18f,
-        base.b * 0.82f + backdrop.horizon_color.b * 0.18f,
+        base.r * 1.15f,
+        base.g * 1.15f,
+        base.b * 1.15f,
     });
     cfg.ground_ambient = clamp_rgb({
-        base.r * 0.68f,
-        base.g * 0.68f,
-        base.b * 0.70f,
+        base.r * 0.74f,
+        base.g * 0.74f,
+        base.b * 0.74f,
     });
+    cfg.directional_scale = 1.0f;
+    cfg.enable_ball_spotlight = false;
+    cfg.spotlight_radius = 0.0f;
+    cfg.spotlight_intensity = 0.0f;
+    cfg.neon_emissive_boost = 1.0f;
     return cfg;
 }
 
@@ -354,55 +352,39 @@ SurfaceMaterialParams classify_surface_material(const hb::core::MeshGeom& geom,
     const float max_emi = std::max({geom.material.emissive.r,
                                     geom.material.emissive.g,
                                     geom.material.emissive.b});
-    const float emi_boost = (is_neon_race && max_emi > 0.05f) ? 1.35f : 1.0f;
+    const float emi_boost = (is_neon_race && max_emi > 0.05f) ? 1.30f : 1.0f;
 
     const std::string gname_upper = to_upper(geom.name);
     const std::string tex_low = to_lower(extract_basename(geom.material.texture_filename));
 
     if (geom.material.has_reflection &&
         (geom.material.diffuse.a < 0.99f || geom.flags.is_alpha_test)) {
-        p.spec_intensity = 0.72f;
-        p.spec_power = 56.0f;
-        p.fresnel_strength = 0.62f;
-        p.emissive_boost = emi_boost;
-        return p;
-    }
-
-    if (geom.flags.is_translucent && !geom.material.has_texture && geom.material.diffuse.a < 0.99f) {
-        p.spec_intensity = 0.68f;
+        p.spec_intensity = 0.55f;
         p.spec_power = 48.0f;
         p.fresnel_strength = 0.55f;
         p.emissive_boost = emi_boost;
         return p;
     }
 
+    if (geom.flags.is_translucent && !geom.material.has_texture && geom.material.diffuse.a < 0.99f) {
+        p.spec_intensity = 0.48f;
+        p.spec_power = 42.0f;
+        p.fresnel_strength = 0.48f;
+        p.emissive_boost = emi_boost;
+        return p;
+    }
+
     if (tex_low == "tar.png" || gname_upper.rfind("N:TARPIT", 0) == 0) {
-        p.spec_intensity = 0.58f;
-        p.spec_power = 44.0f;
+        p.spec_intensity = 0.45f;
+        p.spec_power = 42.0f;
         p.fresnel_strength = 0.0f;
         p.emissive_boost = 1.0f;
         return p;
     }
 
-    if (geom.material.has_texture &&
-        (tex_low.find("checker") != std::string::npos || tex_low.find("brick") != std::string::npos)) {
-        p.spec_intensity = 0.18f;
-        p.spec_power = 24.0f;
-        p.fresnel_strength = 0.0f;
-        p.emissive_boost = emi_boost;
-        return p;
-    }
-
-    if (!geom.material.has_texture) {
-        p.spec_intensity = 0.36f;
-        p.spec_power = 38.0f;
-        p.fresnel_strength = 0.0f;
-        p.emissive_boost = emi_boost;
-        return p;
-    }
-
-    p.spec_intensity = 0.22f;
-    p.spec_power = 26.0f;
+    // Keep checkerboards, brick walls, and solid track surfaces rich & vivid (authored specular only).
+    p.spec_intensity = 0.0f;
+    p.spec_power = 24.0f;
     p.fresnel_strength = 0.0f;
     p.emissive_boost = emi_boost;
     return p;

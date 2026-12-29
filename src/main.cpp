@@ -783,7 +783,7 @@ int main(int argc, char** argv) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_sphere,
                 ball.sphere_model_matrix(interp_alpha),
-                0.42f * ball.alpha,
+                0.48f * ball.alpha,
                 true,
                 false,
             });
@@ -800,7 +800,7 @@ int main(int argc, char** argv) {
         if (!ball.needs_respawn && gpu_rb_glare.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_rb_glare,
-                ball.sphere_model_matrix(interp_alpha),
+                ball.glare_model_matrix(interp_alpha),
                 0.22f * ball.alpha,
                 true,
                 false,

@@ -42,9 +42,10 @@ struct RaceTextureMapping {
 struct RaceLightingConfig {
     hb::core::ColorRGB sky_ambient{0.46f, 0.48f, 0.54f};
     hb::core::ColorRGB ground_ambient{0.30f, 0.30f, 0.34f};
+    float directional_scale = 1.0f;
     bool enable_ball_spotlight = false;
     float spotlight_radius = 0.0f;
-    hb::core::ColorRGB spotlight_color{1.0f, 0.96f, 0.78f};
+    hb::core::ColorRGB spotlight_color{1.0f, 0.96f, 0.84f};
     float spotlight_intensity = 0.0f;
     float neon_emissive_boost = 1.0f;
 };

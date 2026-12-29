@@ -182,13 +182,24 @@ struct BallState {
 
     // Visual transforms for Sphere.MESH & Hamster-*.MESH (SPEC_M2.md §5)
     hb::math::Quat sphere_rotation = hb::math::Quat::identity();
+    hb::math::Quat prev_sphere_rotation = hb::math::Quat::identity();
     float hamster_yaw = 0.0f;           // smoothed facing angle (radians)
+    float prev_hamster_yaw = 0.0f;
     float hamster_target_yaw = 0.0f;    // Ball+0x198
     bool hamster_yaw_forced = false;    // Ball+0x19C (faster turn when input active)
-    float hamster_anim_phase = 0.0f;    // Ball+0x150 ([0, 3) cycle)
+    float hamster_anim_phase = 0.0f;    // Ball+0x150 ([0, 4) cycle)
     HamsterAnimFrame hamster_frame = HamsterAnimFrame::Waiting;
-    float hamster_pitch = 0.0f;         // centrifuge tumble pitch inside ball (radians)
+    float hamster_pitch = 0.0f;         // centrifuge / run lean / airborne pitch (radians)
+    float prev_hamster_pitch = 0.0f;
+    float hamster_bank = 0.0f;          // turn banking & dizzy sway roll (radians)
+    float prev_hamster_bank = 0.0f;
+    float hamster_bob = 0.0f;           // subtle idle breathing & run stride vertical bob
+    float prev_hamster_bob = 0.0f;
+    float hamster_idle_time = 0.0f;     // continuous clock for idle breathing & dizzy wobble
     float hamster_spin_speed = 0.0f;
+    float landing_squash = 0.0f;        // subtle visual landing squash/settle (0 = neutral)
+    float prev_landing_squash = 0.0f;
+    float landing_squash_vel = 0.0f;
 
     // M3B-2 visual FX states (dizzy halo, shatter break halves, victory hop)
     int32_t shatter_hold_ticks = 0;     // 100 ticks = 1.0s camera hold before respawn
@@ -207,6 +218,9 @@ struct BallState {
 
     /** Computes world transform matrix for Sphere.MESH (and Sphere+Tar.MESH). */
     [[nodiscard]] hb::math::Mat4 sphere_model_matrix(float interp_alpha = 1.0f) const;
+
+    /** Computes non-rolling up-aligned glare shell matrix for RBGlare.MESH. */
+    [[nodiscard]] hb::math::Mat4 glare_model_matrix(float interp_alpha = 1.0f) const;
 
     /** Computes world transform matrix for Hamster-Waiting / Hamster-Trot1..3 / Hamster (counter-rotated). */
     [[nodiscard]] hb::math::Mat4 hamster_model_matrix(float interp_alpha = 1.0f) const;
