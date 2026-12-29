@@ -81,6 +81,7 @@ uniform float uGlassFresnel;
 uniform int uShaderMode;  // 0=TexturedLit, 1=Normals, 2=UVs, 3=SolidWire, 4=BlobShadow
 uniform vec4 uWireColor;
 uniform vec3 uFogColor;
+uniform float uFogStrength;
 uniform sampler2D uTex;
 
 out vec4 FragColor;
@@ -170,7 +171,7 @@ void main() {
 
     // Gentle atmospheric distance fog blending toward horizon color.
     float dist = length(uCameraPos - vWorldPos);
-    float fogFactor = smoothstep(2600.0, 9500.0, dist) * 0.45;
+    float fogFactor = smoothstep(2600.0, 9500.0, dist) * uFogStrength;
     finalRgb = mix(finalRgb, uFogColor, fogFactor);
 
     FragColor = vec4(clamp(finalRgb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
@@ -200,29 +201,41 @@ constexpr const char* kSkyFragmentShaderSrc = R"GLSL(#version 300 es
 precision highp float;
 
 in vec2 vUV;
-uniform vec3 uSkyBgColor;
+uniform vec3 uSkyZenith;
+uniform vec3 uSkyHorizon;
+uniform vec3 uSkyNadir;
+uniform int uHasSkyTex;
+uniform float uCloudOpacity;
+uniform vec4 uSkyParams;  // x = aspect, y = yaw_rad, z = cloud_tile_scale, w = unused
+uniform sampler2D uSkyTex;
 out vec4 FragColor;
 
 void main() {
     float h = clamp(vUV.y, 0.0, 1.0);
-    float lum = dot(uSkyBgColor, vec3(0.299, 0.587, 0.114));
-    vec3 horizon = mix(uSkyBgColor * 1.18 + vec3(0.06, 0.07, 0.09),
-                       mix(uSkyBgColor, vec3(0.88, 0.93, 1.0), 0.38),
-                       smoothstep(0.08, 0.65, lum));
-    vec3 zenith = mix(uSkyBgColor * 0.42 + vec3(0.02, 0.03, 0.08),
-                      uSkyBgColor * vec3(0.62, 0.78, 1.05),
-                      smoothstep(0.08, 0.65, lum));
-    vec3 nadir = uSkyBgColor * 0.48;
-
     vec3 col;
-    if (h >= 0.42) {
-        float t = smoothstep(0.42, 1.0, h);
-        col = mix(horizon, zenith, pow(t, 0.85));
+    if (h >= 0.46) {
+        float t = smoothstep(0.46, 1.0, h);
+        col = mix(uSkyHorizon, uSkyZenith, pow(t, 0.88));
     } else {
-        float t = smoothstep(0.42, 0.0, h);
-        col = mix(horizon, nadir, pow(t, 0.9));
+        float t = smoothstep(0.46, 0.0, h);
+        col = mix(uSkyHorizon, uSkyNadir, pow(t, 0.92));
     }
-    FragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
+
+    if (uHasSkyTex != 0 && uCloudOpacity > 0.001) {
+        float skyV = clamp(1.0 - h, 0.0, 1.0);
+        float skyU = vUV.x * max(uSkyParams.x, 0.5) * uSkyParams.z + uSkyParams.y * 0.14;
+        vec3 cloudCol = texture(uSkyTex, vec2(skyU, skyV)).rgb;
+        float nadirFade = smoothstep(0.08, 0.34, h);
+        col = mix(col, cloudCol, uCloudOpacity * nadirFade);
+    }
+
+    float maxCol = max(max(col.r, col.g), col.b);
+    if (maxCol > 1e-4) {
+        // Subtle 1/255 screen-space dither eliminates 8-bit sky gradient banding.
+        float dither = (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
+        col = clamp(col + dither, 0.0, 1.0);
+    }
+    FragColor = vec4(col, 1.0);
 }
 )GLSL";
 
@@ -364,6 +377,7 @@ bool SceneRenderer::compile_program(std::string& error_out) {
     uniforms_.uShaderMode = gl_.GetUniformLocation(program_, "uShaderMode");
     uniforms_.uWireColor = gl_.GetUniformLocation(program_, "uWireColor");
     uniforms_.uFogColor = gl_.GetUniformLocation(program_, "uFogColor");
+    uniforms_.uFogStrength = gl_.GetUniformLocation(program_, "uFogStrength");
     uniforms_.uWaveParams = gl_.GetUniformLocation(program_, "uWaveParams");
     uniforms_.uTex = gl_.GetUniformLocation(program_, "uTex");
     return true;
@@ -400,7 +414,13 @@ bool SceneRenderer::compile_sky_program(std::string& error_out) {
         return false;
     }
 
-    sky_u_bg_color_ = gl_.GetUniformLocation(sky_program_, "uSkyBgColor");
+    sky_u_zenith_ = gl_.GetUniformLocation(sky_program_, "uSkyZenith");
+    sky_u_horizon_ = gl_.GetUniformLocation(sky_program_, "uSkyHorizon");
+    sky_u_nadir_ = gl_.GetUniformLocation(sky_program_, "uSkyNadir");
+    sky_u_has_tex_ = gl_.GetUniformLocation(sky_program_, "uHasSkyTex");
+    sky_u_cloud_opacity_ = gl_.GetUniformLocation(sky_program_, "uCloudOpacity");
+    sky_u_params_ = gl_.GetUniformLocation(sky_program_, "uSkyParams");
+    sky_u_tex_ = gl_.GetUniformLocation(sky_program_, "uSkyTex");
     gl_.GenVertexArrays(1, &sky_vao_);
     return true;
 }
@@ -442,7 +462,7 @@ bool SceneRenderer::init_shadow_quad() {
     return shadow_vao_ != 0 && shadow_vbo_ != 0 && shadow_ebo_ != 0;
 }
 
-void SceneRenderer::draw_sky_gradient() const {
+void SceneRenderer::draw_sky_gradient(int viewport_w, int viewport_h, float sky_yaw_rad) const {
     if (sky_program_ == 0 || sky_vao_ == 0) {
         return;
     }
@@ -452,7 +472,27 @@ void SceneRenderer::draw_sky_gradient() const {
     gl_.Disable(GL_BLEND);
 
     gl_.UseProgram(sky_program_);
-    gl_.Uniform3f(sky_u_bg_color_, background_color_.r, background_color_.g, background_color_.b);
+    gl_.Uniform3f(sky_u_zenith_,
+                  backdrop_.zenith_color.r, backdrop_.zenith_color.g, backdrop_.zenith_color.b);
+    gl_.Uniform3f(sky_u_horizon_,
+                  backdrop_.horizon_color.r, backdrop_.horizon_color.g, backdrop_.horizon_color.b);
+    gl_.Uniform3f(sky_u_nadir_,
+                  backdrop_.nadir_color.r, backdrop_.nadir_color.g, backdrop_.nadir_color.b);
+
+    const bool use_sky_tex = (sky_texture_id_ != 0 &&
+                              sky_texture_id_ != textures_.white_texture() &&
+                              backdrop_.cloud_opacity > 0.001f);
+    gl_.Uniform1i(sky_u_has_tex_, use_sky_tex ? 1 : 0);
+    gl_.Uniform1f(sky_u_cloud_opacity_, backdrop_.cloud_opacity);
+    const float aspect = static_cast<float>(std::max(viewport_w, 1)) /
+                         static_cast<float>(std::max(viewport_h, 1));
+    gl_.Uniform4f(sky_u_params_, aspect, sky_yaw_rad, backdrop_.cloud_tile_scale, 0.0f);
+    gl_.Uniform1i(sky_u_tex_, 0);
+    if (use_sky_tex) {
+        gl_.ActiveTexture(GL_TEXTURE0);
+        gl_.BindTexture(GL_TEXTURE_2D, sky_texture_id_);
+    }
+
     gl_.BindVertexArray(sky_vao_);
     gl_.DrawArrays(GL_TRIANGLES, 0, 3);
     gl_.BindVertexArray(0);
@@ -520,6 +560,7 @@ void SceneRenderer::clear_world() {
         }
     }
     batches_.clear();
+    sky_texture_id_ = 0;
     if (world_vbo_ != 0) {
         gl_.DeleteBuffers(1, &world_vbo_);
         world_vbo_ = 0;
@@ -541,6 +582,10 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
 
     background_color_ = world.background_color;
     ambient_color_ = world.ambient_color;
+    backdrop_ = resolve_race_backdrop(level_stem, world.background_color);
+    sky_texture_id_ = (!backdrop_.sky_texture.empty())
+                          ? textures_.get_or_load(backdrop_.sky_texture, TextureUsage::BackdropSky)
+                          : 0;
     if (!world.lights.empty()) {
         const auto& l = world.lights.front();
         const hb::math::Vec3 pos(l.position);
@@ -592,9 +637,16 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
             bucket = PassBucket::Opaque;
         }
 
+        TextureUsage tex_usage = TextureUsage::WorldRepeat;
+        if (bucket == PassBucket::Decal && classify_decal_wrap_clamp(world, geom)) {
+            tex_usage = TextureUsage::WorldClamp;
+        }
         const GLuint tex_id = (geom.material.has_texture && !geom.material.texture_filename.empty())
-                                  ? textures_.get_or_load(geom.material.texture_filename)
+                                  ? textures_.get_or_load(geom.material.texture_filename, tex_usage)
                                   : textures_.white_texture();
+        const bool is_reflective_glass =
+            geom.material.has_reflection &&
+            (geom.material.diffuse.a < 0.99f || geom.flags.is_alpha_test);
 
         std::array<std::vector<uint32_t>, 3> group_tris;
         if (!level_stem.empty()) {
@@ -633,6 +685,7 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
             DrawBatch batch;
             batch.material = geom.material;
             batch.is_alpha_test = geom.flags.is_alpha_test;
+            batch.is_reflective_glass = is_reflective_glass;
             batch.bucket = bucket;
             batch.texture_id = tex_id;
             batch.visual_group_id = static_cast<uint8_t>(gid);
@@ -851,7 +904,7 @@ void SceneRenderer::draw_world_batch(const DrawBatch& batch, int shader_mode) co
     gl_.Uniform1i(uniforms_.uHasTexture, m.has_texture ? 1 : 0);
     gl_.Uniform1i(uniforms_.uAlphaTest, batch.is_alpha_test ? 1 : 0);
     gl_.Uniform1f(uniforms_.uAlphaMult, 1.0f);
-    gl_.Uniform1f(uniforms_.uGlassFresnel, 0.0f);
+    gl_.Uniform1f(uniforms_.uGlassFresnel, batch.is_reflective_glass ? 0.55f : 0.0f);
     gl_.Uniform1i(uniforms_.uShaderMode, shader_mode);
 
     gl_.ActiveTexture(GL_TEXTURE0);
@@ -949,13 +1002,13 @@ void SceneRenderer::render(const CameraView& camera,
     }
 
     gl_.Viewport(0, 0, viewport_w, viewport_h);
-    gl_.ClearColor(background_color_.r, background_color_.g, background_color_.b, 1.0f);
+    gl_.ClearColor(backdrop_.nadir_color.r, backdrop_.nadir_color.g, backdrop_.nadir_color.b, 1.0f);
     gl_.DepthMask(GL_TRUE);
     gl_.Clear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-    // Gradient sky backdrop (uses level background_color_ with zenith/horizon/nadir lift).
+    // Per-race backdrop / skybox (pure black void for Neon/Master, Clouds.png for Sky, crimson for Impossible).
     if (settings.mode != RenderMode::WireframeOnly) {
-        draw_sky_gradient();
+        draw_sky_gradient(viewport_w, viewport_h, camera.sky_yaw_rad);
     }
 
     gl_.Enable(GL_DEPTH_TEST);
@@ -979,12 +1032,9 @@ void SceneRenderer::render(const CameraView& camera,
     gl_.Uniform3f(uniforms_.uLightDir, light_dir_.x, light_dir_.y, light_dir_.z);
     gl_.Uniform3f(uniforms_.uLightColor, light_color_.r, light_color_.g, light_color_.b);
     gl_.Uniform3f(uniforms_.uSceneAmbient, ambient_color_.r, ambient_color_.g, ambient_color_.b);
-    const float fog_lum = 0.299f * background_color_.r + 0.587f * background_color_.g + 0.114f * background_color_.b;
-    const float fog_t = std::clamp((fog_lum - 0.08f) / 0.57f, 0.0f, 1.0f);
-    const float fog_r = (background_color_.r * 1.18f + 0.06f) * (1.0f - fog_t) + (background_color_.r * 0.62f + 0.88f * 0.38f) * fog_t;
-    const float fog_g = (background_color_.g * 1.18f + 0.07f) * (1.0f - fog_t) + (background_color_.g * 0.62f + 0.93f * 0.38f) * fog_t;
-    const float fog_b = (background_color_.b * 1.18f + 0.09f) * (1.0f - fog_t) + (background_color_.b * 0.62f + 1.00f * 0.38f) * fog_t;
-    gl_.Uniform3f(uniforms_.uFogColor, std::clamp(fog_r, 0.0f, 1.0f), std::clamp(fog_g, 0.0f, 1.0f), std::clamp(fog_b, 0.0f, 1.0f));
+    gl_.Uniform3f(uniforms_.uFogColor,
+                  backdrop_.fog_color.r, backdrop_.fog_color.g, backdrop_.fog_color.b);
+    gl_.Uniform1f(uniforms_.uFogStrength, backdrop_.fog_strength);
     gl_.Uniform1i(uniforms_.uTex, 0);
 
     const bool draw_filled = (settings.mode != RenderMode::WireframeOnly);

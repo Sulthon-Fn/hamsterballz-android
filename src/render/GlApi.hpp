@@ -12,6 +12,7 @@ namespace hb::render {
 using PfnGenVertexArrays = void(GL_APIENTRY*)(GLsizei n, GLuint* arrays);
 using PfnDeleteVertexArrays = void(GL_APIENTRY*)(GLsizei n, const GLuint* arrays);
 using PfnBindVertexArray = void(GL_APIENTRY*)(GLuint array);
+using PfnGetStringi = const GLubyte*(GL_APIENTRY*)(GLenum name, GLuint index);
 
 /**
  * GPU-agnostic OpenGL ES 3.0 function table loaded via SDL_GL_GetProcAddress.
@@ -35,7 +36,9 @@ struct GlApi {
     decltype(&glReadPixels) ReadPixels = nullptr;
     decltype(&glGetError) GetError = nullptr;
     decltype(&glGetFloatv) GetFloatv = nullptr;
+    decltype(&glGetIntegerv) GetIntegerv = nullptr;
     decltype(&glGetString) GetString = nullptr;
+    PfnGetStringi GetStringi = nullptr;
 
     // Shaders & programs
     decltype(&glCreateShader) CreateShader = nullptr;

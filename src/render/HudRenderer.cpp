@@ -235,16 +235,16 @@ void HudRenderer::ensure_hud_textures() {
         return;
     }
     hud_textures_loaded_ = true;
-    tex_timer_blot_ = textures_->get_entry("TimerBlot.png");
-    tex_ready_ = textures_->get_entry("ReadyText.png");
-    tex_set_ = textures_->get_entry("SetText.png");
-    tex_go_ = textures_->get_entry("GoText.png");
-    tex_winner_ = textures_->get_entry("Winner.png");
-    tex_lost_ = textures_->get_entry("Lost.png");
-    tex_medal_weasel_ = textures_->get_entry("GoldenWeasel.png");
-    tex_medal_gold_ = textures_->get_entry("Gold-Small.png");
-    tex_medal_silver_ = textures_->get_entry("Silver-Small.png");
-    tex_medal_bronze_ = textures_->get_entry("Bronze-Small.png");
+    tex_timer_blot_ = textures_->get_entry("TimerBlot.png", TextureUsage::UiSprite);
+    tex_ready_ = textures_->get_entry("ReadyText.png", TextureUsage::UiSprite);
+    tex_set_ = textures_->get_entry("SetText.png", TextureUsage::UiSprite);
+    tex_go_ = textures_->get_entry("GoText.png", TextureUsage::UiSprite);
+    tex_winner_ = textures_->get_entry("Winner.png", TextureUsage::UiSprite);
+    tex_lost_ = textures_->get_entry("Lost.png", TextureUsage::UiSprite);
+    tex_medal_weasel_ = textures_->get_entry("GoldenWeasel.png", TextureUsage::UiSprite);
+    tex_medal_gold_ = textures_->get_entry("Gold-Small.png", TextureUsage::UiSprite);
+    tex_medal_silver_ = textures_->get_entry("Silver-Small.png", TextureUsage::UiSprite);
+    tex_medal_bronze_ = textures_->get_entry("Bronze-Small.png", TextureUsage::UiSprite);
 }
 
 const TextureEntry* HudRenderer::medal_texture(hb::game::Medal medal) const noexcept {
@@ -862,7 +862,7 @@ void HudRenderer::render_level_select(const hb::game::LevelSelectMenu& menu,
                             ColorRGBA4{0.02f, 0.04f, 0.08f, 0.90f},
                             ColorRGBA4{0.65f, 0.80f, 1.0f, 0.80f}, 2.0f);
         if (!sel->thumbnail_texture.empty()) {
-            const TextureEntry thumb = textures_->get_entry(sel->thumbnail_texture);
+            const TextureEntry thumb = textures_->get_entry(sel->thumbnail_texture, TextureUsage::UiSprite);
             if (thumb.id != textures_->white_texture() && thumb.width > 0 && thumb.height > 0) {
                 // Preserve native aspect ratio inside kThumbRect (e.g. 128x128 Tourney-* stays crisp square).
                 const float nat_aspect = static_cast<float>(thumb.width) / static_cast<float>(thumb.height);

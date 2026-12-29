@@ -1,4 +1,5 @@
 #include "render/TextureCache.hpp"
+#include "render/VisualProfile.hpp"
 
 #include <SDL3/SDL_error.h>
 #include <SDL3/SDL_iostream.h>
@@ -82,6 +83,18 @@ std::string find_sibling_dir_ci(const std::string& dir, const std::string& sibli
 
 constexpr GLenum kGlTextureMaxAnisotropyExt = 0x84FE;
 constexpr GLenum kGlMaxTextureMaxAnisotropyExt = 0x84FF;
+constexpr GLenum kGlNumExtensions = 0x821D;
+constexpr GLint kGlMirroredRepeat = 0x8370;
+
+const char* usage_cache_prefix(TextureUsage usage) noexcept {
+    switch (usage) {
+        case TextureUsage::WorldRepeat: return "rep:";
+        case TextureUsage::WorldClamp:  return "clp:";
+        case TextureUsage::UiSprite:    return "ui:";
+        case TextureUsage::BackdropSky: return "sky:";
+    }
+    return "rep:";
+}
 
 }  // namespace
 
@@ -105,7 +118,7 @@ bool TextureCache::init(const GlApi& gl,
     build_directory_index();
 
     const unsigned char white_pixel[4] = {255, 255, 255, 255};
-    white_tex_ = create_rgba_texture(1, 1, white_pixel, false, false);
+    white_tex_ = create_rgba_texture(1, 1, white_pixel, GL_REPEAT, GL_REPEAT, false, false);
     return white_tex_ != 0;
 }
 
@@ -114,13 +127,43 @@ void TextureCache::detect_anisotropy() {
     if (gl_ == nullptr || gl_->GetString == nullptr || gl_->GetFloatv == nullptr) {
         return;
     }
+
+    bool has_ext = false;
+    while (gl_->GetError() != GL_NO_ERROR) {}
+
     const auto* ext_raw = reinterpret_cast<const char*>(gl_->GetString(GL_EXTENSIONS));
-    if (ext_raw == nullptr || std::strstr(ext_raw, "GL_EXT_texture_filter_anisotropic") == nullptr) {
+    if (ext_raw != nullptr) {
+        if (std::strstr(ext_raw, "GL_EXT_texture_filter_anisotropic") != nullptr ||
+            std::strstr(ext_raw, "GL_ARB_texture_filter_anisotropic") != nullptr) {
+            has_ext = true;
+        }
+    }
+    while (gl_->GetError() != GL_NO_ERROR) {}
+
+    // Core OpenGL / GLES 3.0 fallback via glGetStringi(GL_EXTENSIONS, i).
+    if (!has_ext && gl_->GetIntegerv != nullptr && gl_->GetStringi != nullptr) {
+        GLint num_ext = 0;
+        gl_->GetIntegerv(kGlNumExtensions, &num_ext);
+        if (gl_->GetError() == GL_NO_ERROR && num_ext > 0) {
+            for (GLint i = 0; i < num_ext; ++i) {
+                const auto* e = reinterpret_cast<const char*>(
+                    gl_->GetStringi(GL_EXTENSIONS, static_cast<GLuint>(i)));
+                if (e != nullptr &&
+                    (std::strcmp(e, "GL_EXT_texture_filter_anisotropic") == 0 ||
+                     std::strcmp(e, "GL_ARB_texture_filter_anisotropic") == 0)) {
+                    has_ext = true;
+                    break;
+                }
+            }
+        }
+        while (gl_->GetError() != GL_NO_ERROR) {}
+    }
+
+    if (!has_ext) {
         SDL_Log("[TextureCache] Anisotropic filtering extension unavailable (using trilinear mipmaps)");
         return;
     }
     GLfloat max_val = 1.0f;
-    while (gl_->GetError() != GL_NO_ERROR) {}
     gl_->GetFloatv(kGlMaxTextureMaxAnisotropyExt, &max_val);
     if (gl_->GetError() != GL_NO_ERROR) {
         max_anisotropy_ = 1.0f;
@@ -219,8 +262,10 @@ std::string TextureCache::resolve_texture_path(const std::string& base,
 GLuint TextureCache::create_rgba_texture(int width,
                                          int height,
                                          const unsigned char* rgba,
-                                         bool clamp_to_edge,
-                                         bool generate_mips) {
+                                         GLint wrap_s,
+                                         GLint wrap_t,
+                                         bool generate_mips,
+                                         bool enable_aniso) {
     if (gl_ == nullptr || width <= 0 || height <= 0 || rgba == nullptr) {
         return 0;
     }
@@ -236,15 +281,14 @@ GLuint TextureCache::create_rgba_texture(int width,
     gl_->TexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0,
                     GL_RGBA, GL_UNSIGNED_BYTE, rgba);
 
-    const GLint wrap_mode = clamp_to_edge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
-    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_mode);
-    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_mode);
+    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
+    gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
     gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
 
     if (generate_mips && (width > 1 || height > 1)) {
         gl_->GenerateMipmap(GL_TEXTURE_2D);
         gl_->TexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-        if (max_anisotropy_ > 1.0f && gl_->TexParameterf != nullptr) {
+        if (enable_aniso && max_anisotropy_ > 1.0f && gl_->TexParameterf != nullptr) {
             gl_->TexParameterf(GL_TEXTURE_2D, kGlTextureMaxAnisotropyExt, max_anisotropy_);
         }
     } else {
@@ -255,24 +299,25 @@ GLuint TextureCache::create_rgba_texture(int width,
     return tex_id;
 }
 
-GLuint TextureCache::get_or_load(const std::string& bare_filename) {
-    return get_entry(bare_filename).id;
+GLuint TextureCache::get_or_load(const std::string& bare_filename, TextureUsage usage) {
+    return get_entry(bare_filename, usage).id;
 }
 
-TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
+TextureEntry TextureCache::get_entry(const std::string& bare_filename, TextureUsage usage) {
     if (gl_ == nullptr || bare_filename.empty()) {
         return TextureEntry{white_tex_, 1, 1, false};
     }
 
     const std::string base = extract_basename(bare_filename);
-    const std::string key = to_lower(base);
+    const std::string file_key = to_lower(base);
+    const std::string cache_key = std::string(usage_cache_prefix(usage)) + file_key;
 
-    if (const auto it = cache_.find(key); it != cache_.end()) {
+    if (const auto it = cache_.find(cache_key); it != cache_.end()) {
         return it->second;
     }
 
     bool is_hd = false;
-    const std::string resolved_path = resolve_texture_path(base, key, is_hd);
+    const std::string resolved_path = resolve_texture_path(base, file_key, is_hd);
 
     size_t file_size = 0;
     void* raw = SDL_LoadFile(resolved_path.c_str(), &file_size);
@@ -285,7 +330,7 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
         }
         ++missing_count_;
         const TextureEntry fallback{white_tex_, 1, 1, false};
-        cache_[key] = fallback;
+        cache_[cache_key] = fallback;
         return fallback;
     }
 
@@ -303,17 +348,62 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
                     resolved_path.c_str(), stbi_failure_reason());
         ++missing_count_;
         const TextureEntry fallback{white_tex_, 1, 1, false};
-        cache_[key] = fallback;
+        cache_[cache_key] = fallback;
         return fallback;
     }
 
-    const GLuint tex_id = create_rgba_texture(w, h, pixels, false, true);
+    GLint wrap_s = GL_REPEAT;
+    GLint wrap_t = GL_REPEAT;
+    bool generate_mips = true;
+    bool enable_aniso = true;
+    switch (usage) {
+        case TextureUsage::WorldRepeat:
+            wrap_s = GL_REPEAT;
+            wrap_t = GL_REPEAT;
+            generate_mips = true;
+            enable_aniso = true;
+            break;
+        case TextureUsage::WorldClamp:
+            wrap_s = GL_CLAMP_TO_EDGE;
+            wrap_t = GL_CLAMP_TO_EDGE;
+            generate_mips = true;
+            enable_aniso = true;
+            break;
+        case TextureUsage::UiSprite:
+            wrap_s = GL_CLAMP_TO_EDGE;
+            wrap_t = GL_CLAMP_TO_EDGE;
+            generate_mips = false;
+            enable_aniso = false;
+            break;
+        case TextureUsage::BackdropSky:
+            wrap_s = kGlMirroredRepeat;
+            wrap_t = GL_CLAMP_TO_EDGE;
+            generate_mips = true;
+            enable_aniso = false;
+            break;
+    }
+
+    GLuint tex_id = 0;
+    if (usage == TextureUsage::WorldRepeat &&
+        should_nearest_expand_pattern(base, w, h, is_hd)) {
+        int exp_w = 0;
+        int exp_h = 0;
+        const std::vector<uint8_t> expanded =
+            expand_pattern_nearest_rgba(pixels, w, h, 256, exp_w, exp_h);
+        if (!expanded.empty()) {
+            tex_id = create_rgba_texture(exp_w, exp_h, expanded.data(),
+                                         wrap_s, wrap_t, generate_mips, enable_aniso);
+        }
+    }
+    if (tex_id == 0) {
+        tex_id = create_rgba_texture(w, h, pixels, wrap_s, wrap_t, generate_mips, enable_aniso);
+    }
     stbi_image_free(pixels);
 
     if (tex_id == 0) {
         ++missing_count_;
         const TextureEntry fallback{white_tex_, 1, 1, false};
-        cache_[key] = fallback;
+        cache_[cache_key] = fallback;
         return fallback;
     }
 
@@ -321,7 +411,7 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename) {
         ++hd_override_count_;
     }
     const TextureEntry entry{tex_id, w, h, channels == 4};
-    cache_[key] = entry;
+    cache_[cache_key] = entry;
     return entry;
 }
 
@@ -368,7 +458,8 @@ TextureEntry TextureCache::load_absolute_path(const std::string& full_path, bool
     }
 
     // No mipmaps on 2D bitmap fonts/UI sprites to keep glyphs razor-sharp with zero bleed.
-    const GLuint tex_id = create_rgba_texture(w, h, pixels, clamp_to_edge, false);
+    const GLint wrap_mode = clamp_to_edge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
+    const GLuint tex_id = create_rgba_texture(w, h, pixels, wrap_mode, wrap_mode, false, false);
     stbi_image_free(pixels);
 
     if (tex_id == 0) {

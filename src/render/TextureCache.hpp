@@ -3,10 +3,18 @@
 #include "render/GlApi.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <unordered_map>
 
 namespace hb::render {
+
+enum class TextureUsage : uint8_t {
+    WorldRepeat = 0,
+    WorldClamp = 1,
+    UiSprite = 2,
+    BackdropSky = 3,
+};
 
 struct TextureEntry {
     GLuint id = 0;
@@ -26,8 +34,10 @@ public:
               const std::string& hd_override_dir = "");
     void shutdown();
 
-    [[nodiscard]] GLuint get_or_load(const std::string& bare_filename);
-    [[nodiscard]] TextureEntry get_entry(const std::string& bare_filename);
+    [[nodiscard]] GLuint get_or_load(const std::string& bare_filename,
+                                     TextureUsage usage = TextureUsage::WorldRepeat);
+    [[nodiscard]] TextureEntry get_entry(const std::string& bare_filename,
+                                         TextureUsage usage = TextureUsage::WorldRepeat);
     [[nodiscard]] TextureEntry load_absolute_path(const std::string& full_path,
                                                   bool clamp_to_edge = true);
     [[nodiscard]] GLuint white_texture() const { return white_tex_; }
@@ -46,8 +56,10 @@ private:
     [[nodiscard]] GLuint create_rgba_texture(int width,
                                              int height,
                                              const unsigned char* rgba,
-                                             bool clamp_to_edge = false,
-                                             bool generate_mips = true);
+                                             GLint wrap_s,
+                                             GLint wrap_t,
+                                             bool generate_mips,
+                                             bool enable_aniso);
 
     const GlApi* gl_ = nullptr;
     std::string textures_dir_;

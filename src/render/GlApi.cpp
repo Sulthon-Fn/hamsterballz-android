@@ -20,7 +20,8 @@ bool load_proc(FnPtr& out, const char* name, std::string& error_out) {
 }  // namespace
 
 bool GlApi::load(std::string& error_out) {
-    return load_proc(Viewport, "glViewport", error_out) &&
+    const bool ok =
+           load_proc(Viewport, "glViewport", error_out) &&
            load_proc(ClearColor, "glClearColor", error_out) &&
            load_proc(Clear, "glClear", error_out) &&
            load_proc(Enable, "glEnable", error_out) &&
@@ -36,6 +37,7 @@ bool GlApi::load(std::string& error_out) {
            load_proc(ReadPixels, "glReadPixels", error_out) &&
            load_proc(GetError, "glGetError", error_out) &&
            load_proc(GetFloatv, "glGetFloatv", error_out) &&
+           load_proc(GetIntegerv, "glGetIntegerv", error_out) &&
            load_proc(GetString, "glGetString", error_out) &&
            load_proc(CreateShader, "glCreateShader", error_out) &&
            load_proc(ShaderSource, "glShaderSource", error_out) &&
@@ -75,6 +77,12 @@ bool GlApi::load(std::string& error_out) {
            load_proc(TexParameteri, "glTexParameteri", error_out) &&
            load_proc(TexParameterf, "glTexParameterf", error_out) &&
            load_proc(GenerateMipmap, "glGenerateMipmap", error_out);
+    if (!ok) {
+        return false;
+    }
+    // Optional GLES 3.0 / core-profile extension query helper.
+    GetStringi = reinterpret_cast<PfnGetStringi>(SDL_GL_GetProcAddress("glGetStringi"));
+    return true;
 }
 
 }  // namespace hb::render

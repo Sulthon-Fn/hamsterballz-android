@@ -871,9 +871,12 @@ int main(int argc, char** argv) {
         if (opts.use_free_camera) {
             cam_view.view_proj = free_cam.view_proj_matrix(aspect);
             cam_view.camera_pos = free_cam.position();
+            const auto fwd = free_cam.forward_vector();
+            cam_view.sky_yaw_rad = std::atan2(fwd.x, fwd.z);
         } else {
             cam_view.view_proj = follow_cam.view_proj_matrix(aspect);
             cam_view.camera_pos = follow_cam.eye();
+            cam_view.sky_yaw_rad = follow_cam.orbit_angle();
         }
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
@@ -1457,9 +1460,12 @@ int main(int argc, char** argv) {
         if (use_free_cam) {
             cam_view.view_proj = free_cam.view_proj_matrix(aspect);
             cam_view.camera_pos = free_cam.position();
+            const auto fwd = free_cam.forward_vector();
+            cam_view.sky_yaw_rad = std::atan2(fwd.x, fwd.z);
         } else {
             cam_view.view_proj = follow_cam.view_proj_matrix(aspect);
             cam_view.camera_pos = follow_cam.eye();
+            cam_view.sky_yaw_rad = follow_cam.orbit_angle();
         }
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);

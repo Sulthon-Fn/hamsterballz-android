@@ -5,6 +5,7 @@
 #include "math/MathTypes.hpp"
 #include "render/GlApi.hpp"
 #include "render/TextureCache.hpp"
+#include "render/VisualProfile.hpp"
 
 #include <array>
 #include <cstdint>
@@ -34,6 +35,7 @@ struct RenderSettings {
 struct CameraView {
     hb::math::Mat4 view_proj = hb::math::Mat4::identity();
     hb::math::Vec3 camera_pos{0.0f, 0.0f, 0.0f};
+    float sky_yaw_rad = 0.0f;
 };
 
 struct GpuMeshSubObject {
@@ -143,6 +145,7 @@ private:
         hb::core::Material material{};
         PassBucket bucket = PassBucket::Opaque;
         bool is_alpha_test = false;
+        bool is_reflective_glass = false;
         uint8_t visual_group_id = 0;
     };
 
@@ -165,6 +168,7 @@ private:
         GLint uShaderMode = -1;
         GLint uWireColor = -1;
         GLint uFogColor = -1;
+        GLint uFogStrength = -1;
         GLint uWaveParams = -1;
         GLint uTex = -1;
     };
@@ -172,7 +176,7 @@ private:
     bool compile_program(std::string& error_out);
     bool compile_sky_program(std::string& error_out);
     bool init_shadow_quad();
-    void draw_sky_gradient() const;
+    void draw_sky_gradient(int viewport_w, int viewport_h, float sky_yaw_rad) const;
     void draw_blob_shadow(const BlobShadow& shadow) const;
     void draw_world_batch(const DrawBatch& batch, int shader_mode) const;
     void draw_world_wireframe(const DrawBatch& batch, float r, float g, float b, float a) const;
@@ -185,7 +189,15 @@ private:
 
     GLuint sky_program_ = 0;
     GLuint sky_vao_ = 0;
-    GLint sky_u_bg_color_ = -1;
+    GLint sky_u_zenith_ = -1;
+    GLint sky_u_horizon_ = -1;
+    GLint sky_u_nadir_ = -1;
+    GLint sky_u_has_tex_ = -1;
+    GLint sky_u_cloud_opacity_ = -1;
+    GLint sky_u_params_ = -1;
+    GLint sky_u_tex_ = -1;
+    GLuint sky_texture_id_ = 0;
+    RaceBackdropConfig backdrop_{};
 
     GLuint shadow_vao_ = 0;
     GLuint shadow_vbo_ = 0;

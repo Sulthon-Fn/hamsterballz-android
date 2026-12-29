@@ -117,6 +117,8 @@ add_library(hamsterball_core STATIC
     src/audio/OggDecoder.cpp
     src/audio/AudioEngine.hpp
     src/audio/AudioEngine.cpp
+    src/render/VisualProfile.hpp
+    src/render/VisualProfile.cpp
 )
 
 target_include_directories(hamsterball_core
@@ -289,4 +291,15 @@ if(HAMSTERBALL_BUILD_TESTS AND NOT ANDROID)
             HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
     )
     add_test(NAME entities_m3b_unit_tests COMMAND test_entities_m3b)
+
+    add_executable(test_visuals_stage1
+        tests/test_visuals_stage1.cpp
+    )
+    target_link_libraries(test_visuals_stage1 PRIVATE hamsterball_core)
+    hamsterball_apply_warnings(test_visuals_stage1)
+    target_compile_definitions(test_visuals_stage1
+        PRIVATE
+            HAMSTERBALL_ASSETS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/assets"
+    )
+    add_test(NAME visuals_stage1_unit_tests COMMAND test_visuals_stage1)
 endif()
