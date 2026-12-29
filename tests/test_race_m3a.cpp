@@ -2544,6 +2544,287 @@ void test_allrace_shatter_1s_camera_hold() {
     }
 }
 
+void test_race9_left_corridor_wall_solid() {
+    std::cout << "\n=== Test 15: Race 9 Left Corridor Wall Solid & Double-Sided Regression ===\n";
+
+    constexpr float kNormalR = hb::physics::BallState::kNormalRadius;
+    constexpr float kShrunkR = hb::physics::BallState::kShrunkRadius;
+
+    // 1. CI-safe synthetic tests: thin single-sided wall whose winding points AWAY from corridor.
+    {
+        std::vector<std::string> names = {
+            "FLOOR",              // 0
+            "S:Walls(NOSHADOW)",  // 1
+        };
+        std::vector<hb::physics::CollisionTriangle> tris;
+        // Horizontal floor at Y=0, X in [-100, 500], Z in [-200, 200] (normal +Y).
+        tris.push_back(make_tri({-100.0f, 0.0f, -200.0f}, {-100.0f, 0.0f, 200.0f},
+                                {500.0f, 0.0f, 200.0f}, 0, hb::physics::TriggerKind::None, false));
+        tris.push_back(make_tri({-100.0f, 0.0f, -200.0f}, {500.0f, 0.0f, 200.0f},
+                                {500.0f, 0.0f, -200.0f}, 0, hb::physics::TriggerKind::None, false));
+
+        // Thin wall at X=-100, Y in [-20, 60], Z in [-200, 200] with outward normal (-1, 0, 0).
+        // Corridor is on the -N side (X > -100), void is on the +N side (X < -100).
+        tris.push_back(make_tri({-100.0f, -20.0f, -200.0f}, {-100.0f, 60.0f, 200.0f},
+                                {-100.0f, 60.0f, -200.0f}, 1, hb::physics::TriggerKind::None, false));
+        tris.push_back(make_tri({-100.0f, -20.0f, -200.0f}, {-100.0f, -20.0f, 200.0f},
+                                {-100.0f, 60.0f, 200.0f}, 1, hb::physics::TriggerKind::None, false));
+
+        hb::physics::CollisionWorld world;
+        world.build_from_triangles(tris, {}, names);
+        expect_true(world.solid_triangles().size() == 4 &&
+                        world.solid_triangles()[2].normal.x < -0.99f &&
+                        !world.solid_triangles()[2].single_sided,
+                    "Synthetic inverted left wall has normal (-1,0,0) and is double-sided");
+
+        // Test A: normal ball (r=26) driven -X toward inverted wall.
+        {
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, {0.0f, kNormalR + 0.5f, 0.0f});
+            std::vector<hb::physics::PhysicsEvent> events;
+            bool bounced = false;
+            for (int t = 0; t < 150; ++t) {
+                events.clear();
+                hb::physics::BallPhysics::apply_force_v2(ball, {-1.0f, 0.0f, 0.0f}, 0.12f);
+                hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                for (const auto& ev : events) {
+                    if (ev.type == hb::physics::PhysicsEvent::Type::WallBounce && ev.normal.x > 0.9f) {
+                        bounced = true;
+                    }
+                }
+            }
+            expect_true(bounced &&
+                            ball.position.x >= -100.0f + kNormalR - 0.5f &&
+                            ball.position.y > 0.0f &&
+                            !ball.death_pending && !ball.needs_respawn,
+                        "Normal ball (r=26) bounces solidly off thin inverted left wall (x=" +
+                            std::to_string(ball.position.x) + ")");
+        }
+
+        // Test B: shrunk/mini ball (r=13) launched at high speed toward thin inverted wall.
+        {
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, {0.0f, kShrunkR + 0.5f, 0.0f});
+            hb::physics::BallPhysics::shrink(ball);
+            ball.velocity = {-18.0f, 0.0f, 0.0f};
+            std::vector<hb::physics::PhysicsEvent> events;
+            bool bounced = false;
+            float min_x = ball.position.x;
+            for (int t = 0; t < 60; ++t) {
+                events.clear();
+                hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                min_x = std::min(min_x, ball.position.x);
+                for (const auto& ev : events) {
+                    if (ev.type == hb::physics::PhysicsEvent::Type::WallBounce && ev.normal.x > 0.9f) {
+                        bounced = true;
+                    }
+                }
+            }
+            expect_true(bounced &&
+                            min_x >= -100.0f + kShrunkR - 0.5f &&
+                            ball.position.y > 0.0f &&
+                            !ball.death_pending && !ball.needs_respawn,
+                        "Mini ball (r=13) at high speed does not tunnel through thin inverted wall (x=" +
+                            std::to_string(ball.position.x) + ")");
+        }
+    }
+
+    // Test C: TiltedX gravity plane with thin inverted -Z wall at Z=-100 (normal 0,0,-1).
+    {
+        std::vector<std::string> names = {
+            "X_FLOOR",            // 0
+            "S:Walls(NOSHADOW)",  // 1
+        };
+        std::vector<hb::physics::CollisionTriangle> tris;
+        // Floor on X=0 plane (normal +X), Y in [-200, 200], Z in [-100, 100].
+        tris.push_back(make_tri({0.0f, -200.0f, -100.0f}, {0.0f, 200.0f, -100.0f},
+                                {0.0f, 200.0f, 100.0f}, 0, hb::physics::TriggerKind::None, false));
+        tris.push_back(make_tri({0.0f, -200.0f, -100.0f}, {0.0f, 200.0f, 100.0f},
+                                {0.0f, -200.0f, 100.0f}, 0, hb::physics::TriggerKind::None, false));
+
+        // Thin wall at Z=-100 with outward normal (0, 0, -1), void at Z < -100.
+        tris.push_back(make_tri({-20.0f, -200.0f, -100.0f}, {60.0f, 200.0f, -100.0f},
+                                {60.0f, -200.0f, -100.0f}, 1, hb::physics::TriggerKind::None, false));
+        tris.push_back(make_tri({-20.0f, -200.0f, -100.0f}, {-20.0f, 200.0f, -100.0f},
+                                {60.0f, 200.0f, -100.0f}, 1, hb::physics::TriggerKind::None, false));
+
+        hb::physics::CollisionWorld world;
+        world.build_from_triangles(tris, {}, names);
+        expect_true(world.solid_triangles()[2].normal.z < -0.99f &&
+                        !world.solid_triangles()[2].single_sided,
+                    "Synthetic TiltedX inverted -Z wall has normal (0,0,-1) and is double-sided");
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {kNormalR + 0.5f, 0.0f, 0.0f});
+        ball.gravity_plane = hb::physics::GravityPlane::TiltedX;
+        ball.ground_normal = {1.0f, 0.0f, 0.0f};
+        ball.air_peak_height = ball.position.dot(ball.up_dir());
+        std::vector<hb::physics::PhysicsEvent> events;
+        bool bounced = false;
+        for (int t = 0; t < 150; ++t) {
+            events.clear();
+            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, -1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            for (const auto& ev : events) {
+                if (ev.type == hb::physics::PhysicsEvent::Type::WallBounce && ev.normal.z > 0.9f) {
+                    bounced = true;
+                }
+            }
+        }
+        expect_true(bounced &&
+                        ball.position.z >= -100.0f + kNormalR - 0.5f &&
+                        ball.position.x > 0.0f &&
+                        !ball.death_pending && !ball.needs_respawn,
+                    "TiltedX ball held solidly by thin inverted -Z wall (z=" +
+                        std::to_string(ball.position.z) + ")");
+    }
+
+    // 2. Real Level6.MESHWORLD (Race 9: ODD RACE) verification
+    const std::string assets_root = find_optional_assets_root();
+    if (!assets_root.empty()) {
+        const std::filesystem::path l6_path =
+            std::filesystem::path(assets_root) / "Levels" / "Level6.MESHWORLD";
+        if (std::filesystem::exists(l6_path)) {
+            const auto loaded = hb::core::MeshWorldLoader::load_from_file(l6_path.string());
+            expect_true(loaded.ok, "Loaded real Level6.MESHWORLD for Race 9 wall collision tests");
+            if (loaded.ok) {
+                hb::physics::CollisionWorld world;
+                world.build_from_meshworld(loaded.world);
+
+                // Test D: Mini area left curved corridor walls (G=81/G=170) at Y=-1486 before orange EnlargePipe.
+                for (float test_z : {-2400.0f, -2130.0f}) {
+                    hb::physics::BallState ball;
+                    hb::physics::BallPhysics::reset(ball, {-380.0f, -1472.5f, test_z});
+                    hb::physics::BallPhysics::shrink(ball);
+                    ball.velocity = {-3.0f, 0.0f, 0.0f};
+                    std::vector<hb::physics::PhysicsEvent> events;
+                    bool bounced = false;
+                    for (int t = 0; t < 120; ++t) {
+                        events.clear();
+                        hb::physics::BallPhysics::apply_force_v2(ball, {-1.0f, 0.0f, 0.0f}, 0.12f);
+                        hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                        for (const auto& ev : events) {
+                            if (ev.type == hb::physics::PhysicsEvent::Type::WallBounce && ev.normal.x > 0.5f) {
+                                bounced = true;
+                            }
+                        }
+                    }
+                    expect_true(bounced &&
+                                    ball.position.x > -464.0f + 10.0f &&
+                                    ball.position.y > -1485.0f &&
+                                    !ball.death_pending && !ball.needs_respawn,
+                                "Race 9 mini area left wall blocks shrunk ball at z=" +
+                                    std::to_string(static_cast<int>(test_z)) +
+                                    " (final x=" + std::to_string(ball.position.x) +
+                                    ", y=" + std::to_string(ball.position.y) + ")");
+                }
+
+                // Test E: Race 9 unbacked standing brown wall G=56 at X=-284.894 (Y=[-2629.65,-2154.65], floor Y=-2629.14).
+                {
+                    hb::physics::BallState ball;
+                    hb::physics::BallPhysics::reset(ball, {-220.0f, -2629.14f + kNormalR + 0.5f, -3921.0f});
+                    std::vector<hb::physics::PhysicsEvent> events;
+                    bool bounced = false;
+                    for (int t = 0; t < 100; ++t) {
+                        events.clear();
+                        hb::physics::BallPhysics::apply_force_v2(ball, {-1.0f, 0.0f, 0.0f}, 0.12f);
+                        hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                        for (const auto& ev : events) {
+                            if (ev.type == hb::physics::PhysicsEvent::Type::WallBounce && ev.normal.x > 0.5f) {
+                                bounced = true;
+                            }
+                        }
+                    }
+                    expect_true(bounced &&
+                                    ball.position.x > -284.894f + 22.0f &&
+                                    ball.position.y > -2629.0f &&
+                                    !ball.death_pending && !ball.needs_respawn,
+                                "Race 9 unbacked left wall G=56 blocks normal ball solidly (final x=" +
+                                    std::to_string(ball.position.x) +
+                                    ", y=" + std::to_string(ball.position.y) + ")");
+
+                    // Also verify cliff wall G=81 at X=-1209, Y=-684 blocks backface sweeps solidly.
+                    const auto cliff_hit = world.sweep_sphere(
+                        {-1160.0f, -720.0f, -2380.0f}, {-80.0f, 0.0f, 0.0f}, kNormalR);
+                    expect_true(cliff_hit.hit && cliff_hit.normal.x > 0.9f,
+                                "Race 9 G=81 cliff wall at X=-1209 blocks backface sweep solidly");
+                }
+
+                // Test F1: Orange EnlargePipe entrance triggers DropIn, and PIPERANDOM1/2 exits trigger SafeSwitch + Grow.
+                {
+                    hb::physics::BallState ball;
+                    hb::physics::BallPhysics::reset(ball, {-288.0f, -1472.0f, -2610.0f});
+                    hb::physics::BallPhysics::shrink(ball);
+                    ball.velocity = {0.0f, -2.0f, 0.0f};
+                    std::vector<hb::physics::PhysicsEvent> events;
+                    bool saw_dropin = false;
+                    bool saw_piperandom = false;
+                    for (int t = 0; t < 300; ++t) {
+                        events.clear();
+                        hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                        for (const auto& ev : events) {
+                            if (ev.trigger == hb::physics::TriggerKind::DropIn) {
+                                saw_dropin = true;
+                            }
+                            if (ev.trigger == hb::physics::TriggerKind::PipeRandom) {
+                                saw_piperandom = true;
+                            }
+                        }
+                        if (saw_piperandom) {
+                            break;
+                        }
+                    }
+                    expect_true(saw_dropin && saw_piperandom && !ball.death_pending && !ball.needs_respawn,
+                                "Race 9 shrunk ball enters EnlargePipe and hits PIPERANDOM cleanly");
+
+                    for (const char* exit_name : {"PIPERANDOM1", "PIPERANDOM2"}) {
+                        const auto exit_rp = world.find_ref_point(exit_name);
+                        expect_true(exit_rp.has_value(), std::string("Found Race 9 refpoint ") + exit_name);
+                        if (exit_rp.has_value()) {
+                            hb::physics::BallPhysics::reset(ball, *exit_rp);
+                            hb::physics::BallPhysics::shrink(ball);
+                            ball.safespot_filter = "(A";
+                            ball.velocity = {0.0f, -1.0f, 0.0f};
+                            bool saw_safeswitch = false;
+                            bool saw_grow = false;
+                            for (int t = 0; t < 120; ++t) {
+                                events.clear();
+                                hb::physics::BallPhysics::step_fixed(ball, world, &events);
+                                for (const auto& ev : events) {
+                                    if (ev.trigger == hb::physics::TriggerKind::SafeSwitch) {
+                                        saw_safeswitch = true;
+                                    }
+                                    if (ev.trigger == hb::physics::TriggerKind::Grow) {
+                                        saw_grow = true;
+                                    }
+                                }
+                            }
+                            expect_true(saw_safeswitch && saw_grow &&
+                                            !ball.is_shrunk &&
+                                            std::abs(ball.radius - kNormalR) < 1e-4f &&
+                                            !ball.death_pending && !ball.needs_respawn,
+                                        std::string("Race 9 ") + exit_name +
+                                            " exit triggers SafeSwitch + Grow restoring radius=26");
+                        }
+                    }
+                }
+
+                // Test F2: E:POPOUT (G=29 at (-1325,-648,-1852)) keeps G=25 (Z=-1846) single-sided for backface exit.
+                {
+                    const auto hit_back = world.sweep_sphere(
+                        {-1325.0f, -648.0f, -1820.0f}, {0.0f, 0.0f, -60.0f}, kNormalR);
+                    const auto hit_front = world.sweep_sphere(
+                        {-1325.0f, -648.0f, -1880.0f}, {0.0f, 0.0f, 60.0f}, kNormalR);
+                    expect_true(!hit_back.hit,
+                                "Race 9 E:POPOUT (G=29) allows backface exit across G=25 (Z=-1846)");
+                    expect_true(hit_front.hit && hit_front.normal.z < -0.9f,
+                                "Race 9 G=25 (Z=-1846) still blocks front-face approach from -Z");
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2561,6 +2842,7 @@ int main() {
     test_race9_shrunk_respawn_preservation();
     test_race13_safespot_stacked_and_overhead_limit();
     test_allrace_shatter_1s_camera_hold();
+    test_race9_left_corridor_wall_solid();
     test_real_assets_if_available();
 
     if (g_failures > 0) {

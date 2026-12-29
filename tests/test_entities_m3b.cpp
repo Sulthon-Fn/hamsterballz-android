@@ -7188,9 +7188,15 @@ void test_race14_mousetraps_and_cpc_tipper_palette() {
                 const auto hit = cw.raycast({mt.position.x, mt.position.y + 150.0f, mt.position.z},
                                             {0.0f, -1.0f, 0.0f}, 300.0f);
                 const float floor_y = hit.has_value() ? hit->point.y : mt.position.y;
+                float start_dist = 220.0f;
+                if (const auto wall_hit = cw.raycast(
+                        {mt.position.x, floor_y + hb::physics::BallState::kNormalRadius + 0.5f, mt.position.z},
+                        -dir, start_dist, false)) {
+                    start_dist = std::max(100.0f, wall_hit->distance - hb::physics::BallState::kNormalRadius - 12.0f);
+                }
                 hb::physics::BallState b;
                 hb::physics::BallPhysics::reset(
-                    b, {mt.position.x - dir.x * 220.0f, floor_y + b.radius + 0.5f, mt.position.z - dir.z * 220.0f});
+                    b, {mt.position.x - dir.x * start_dist, floor_y + b.radius + 0.5f, mt.position.z - dir.z * start_dist});
                 b.velocity = dir * 3.5f;
                 b.on_ground = true;
                 bool snapped = false;

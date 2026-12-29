@@ -210,9 +210,11 @@ bool ray_intersects_triangle(const hb::math::Vec3& origin,
 }
 
 /**
- * Swept unit-sphere vs triangle test (single-sided front-face collision matching
- * official .MESHWORLD outward normals and SpatialTree_TestFace velocity gate).
+ * Swept unit-sphere vs triangle test (SpatialTree_TestFace 0x00463E20 semantics).
  * All coordinates are already normalized by 1/radius so the sphere has radius 1.0.
+ * Defaults to double-sided collision (no backface culling) so single-sided structural
+ * walls remain solid from both sides; triangles marked single_sided (walls directly
+ * behind a PopOut pipe portal) keep front-face-only culling to allow clean pipe exit.
  */
 void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
                                      const hb::math::Vec3& vel,
@@ -224,14 +226,23 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
     const hb::math::Vec3 a = tri.v0 * inv_r;
     const hb::math::Vec3 b = tri.v1 * inv_r;
     const hb::math::Vec3 c = tri.v2 * inv_r;
-    const hb::math::Vec3 plane_n = tri.normal;
+    hb::math::Vec3 plane_n = tri.normal;
 
-    const float signed_dist = (p0 - a).dot(plane_n);
-    const float n_dot_v = plane_n.dot(vel);
-    // Single-sided backface cull: ignore triangles behind the sphere or moving away from front face.
-    if (n_dot_v > 1e-6f || signed_dist < -0.15f) {
-        return;
+    float signed_dist = (p0 - a).dot(plane_n);
+    if (tri.single_sided) {
+        // Single-sided backface cull: ignore pipe-exit portal walls behind the sphere or moving away from front face.
+        if (plane_n.dot(vel) > 1e-6f || signed_dist < -0.15f) {
+            return;
+        }
+    } else {
+        // Double-sided: orient plane normal toward sphere center (or opposing vel if coplanar).
+        if (signed_dist < -1e-6f ||
+            (std::abs(signed_dist) <= 1e-6f && plane_n.dot(vel) > 0.0f)) {
+            signed_dist = -signed_dist;
+            plane_n = -plane_n;
+        }
     }
+    const float n_dot_v = plane_n.dot(vel);
 
     // 1. Check initial overlap at t = 0 using exact closest point on triangle.
     const hb::math::Vec3 cp0 = closest_point_on_triangle(p0, a, b, c);
@@ -240,8 +251,8 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
     if (dist0_sq < 1.0f - 1e-5f) {
         const float dist0 = std::sqrt(dist0_sq);
         const hb::math::Vec3 n_eff = (dist0 > 1e-5f) ? (diff0 * (1.0f / dist0)) : plane_n;
-        if (n_eff.dot(plane_n) < 0.0f) {
-            return;  // Overlapping from backside
+        if (tri.single_sided && n_eff.dot(plane_n) < 0.0f) {
+            return;  // Overlapping from backside of single-sided pipe-exit wall
         }
         const float pen = (1.0f - dist0) * radius;
         // Resolve deeper penetration first when multiple faces overlap at t = 0.
@@ -265,7 +276,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
         return;
     }
 
-    // 2. Plane sweep (single-sided: keep outward front-face normal unflipped).
+    // 2. Plane sweep using oriented plane_n.
     // Velocity gate: if sphere is outside plane (> 1) and moving away/parallel, cannot hit.
     if (signed_dist > 1.0f && n_dot_v >= -1e-7f) {
         return;
@@ -299,7 +310,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
     hb::math::Vec3 hit_normal = plane_n;
 
     // 3. Interior face hit.
-    if (!embedded_in_plane && t0 < best_t) {
+    if (!embedded_in_plane && n_dot_v < -1e-7f && signed_dist >= 1.0f - 1e-4f && t0 < best_t) {
         const hb::math::Vec3 plane_hit = (p0 - plane_n) + vel * t0;
         if (point_in_triangle(plane_hit, a, b, c)) {
             found = true;
@@ -321,7 +332,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
             if (lowest_quadratic_root(qa, qb, qc, best_t, root)) {
                 const hb::math::Vec3 center_at_t = p0 + vel * root;
                 const hb::math::Vec3 n = (center_at_t - verts[i]).normalized(plane_n);
-                if (vel.dot(n) <= 0.0f && n.dot(plane_n) >= -0.25f) {
+                if (vel.dot(n) <= 0.0f && (!tri.single_sided || n.dot(plane_n) >= -0.25f)) {
                     found = true;
                     best_t = root;
                     hit_pt_norm = verts[i];
@@ -355,7 +366,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
                     const hb::math::Vec3 pt = edge_start[i] + edge * f;
                     const hb::math::Vec3 center_at_t = p0 + vel * root;
                     const hb::math::Vec3 n = (center_at_t - pt).normalized(plane_n);
-                    if (vel.dot(n) <= 0.0f && n.dot(plane_n) >= -0.25f) {
+                    if (vel.dot(n) <= 0.0f && (!tri.single_sided || n.dot(plane_n) >= -0.25f)) {
                         found = true;
                         best_t = root;
                         hit_pt_norm = pt;
@@ -625,7 +636,7 @@ void CollisionWorld::clear() {
     current_stamp_ = 0;
 }
 
-void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
+void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world, bool single_sided_all) {
     clear();
 
     geom_names_.reserve(world.geoms.size());
@@ -781,6 +792,7 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
         }
     }
 
+    classify_single_sided_triangles(single_sided_all);
     rebuild_octree();
 
     // Filter out SAFESPOTs inside an active E:HAMMERCHASE / HAMMERAREA strike zone (e.g. Race 8 CP (B))
@@ -934,7 +946,8 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world) {
 
 void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangles,
                                           std::vector<Safespot> safespots,
-                                          std::vector<std::string> geom_names) {
+                                          std::vector<std::string> geom_names,
+                                          bool single_sided_all) {
     clear();
     safespots_ = std::move(safespots);
     geom_names_ = std::move(geom_names);
@@ -1029,9 +1042,80 @@ void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangl
         }
     }
 
+    classify_single_sided_triangles(single_sided_all);
     rebuild_octree();
     min_valid_floor_y_ = world_bounds_.min.y;
     dead_border_y_ = world_bounds_.min.y - 450.0f;
+}
+
+void CollisionWorld::classify_single_sided_triangles(bool single_sided_all) {
+    if (single_sided_all) {
+        for (auto& tri : solid_triangles_) {
+            tri.single_sided = true;
+        }
+        return;
+    }
+
+    for (auto& tri : solid_triangles_) {
+        const bool is_pipe_trigger =
+            (tri.trigger == TriggerKind::DropIn ||
+             tri.trigger == TriggerKind::PopOut ||
+             tri.trigger == TriggerKind::PipeBonk);
+        const bool is_vertical_wall = std::abs(tri.normal.y) < 0.5f;
+        const bool is_named_wall =
+            (tri.geom_index < geom_names_.size()) &&
+            (to_upper_trimmed(geom_names_[tri.geom_index]).find("WALL") != std::string::npos);
+        tri.single_sided = is_pipe_trigger || (!is_vertical_wall && !is_named_wall);
+    }
+
+    struct PopOutAccum {
+        uint32_t geom_index = 0;
+        hb::math::Vec3 sum{0.0f, 0.0f, 0.0f};
+        size_t count = 0;
+    };
+    std::vector<PopOutAccum> accums;
+    for (const auto& tri : trigger_triangles_) {
+        if (tri.trigger != TriggerKind::PopOut) {
+            continue;
+        }
+        const hb::math::Vec3 centroid = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
+        auto it = std::find_if(accums.begin(), accums.end(),
+                               [&](const PopOutAccum& a) { return a.geom_index == tri.geom_index; });
+        if (it == accums.end()) {
+            accums.push_back(PopOutAccum{tri.geom_index, centroid, 1U});
+        } else {
+            it->sum += centroid;
+            ++it->count;
+        }
+    }
+    if (accums.empty()) {
+        return;
+    }
+
+    std::vector<hb::math::Vec3> popout_centers;
+    popout_centers.reserve(accums.size());
+    for (const auto& a : accums) {
+        popout_centers.push_back(a.sum * (1.0f / static_cast<float>(a.count)));
+    }
+
+    constexpr float kMaxPortalDist = 150.0f;
+    constexpr float kPortalRadiusSq = 30.0f * 30.0f;
+    for (auto& tri : solid_triangles_) {
+        if (tri.single_sided) {
+            continue;
+        }
+        for (const hb::math::Vec3& pop_center : popout_centers) {
+            const float sd = (pop_center - tri.v0).dot(tri.normal);
+            if (sd > 1.0f && sd < kMaxPortalDist) {
+                const hb::math::Vec3 proj = pop_center - tri.normal * sd;
+                const hb::math::Vec3 cp = closest_point_on_triangle(proj, tri.v0, tri.v1, tri.v2);
+                if ((cp - proj).length_sq() <= kPortalRadiusSq) {
+                    tri.single_sided = true;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 void CollisionWorld::rebuild_octree() {

@@ -65,6 +65,8 @@ struct CollisionTriangle {
     TriggerKind trigger = TriggerKind::None;
     /** True for E: invisible event volumes (pass-through triggers, not solid blockers). */
     bool is_trigger_only = false;
+    /** True for single-sided front-face-only surfaces (floors/decks, pipe triggers, PopOut portal walls, dynamic prefabs). */
+    bool single_sided = false;
     /** Parsed <TIME> parameter (e.g. E:NODIZZY<TIME>100</TIME>). */
     int32_t param_time = 0;
     /** Parsed <X><Y><Z> vector (e.g. E:TRAJECTORY). */
@@ -155,12 +157,13 @@ public:
     static constexpr size_t kMaxLeafTriangles = 16;
 
     /** Builds octree broad-phase, trigger index, START points, and SAFESPOTs from MeshWorld. */
-    void build_from_meshworld(const hb::core::MeshWorld& world);
+    void build_from_meshworld(const hb::core::MeshWorld& world, bool single_sided_all = false);
 
     /** Builds a simple collision world directly from custom triangles (for synthetic tests). */
     void build_from_triangles(std::vector<CollisionTriangle> triangles,
                               std::vector<Safespot> safespots = {},
-                              std::vector<std::string> geom_names = {});
+                              std::vector<std::string> geom_names = {},
+                              bool single_sided_all = false);
 
     void clear();
 
@@ -262,6 +265,7 @@ private:
         bool is_leaf = true;
     };
 
+    void classify_single_sided_triangles(bool single_sided_all);
     void rebuild_octree();
     int32_t build_node_recursive(const hb::math::AABB& bounds,
                                  const std::vector<uint32_t>& indices,

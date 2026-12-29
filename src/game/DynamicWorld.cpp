@@ -1002,7 +1002,7 @@ void DynamicWorld::load_prefab_colliders(const std::string& levels_dir) {
             continue;
         }
         auto cw = std::make_shared<hb::physics::CollisionWorld>();
-        cw->build_from_meshworld(wres.world);
+        cw->build_from_meshworld(wres.world, /*single_sided_all=*/true);
         if (!cw->solid_triangles().empty()) {
             prefab_colliders_.emplace(key, std::move(cw));
         }
@@ -1045,7 +1045,7 @@ void DynamicWorld::rebuild_wavy_collider(size_t entity_idx) {
     if (!cw) {
         cw = std::make_shared<hb::physics::CollisionWorld>();
     }
-    cw->build_from_triangles(std::move(deformed));
+    cw->build_from_triangles(std::move(deformed), {}, {}, /*single_sided_all=*/true);
 }
 
 void DynamicWorld::rebuild_all_wavy_colliders() {
