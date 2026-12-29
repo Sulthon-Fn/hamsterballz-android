@@ -2,8 +2,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstring>
+#include <limits>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 
 namespace hb::render {
@@ -298,6 +301,211 @@ bool classify_decal_wrap_clamp(const hb::core::MeshWorld& world,
         }
     }
     return true;
+}
+
+RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
+                                         const RaceBackdropConfig& backdrop,
+                                         hb::core::ColorRGB world_ambient) {
+    const std::string stem = to_upper(level_stem);
+    RaceLightingConfig cfg;
+
+    if (stem == "LEVELDARK") {
+        cfg.sky_ambient = {0.18f, 0.19f, 0.22f};
+        cfg.ground_ambient = {0.09f, 0.09f, 0.11f};
+        cfg.enable_ball_spotlight = true;
+        cfg.spotlight_radius = 520.0f;
+        cfg.spotlight_color = {1.0f, 0.96f, 0.78f};
+        cfg.spotlight_intensity = 1.25f;
+        cfg.neon_emissive_boost = 1.35f;
+        return cfg;
+    }
+
+    if (stem == "LEVEL10") {
+        cfg.sky_ambient = {0.56f, 0.56f, 0.58f};
+        cfg.ground_ambient = {0.30f, 0.27f, 0.22f};
+        cfg.enable_ball_spotlight = false;
+        cfg.spotlight_radius = 0.0f;
+        cfg.spotlight_intensity = 0.0f;
+        cfg.neon_emissive_boost = 1.0f;
+        return cfg;
+    }
+
+    const hb::core::ColorRGB base{
+        std::max(clamp01(world_ambient.r), 0.34f),
+        std::max(clamp01(world_ambient.g), 0.34f),
+        std::max(clamp01(world_ambient.b), 0.34f),
+    };
+    cfg.sky_ambient = clamp_rgb({
+        base.r * 0.82f + backdrop.horizon_color.r * 0.18f,
+        base.g * 0.82f + backdrop.horizon_color.g * 0.18f,
+        base.b * 0.82f + backdrop.horizon_color.b * 0.18f,
+    });
+    cfg.ground_ambient = clamp_rgb({
+        base.r * 0.68f,
+        base.g * 0.68f,
+        base.b * 0.70f,
+    });
+    return cfg;
+}
+
+SurfaceMaterialParams classify_surface_material(const hb::core::MeshGeom& geom,
+                                                bool is_neon_race) {
+    SurfaceMaterialParams p;
+    const float max_emi = std::max({geom.material.emissive.r,
+                                    geom.material.emissive.g,
+                                    geom.material.emissive.b});
+    const float emi_boost = (is_neon_race && max_emi > 0.05f) ? 1.35f : 1.0f;
+
+    const std::string gname_upper = to_upper(geom.name);
+    const std::string tex_low = to_lower(extract_basename(geom.material.texture_filename));
+
+    if (geom.material.has_reflection &&
+        (geom.material.diffuse.a < 0.99f || geom.flags.is_alpha_test)) {
+        p.spec_intensity = 0.72f;
+        p.spec_power = 56.0f;
+        p.fresnel_strength = 0.62f;
+        p.emissive_boost = emi_boost;
+        return p;
+    }
+
+    if (geom.flags.is_translucent && !geom.material.has_texture && geom.material.diffuse.a < 0.99f) {
+        p.spec_intensity = 0.68f;
+        p.spec_power = 48.0f;
+        p.fresnel_strength = 0.55f;
+        p.emissive_boost = emi_boost;
+        return p;
+    }
+
+    if (tex_low == "tar.png" || gname_upper.rfind("N:TARPIT", 0) == 0) {
+        p.spec_intensity = 0.58f;
+        p.spec_power = 44.0f;
+        p.fresnel_strength = 0.0f;
+        p.emissive_boost = 1.0f;
+        return p;
+    }
+
+    if (geom.material.has_texture &&
+        (tex_low.find("checker") != std::string::npos || tex_low.find("brick") != std::string::npos)) {
+        p.spec_intensity = 0.18f;
+        p.spec_power = 24.0f;
+        p.fresnel_strength = 0.0f;
+        p.emissive_boost = emi_boost;
+        return p;
+    }
+
+    if (!geom.material.has_texture) {
+        p.spec_intensity = 0.36f;
+        p.spec_power = 38.0f;
+        p.fresnel_strength = 0.0f;
+        p.emissive_boost = emi_boost;
+        return p;
+    }
+
+    p.spec_intensity = 0.22f;
+    p.spec_power = 26.0f;
+    p.fresnel_strength = 0.0f;
+    p.emissive_boost = emi_boost;
+    return p;
+}
+
+std::vector<bool> find_duplicate_static_geom_indices(const hb::core::MeshWorld& world) {
+    std::vector<bool> is_dup(world.geoms.size(), false);
+    using SigKey = std::tuple<int, size_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                              int, int, int, int, std::string>;
+    std::set<SigKey> seen;
+
+    auto q_pos = [](float v) -> int64_t { return static_cast<int64_t>(std::llround(v * 2.0f)); };
+    auto q_col = [](float v) -> int { return static_cast<int>(std::lround(v * 20.0f)); };
+
+    for (size_t i = 0; i < world.geoms.size(); ++i) {
+        const auto& g = world.geoms[i];
+        if (g.indices.empty() || g.flags.is_hidden() || g.material.diffuse.a <= 0.01f) {
+            continue;
+        }
+        int bucket = 0;
+        if (g.flags.is_decal) {
+            bucket = 1;
+        } else if (g.flags.is_translucent || g.flags.is_alpha_test || g.material.diffuse.a < 0.99f) {
+            bucket = 2;
+        }
+
+        float min_x = std::numeric_limits<float>::infinity();
+        float min_y = std::numeric_limits<float>::infinity();
+        float min_z = std::numeric_limits<float>::infinity();
+        float max_x = -std::numeric_limits<float>::infinity();
+        float max_y = -std::numeric_limits<float>::infinity();
+        float max_z = -std::numeric_limits<float>::infinity();
+        bool has_vert = false;
+
+        for (uint32_t idx : g.indices) {
+            if (idx >= world.vertices.size()) {
+                continue;
+            }
+            const auto& v = world.vertices[idx];
+            min_x = std::min(min_x, v.x);
+            min_y = std::min(min_y, v.y);
+            min_z = std::min(min_z, v.z);
+            max_x = std::max(max_x, v.x);
+            max_y = std::max(max_y, v.y);
+            max_z = std::max(max_z, v.z);
+            has_vert = true;
+        }
+        if (!has_vert) {
+            continue;
+        }
+
+        const std::string tex_low =
+            g.material.has_texture ? to_lower(extract_basename(g.material.texture_filename)) : std::string{};
+        const SigKey key{
+            bucket,
+            g.indices.size(),
+            q_pos(min_x), q_pos(max_x),
+            q_pos(min_y), q_pos(max_y),
+            q_pos(min_z), q_pos(max_z),
+            q_col(g.material.diffuse.r), q_col(g.material.diffuse.g),
+            q_col(g.material.diffuse.b), q_col(g.material.diffuse.a),
+            tex_low,
+        };
+        if (!seen.insert(key).second) {
+            is_dup[i] = true;
+        }
+    }
+    return is_dup;
+}
+
+BallShadowParams compute_ball_shadow(
+    const hb::math::Vec3& ball_center,
+    const hb::math::Vec3& gravity_dir,
+    float ball_radius,
+    float ball_alpha,
+    bool is_shattered,
+    const hb::physics::CollisionWorld& collision_world,
+    const std::vector<hb::physics::DynamicColliderInstance>& dynamic_colliders) {
+    BallShadowParams sh;
+    if (is_shattered || ball_alpha <= 0.05f || ball_radius <= 1.0f) {
+        return sh;
+    }
+    const hb::math::Vec3 g_dir = gravity_dir.normalized({0.0f, -1.0f, 0.0f});
+    constexpr float kMaxShadowDist = 420.0f;
+    const auto hit = collision_world.raycast_with_dynamics(
+        ball_center, g_dir, kMaxShadowDist, dynamic_colliders, false);
+    if (!hit.has_value()) {
+        return sh;
+    }
+    const float air_height = std::max(0.0f, hit->distance - ball_radius);
+    const float t = std::clamp(air_height / 260.0f, 0.0f, 1.0f);
+    const float fade = (1.0f - t) * (1.0f - 0.55f * t);
+    if (t >= 1.0f || fade <= 0.02f) {
+        return sh;
+    }
+    sh.valid = true;
+    sh.position = hit->point;
+    sh.normal = hit->normal;
+    sh.radius = ball_radius * (1.28f + t * 0.62f);
+    sh.opacity = 0.78f * fade * ball_alpha;
+    sh.softness = t;
+    sh.air_height = air_height;
+    return sh;
 }
 
 }  // namespace hb::render

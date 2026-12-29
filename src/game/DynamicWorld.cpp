@@ -4214,6 +4214,28 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             continue;
         }
 
+        if (e.kind == DynamicEntityKind::NeonPlatform) {
+            hb::math::Vec3 render_pos = pos;
+            if (e.sub_state == 2 || render_pos.y <= e.aux_pos.y + 4.0f) {
+                render_pos.y += kNeonPlatformRenderBottomBias;
+            }
+            hb::math::Mat4 np_scale = hb::math::Mat4::identity();
+            const float r_scale = e.scale * kNeonPlatformRenderRadiusScale;
+            np_scale.at(0, 0) = r_scale;
+            np_scale.at(1, 1) = e.scale;
+            np_scale.at(2, 2) = r_scale;
+            out_items.push_back(DynamicRenderItem{
+                e.primary_asset,
+                hb::math::Mat4::translate(render_pos) * base_rotation_matrix(e.base_rot_rad) * np_scale,
+                1.0f,
+                false,
+                {1.0f, 1.0f, 1.0f},
+                false,
+                {},
+            });
+            continue;
+        }
+
         const hb::math::Mat4 anim_rot = hb::math::Mat4::from_quat(anim_rotation_quat(e, angle, angle2));
 
         // Micro-offset overlapping gears visually along local spin axis to prevent Z-fighting

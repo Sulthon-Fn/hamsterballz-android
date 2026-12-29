@@ -1,6 +1,8 @@
 #pragma once
 
 #include "core/MeshWorldLoader.hpp"
+#include "math/MathTypes.hpp"
+#include "physics/CollisionWorld.hpp"
 
 #include <cstdint>
 #include <string>
@@ -37,6 +39,33 @@ struct RaceTextureMapping {
     std::vector<std::string> unique_world_textures;
 };
 
+struct RaceLightingConfig {
+    hb::core::ColorRGB sky_ambient{0.46f, 0.48f, 0.54f};
+    hb::core::ColorRGB ground_ambient{0.30f, 0.30f, 0.34f};
+    bool enable_ball_spotlight = false;
+    float spotlight_radius = 0.0f;
+    hb::core::ColorRGB spotlight_color{1.0f, 0.96f, 0.78f};
+    float spotlight_intensity = 0.0f;
+    float neon_emissive_boost = 1.0f;
+};
+
+struct SurfaceMaterialParams {
+    float spec_intensity = 0.22f;
+    float spec_power = 26.0f;
+    float fresnel_strength = 0.0f;
+    float emissive_boost = 1.0f;
+};
+
+struct BallShadowParams {
+    bool valid = false;
+    hb::math::Vec3 position{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 normal{0.0f, 1.0f, 0.0f};
+    float radius = 26.0f;
+    float opacity = 0.0f;
+    float softness = 0.0f;
+    float air_height = 0.0f;
+};
+
 /** Resolves the authentic per-race backdrop/skybox & distance fog profile. */
 [[nodiscard]] RaceBackdropConfig resolve_race_backdrop(std::string_view level_stem,
                                                        hb::core::ColorRGB world_bg_color);
@@ -69,5 +98,31 @@ struct RaceTextureMapping {
  */
 [[nodiscard]] bool classify_decal_wrap_clamp(const hb::core::MeshWorld& world,
                                              const hb::core::MeshGeom& geom);
+
+/** Resolves hemisphere ambient, Neon dynamic ball spotlight, and emissive boost per race. */
+[[nodiscard]] RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
+                                                       const RaceBackdropConfig& backdrop,
+                                                       hb::core::ColorRGB world_ambient);
+
+/** Classifies Blinn-Phong specular, Fresnel rim, and emissive boost per MeshGeom surface. */
+[[nodiscard]] SurfaceMaterialParams classify_surface_material(const hb::core::MeshGeom& geom,
+                                                              bool is_neon_race);
+
+/** Flags exact coplanar duplicate static geoms so Z-fighting copies are skipped during rendering. */
+[[nodiscard]] std::vector<bool> find_duplicate_static_geom_indices(const hb::core::MeshWorld& world);
+
+/**
+ * Computes gravity-aligned dynamic ball contact/drop shadow parameters via downward raycast
+ * against static + dynamic collision geometry. Works on tilted ramps, shifted gravity (Race 9),
+ * shrunk mini balls, voids (valid=false), and shattered state (valid=false).
+ */
+[[nodiscard]] BallShadowParams compute_ball_shadow(
+    const hb::math::Vec3& ball_center,
+    const hb::math::Vec3& gravity_dir,
+    float ball_radius,
+    float ball_alpha,
+    bool is_shattered,
+    const hb::physics::CollisionWorld& collision_world,
+    const std::vector<hb::physics::DynamicColliderInstance>& dynamic_colliders);
 
 }  // namespace hb::render

@@ -812,29 +812,22 @@ int main(int argc, char** argv) {
     std::vector<hb::physics::DynamicColliderInstance> scratch_shadow_colliders;
     auto compute_ball_blob_shadow = [&](float interp_alpha) -> hb::render::BlobShadow {
         hb::render::BlobShadow sh;
-        if (ball.needs_respawn || ball.alpha <= 0.05f) {
-            return sh;
-        }
-        const hb::math::Vec3 center = ball.interpolated_position(interp_alpha);
-        const hb::math::Vec3 g_dir = ball.gravity_dir();
-        constexpr float kMaxShadowDist = 420.0f;
         scratch_shadow_colliders.clear();
         dynamic_world.collect_colliders(scratch_shadow_colliders);
-        const auto hit = collision_world.raycast_with_dynamics(
-            center, g_dir, kMaxShadowDist, scratch_shadow_colliders, false);
-        if (!hit.has_value()) {
-            return sh;
-        }
-        const float clearance = std::max(0.0f, hit->distance - ball.radius);
-        const float fade = 1.0f - std::clamp(clearance / 240.0f, 0.0f, 1.0f);
-        if (fade <= 0.02f) {
-            return sh;
-        }
-        sh.valid = true;
-        sh.position = hit->point;
-        sh.normal = hit->normal;
-        sh.radius = ball.radius * (1.48f + (1.0f - fade) * 0.45f);
-        sh.opacity = 0.74f * fade * ball.alpha;
+        const auto params = hb::render::compute_ball_shadow(
+            ball.interpolated_position(interp_alpha),
+            ball.gravity_dir(),
+            ball.radius,
+            ball.alpha,
+            ball.needs_respawn,
+            collision_world,
+            scratch_shadow_colliders);
+        sh.valid = params.valid;
+        sh.position = params.position;
+        sh.normal = params.normal;
+        sh.radius = params.radius;
+        sh.opacity = params.opacity;
+        sh.softness = params.softness;
         return sh;
     };
 
@@ -878,6 +871,8 @@ int main(int argc, char** argv) {
             cam_view.camera_pos = follow_cam.eye();
             cam_view.sky_yaw_rad = follow_cam.orbit_angle();
         }
+        cam_view.focus_pos = ball.interpolated_position(1.0f);
+        cam_view.focus_up = ball.up_dir();
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
@@ -1467,6 +1462,8 @@ int main(int argc, char** argv) {
             cam_view.camera_pos = follow_cam.eye();
             cam_view.sky_yaw_rad = follow_cam.orbit_angle();
         }
+        cam_view.focus_pos = ball.interpolated_position(interp);
+        cam_view.focus_up = ball.up_dir();
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();

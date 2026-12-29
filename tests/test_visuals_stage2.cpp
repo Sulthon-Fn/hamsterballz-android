@@ -1,0 +1,288 @@
+#include "core/MeshWorldLoader.hpp"
+#include "game/DynamicWorld.hpp"
+#include "physics/CollisionWorld.hpp"
+#include "render/ShaderSources.hpp"
+#include "render/VisualProfile.hpp"
+
+#include <cmath>
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void expect_true(bool cond, const std::string& msg) {
+    if (!cond) {
+        std::cerr << "[FAIL] " << msg << "\n";
+        ++g_failures;
+    }
+}
+
+void expect_near(float a, float b, float eps, const std::string& msg) {
+    if (std::fabs(a - b) > eps) {
+        std::cerr << "[FAIL] " << msg << " (got=" << a << ", expected=" << b << ")\n";
+        ++g_failures;
+    }
+}
+
+hb::physics::CollisionTriangle make_tri(hb::math::Vec3 a, hb::math::Vec3 b, hb::math::Vec3 c) {
+    hb::physics::CollisionTriangle t;
+    t.v0 = a;
+    t.v1 = b;
+    t.v2 = c;
+    return t;
+}
+
+void test_gles3_shader_validation() {
+    const std::pair<const char*, const char*> shaders[4] = {
+        {"kWorldVertexShaderSrc",   hb::render::shaders::kWorldVertexShaderSrc},
+        {"kWorldFragmentShaderSrc", hb::render::shaders::kWorldFragmentShaderSrc},
+        {"kSkyVertexShaderSrc",     hb::render::shaders::kSkyVertexShaderSrc},
+        {"kSkyFragmentShaderSrc",   hb::render::shaders::kSkyFragmentShaderSrc},
+    };
+    const char* forbidden_legacy[4] = {
+        "gl_FragColor",
+        "attribute ",
+        "varying ",
+        "texture2D(",
+    };
+    for (const auto& [name, src] : shaders) {
+        const std::string_view sv(src);
+        expect_true(sv.rfind("#version 300 es", 0) == 0, std::string(name) + " starts with #version 300 es");
+        expect_true(sv.find("precision highp float;") != std::string_view::npos,
+                    std::string(name) + " declares precision highp float;");
+        for (const char* bad : forbidden_legacy) {
+            expect_true(sv.find(bad) == std::string_view::npos,
+                        std::string(name) + " avoids legacy GLSL token: " + bad);
+        }
+    }
+
+    const std::string_view wf(hb::render::shaders::kWorldFragmentShaderSrc);
+    const char* required_uniforms[] = {
+        "uSkyAmbient",
+        "uGroundAmbient",
+        "uSurfaceParams",
+        "uPointLightPosRadius",
+        "uPointLightColor",
+        "uShadowSoftness",
+        "uFogColor",
+        "uFogStrength",
+    };
+    for (const char* u : required_uniforms) {
+        expect_true(wf.find(u) != std::string_view::npos,
+                    std::string("World fragment shader defines uniform ") + u);
+    }
+}
+
+void test_duplicate_static_geom_and_neon_clearance() {
+    // 1. Synthetic duplicate coplanar static geom pair
+    hb::core::MeshWorld mw;
+    mw.vertices = {
+        {0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f},
+        {10.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f},
+        {0.0f, 0.0f, 10.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f},
+    };
+    hb::core::MeshGeom g0;
+    g0.name = "T:NEONRING";
+    g0.flags.is_decal = true;
+    g0.material.diffuse = {1.0f, 0.96f, 0.0f, 1.0f};
+    g0.indices = {0, 1, 2};
+    hb::core::MeshGeom g1 = g0;
+    g1.name = "T:NEONRING01";
+    mw.geoms.push_back(g0);
+    mw.geoms.push_back(g1);
+
+    const auto dups = hb::render::find_duplicate_static_geom_indices(mw);
+    expect_true(dups.size() == 2, "Duplicate flag vector matches geom count");
+    expect_true(!dups[0], "First geom kept");
+    expect_true(dups[1], "Exact coplanar duplicate geom skipped");
+
+    // 2. NeonPlatform radial clearance & bottom Z-bias constants
+    expect_true(hb::game::DynamicWorld::kNeonPlatformRenderRadiusScale * 42.8f < 34.0f,
+                "NeonPlatform scaled radius clears 34.0 inner NeonToob ring");
+    expect_true(hb::game::DynamicWorld::kNeonPlatformRenderRadiusScale * 42.8f > 26.0f,
+                "NeonPlatform scaled radius remains larger than player ball radius");
+    expect_true(hb::game::DynamicWorld::kNeonPlatformRenderBottomBias >= 0.25f,
+                "NeonPlatform applies bottom Z-bias above static lower floor");
+
+    // 3. Synthetic NeonPlatform render transform check (scale & bottom Y bias)
+    hb::core::MeshWorld neon_mw;
+    neon_mw.ref_points.push_back({"NEONPLATFORM", {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, false, {}});
+    hb::game::DynamicWorld dw;
+    dw.build_from_meshworld(neon_mw, "LevelDark");
+    std::vector<hb::game::DynamicRenderItem> items;
+    dw.collect_render_items(1.0f, items);
+    expect_true(items.size() == 1, "Synthetic NeonPlatform emits 1 render item");
+    if (items.size() == 1) {
+        const auto& m = items[0].model_matrix;
+        const float sx = std::sqrt(m.at(0, 0) * m.at(0, 0) + m.at(0, 1) * m.at(0, 1) + m.at(0, 2) * m.at(0, 2));
+        const float sz = std::sqrt(m.at(2, 0) * m.at(2, 0) + m.at(2, 1) * m.at(2, 1) + m.at(2, 2) * m.at(2, 2));
+        expect_near(sx, hb::game::DynamicWorld::kNeonPlatformRenderRadiusScale, 1e-4f, "NeonPlatform X scale");
+        expect_near(sz, hb::game::DynamicWorld::kNeonPlatformRenderRadiusScale, 1e-4f, "NeonPlatform Z scale");
+        expect_near(m.at(3, 1), 0.0f, 1e-4f, "NeonPlatform top idle Y un-biased");
+    }
+
+    // 4. Real LevelDark.MESHWORLD duplicate guard check when local assets are present
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    const std::filesystem::path assets_dir(HAMSTERBALL_ASSETS_DIR);
+#else
+    const std::filesystem::path assets_dir("assets");
+#endif
+    const auto dark_path = assets_dir / "Levels" / "LevelDark.MESHWORLD";
+    if (std::filesystem::exists(dark_path)) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(dark_path.string());
+        expect_true(loaded.ok, "Loaded real LevelDark.MESHWORLD");
+        if (loaded.ok) {
+            const auto real_dups = hb::render::find_duplicate_static_geom_indices(loaded.world);
+            size_t dup_count = 0;
+            bool caught_neonring_dup = false;
+            for (size_t i = 0; i < real_dups.size(); ++i) {
+                if (real_dups[i]) {
+                    ++dup_count;
+                    if (loaded.world.geoms[i].name == "T:NEONRING01") {
+                        caught_neonring_dup = true;
+                    }
+                }
+            }
+            expect_true(dup_count >= 2, "LevelDark duplicate guard catches >=2 exact coplanar geoms");
+            expect_true(caught_neonring_dup, "LevelDark duplicate guard skips T:NEONRING01");
+        }
+    }
+}
+
+void test_ball_shadow_math() {
+    std::vector<hb::physics::DynamicColliderInstance> no_dyn;
+
+    // Flat floor at y = 0
+    hb::physics::CollisionWorld flat_cw;
+    flat_cw.build_from_triangles({
+        make_tri({-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, 500.0f}),
+        make_tri({-500.0f, 0.0f, -500.0f}, {500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, -500.0f}),
+    });
+
+    const auto sh_ground = hb::render::compute_ball_shadow(
+        {0.0f, 26.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 26.0f, 1.0f, false, flat_cw, no_dyn);
+    expect_true(sh_ground.valid, "Grounded ball shadow is valid");
+    expect_near(sh_ground.position.y, 0.0f, 0.05f, "Grounded shadow hits y=0");
+    expect_near(sh_ground.normal.y, 1.0f, 0.05f, "Grounded shadow normal points +Y");
+    expect_true(sh_ground.opacity > 0.70f, "Grounded shadow is dense/dark");
+    expect_true(sh_ground.softness < 0.05f, "Grounded shadow is tight/crisp");
+
+    // Airborne at air_height = 100
+    const auto sh_air = hb::render::compute_ball_shadow(
+        {0.0f, 126.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 26.0f, 1.0f, false, flat_cw, no_dyn);
+    expect_true(sh_air.valid, "Airborne ball shadow is valid");
+    expect_true(sh_air.opacity < sh_ground.opacity, "Airborne shadow fades compared to grounded");
+    expect_true(sh_air.radius > sh_ground.radius, "Airborne shadow widens compared to grounded");
+    expect_true(sh_air.softness > 0.30f, "Airborne shadow softens with height");
+
+    // Shrunk mini ball (Race 9 radius = 13.0)
+    const auto sh_mini = hb::render::compute_ball_shadow(
+        {0.0f, 13.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 13.0f, 1.0f, false, flat_cw, no_dyn);
+    expect_true(sh_mini.valid, "Mini ball shadow is valid");
+    expect_near(sh_mini.radius, sh_ground.radius * 0.5f, 0.25f, "Mini ball shadow scales proportionally");
+
+    // Void (outside floor bounds)
+    const auto sh_void = hb::render::compute_ball_shadow(
+        {2000.0f, 50.0f, 2000.0f}, {0.0f, -1.0f, 0.0f}, 26.0f, 1.0f, false, flat_cw, no_dyn);
+    expect_true(!sh_void.valid, "Shadow disappears over empty void");
+
+    // Shattered ball
+    const auto sh_dead = hb::render::compute_ball_shadow(
+        {0.0f, 26.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 26.0f, 1.0f, true, flat_cw, no_dyn);
+    expect_true(!sh_dead.valid, "Shadow disappears while ball is shattered");
+
+    // Tilted ramp
+    hb::physics::CollisionWorld ramp_cw;
+    ramp_cw.build_from_triangles({
+        make_tri({-200.0f, -100.0f, -200.0f}, {-200.0f, 100.0f, 200.0f}, {200.0f, 100.0f, 200.0f}),
+        make_tri({-200.0f, -100.0f, -200.0f}, {200.0f, 100.0f, 200.0f}, {200.0f, -100.0f, -200.0f}),
+    });
+    const auto sh_ramp = hb::render::compute_ball_shadow(
+        {0.0f, 40.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 26.0f, 1.0f, false, ramp_cw, no_dyn);
+    expect_true(sh_ramp.valid, "Ramp shadow is valid");
+    expect_near(sh_ramp.position.y, 0.0f, 0.2f, "Ramp shadow hits center plane y=0");
+    expect_true(std::fabs(sh_ramp.normal.z) > 0.35f, "Ramp shadow aligns to tilted normal");
+
+    // Shifted gravity (+X wall at x=100, Race 9 Odd Race style)
+    hb::physics::CollisionWorld wall_cw;
+    wall_cw.build_from_triangles({
+        make_tri({100.0f, -200.0f, -200.0f}, {100.0f, 200.0f, -200.0f}, {100.0f, 200.0f, 200.0f}),
+        make_tri({100.0f, -200.0f, -200.0f}, {100.0f, 200.0f, 200.0f}, {100.0f, -200.0f, 200.0f}),
+    });
+    const auto sh_grav = hb::render::compute_ball_shadow(
+        {74.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, 26.0f, 1.0f, false, wall_cw, no_dyn);
+    expect_true(sh_grav.valid, "Shifted-gravity shadow hits +X wall");
+    expect_near(sh_grav.position.x, 100.0f, 0.1f, "Shifted-gravity shadow x=100");
+    expect_near(sh_grav.normal.x, -1.0f, 0.05f, "Shifted-gravity shadow normal points -X");
+}
+
+void test_lighting_and_material_classification() {
+    const auto neon_bd = hb::render::resolve_race_backdrop("LevelDark", {0.0f, 0.0f, 0.0f});
+    const auto neon_lt = hb::render::resolve_race_lighting("LevelDark", neon_bd, {0.0f, 0.0f, 0.0f});
+    expect_true(neon_lt.enable_ball_spotlight, "Neon Race enables dynamic ball spotlight");
+    expect_true(neon_lt.spotlight_radius > 400.0f, "Neon spotlight radius > 400");
+    expect_true(neon_lt.spotlight_intensity > 1.0f, "Neon spotlight intensity > 1.0");
+    expect_true(neon_lt.neon_emissive_boost > 1.2f, "Neon emissive boost > 1.2");
+    expect_true(neon_lt.sky_ambient.r < 0.25f, "Neon keeps dark ambient for dramatic contrast");
+
+    const auto sky_bd = hb::render::resolve_race_backdrop("Level9", {0.93f, 0.98f, 1.0f});
+    const auto sky_lt = hb::render::resolve_race_lighting("Level9", sky_bd, {0.64f, 0.64f, 0.64f});
+    expect_true(!sky_lt.enable_ball_spotlight, "Sky Race disables Neon spotlight");
+    expect_true(sky_lt.sky_ambient.b >= sky_lt.ground_ambient.b, "Sky ambient brighter than ground ambient");
+
+    hb::core::MeshGeom glass_g;
+    glass_g.name = "N:GLASS";
+    glass_g.flags.is_alpha_test = true;
+    glass_g.material.has_reflection = true;
+    glass_g.material.diffuse = {0.4f, 0.75f, 1.0f, 0.5f};
+    const auto glass_p = hb::render::classify_surface_material(glass_g, false);
+    expect_true(glass_p.fresnel_strength > 0.4f, "Race 12 glass uses strong Fresnel");
+
+    hb::core::MeshGeom tube_g;
+    tube_g.name = "O:Tube01";
+    tube_g.flags.is_translucent = true;
+    tube_g.material.diffuse = {0.95f, 0.78f, 0.0f, 0.6f};
+    const auto tube_p = hb::render::classify_surface_material(tube_g, false);
+    expect_true(tube_p.fresnel_strength > 0.4f, "Race 10 yellow tube uses Fresnel sheen");
+
+    hb::core::MeshGeom chk_g;
+    chk_g.material.has_texture = true;
+    chk_g.material.texture_filename = "PinkChecker.bmp";
+    chk_g.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+    const auto chk_p = hb::render::classify_surface_material(chk_g, false);
+    expect_true(chk_p.spec_intensity < 0.25f, "Checker floor uses restrained semi-gloss specular");
+
+    hb::core::MeshGeom tar_g;
+    tar_g.material.has_texture = true;
+    tar_g.material.texture_filename = "Tar.png";
+    tar_g.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+    const auto tar_p = hb::render::classify_surface_material(tar_g, false);
+    expect_true(tar_p.spec_intensity > 0.45f, "Tar surface uses glossy specular highlight");
+
+    hb::core::MeshGeom neon_g;
+    neon_g.name = "T:NEONSTRIP";
+    neon_g.material.emissive = {1.0f, 0.92f, 0.0f, 1.0f};
+    const auto neon_p = hb::render::classify_surface_material(neon_g, true);
+    expect_true(neon_p.emissive_boost > 1.2f, "Neon emissive geom receives glow boost");
+}
+
+}  // namespace
+
+int main() {
+    test_gles3_shader_validation();
+    test_duplicate_static_geom_and_neon_clearance();
+    test_ball_shadow_math();
+    test_lighting_and_material_classification();
+
+    if (g_failures > 0) {
+        std::cerr << "[FAIL] " << g_failures << " visual Stage 2 test(s) failed.\n";
+        return 1;
+    }
+    std::cout << "[PASS] All Stage 2 visual unit tests passed.\n";
+    return 0;
+}

@@ -241,6 +241,8 @@ public:
     static constexpr float kNeonPlatformTopOffsetY = 9.5f;     // LevelDark-NeonPlatform.MESHWORLD top surface Y
     static constexpr float kNeonPlatformDefaultDrop = 380.0f;  // fallback drop when no static lower floor exists
     static constexpr float kNeonPlatformDescentSpeed = 3.6f;   // units/tick downward ride speed
+    static constexpr float kNeonPlatformRenderRadiusScale = 0.76f;  // 42.8*0.76=32.5 < 34.0 inner NeonToob ring radius
+    static constexpr float kNeonPlatformRenderBottomBias = 0.35f;   // prevents coplanar z-fighting on lower checker floor
     static constexpr float kBonkChaseSpeed = 2.6f;             // units/tick tracking speed along HAMMERAREA corridor
     static constexpr float kBonkReturnSpeed = 2.0f;            // units/tick return speed when player leaves corridor
     static constexpr float kBonkSlamChaseSpeed = 0.6f;         // slowed tracking during active slam telegraph/impact

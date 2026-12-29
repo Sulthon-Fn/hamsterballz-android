@@ -36,6 +36,8 @@ struct CameraView {
     hb::math::Mat4 view_proj = hb::math::Mat4::identity();
     hb::math::Vec3 camera_pos{0.0f, 0.0f, 0.0f};
     float sky_yaw_rad = 0.0f;
+    hb::math::Vec3 focus_pos{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 focus_up{0.0f, 1.0f, 0.0f};
 };
 
 struct GpuMeshSubObject {
@@ -78,6 +80,7 @@ struct BlobShadow {
     hb::math::Vec3 normal{0.0f, 1.0f, 0.0f};
     float radius = 26.0f;
     float opacity = 0.55f;
+    float softness = 0.0f;
 };
 
 /**
@@ -146,6 +149,7 @@ private:
         PassBucket bucket = PassBucket::Opaque;
         bool is_alpha_test = false;
         bool is_reflective_glass = false;
+        SurfaceMaterialParams surface_params{};
         uint8_t visual_group_id = 0;
     };
 
@@ -155,16 +159,20 @@ private:
         GLint uCameraPos = -1;
         GLint uLightDir = -1;
         GLint uLightColor = -1;
-        GLint uSceneAmbient = -1;
+        GLint uSkyAmbient = -1;
+        GLint uGroundAmbient = -1;
         GLint uMatAmbient = -1;
         GLint uMatDiffuse = -1;
         GLint uMatSpecular = -1;
         GLint uMatEmissive = -1;
         GLint uMatPower = -1;
+        GLint uSurfaceParams = -1;
+        GLint uPointLightPosRadius = -1;
+        GLint uPointLightColor = -1;
         GLint uHasTexture = -1;
         GLint uAlphaTest = -1;
         GLint uAlphaMult = -1;
-        GLint uGlassFresnel = -1;
+        GLint uShadowSoftness = -1;
         GLint uShaderMode = -1;
         GLint uWireColor = -1;
         GLint uFogColor = -1;
@@ -198,6 +206,7 @@ private:
     GLint sky_u_tex_ = -1;
     GLuint sky_texture_id_ = 0;
     RaceBackdropConfig backdrop_{};
+    RaceLightingConfig lighting_{};
 
     GLuint shadow_vao_ = 0;
     GLuint shadow_vbo_ = 0;

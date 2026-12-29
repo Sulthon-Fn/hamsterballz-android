@@ -1,4 +1,5 @@
 #include "render/SceneRenderer.hpp"
+#include "render/ShaderSources.hpp"
 #include "game/DynamicWorld.hpp"
 
 #include <SDL3/SDL_error.h>
@@ -17,227 +18,6 @@
 namespace hb::render {
 
 namespace {
-
-constexpr const char* kVertexShaderSrc = R"GLSL(#version 300 es
-precision highp float;
-
-layout(location = 0) in vec3 aPos;
-layout(location = 1) in vec3 aNormal;
-layout(location = 2) in vec2 aUV;
-
-uniform mat4 uViewProj;
-uniform mat4 uModel;
-uniform vec4 uWaveParams;
-
-out vec3 vWorldPos;
-out vec3 vNormal;
-out vec2 vUV;
-
-void main() {
-    vec3 localPos = aPos;
-    vec3 localNormal = aNormal;
-    if (uWaveParams.x > 0.0) {
-        float u = clamp((uWaveParams.z - localPos.z) * uWaveParams.w, 0.0, 1.0);
-        float env = sin(3.14159265 * u);
-        float arg = u * 12.56637061 - uWaveParams.y * 3.2;
-        localPos.y += uWaveParams.x * env * sin(arg);
-        float ddy_du = uWaveParams.x * (3.14159265 * cos(3.14159265 * u) * sin(arg) +
-                                        12.56637061 * env * cos(arg));
-        float ddy_dz = ddy_du * (-uWaveParams.w);
-        if (abs(localNormal.y) > 0.5) {
-            float sy = (localNormal.y >= 0.0) ? 1.0 : -1.0;
-            localNormal = normalize(vec3(0.0, sy, -sy * ddy_dz));
-        }
-    }
-    vec4 worldPos = uModel * vec4(localPos, 1.0);
-    vWorldPos = worldPos.xyz;
-    vNormal = mat3(uModel) * localNormal;
-    vUV = aUV;
-    gl_Position = uViewProj * worldPos;
-}
-)GLSL";
-
-constexpr const char* kFragmentShaderSrc = R"GLSL(#version 300 es
-precision highp float;
-
-in vec3 vWorldPos;
-in vec3 vNormal;
-in vec2 vUV;
-
-uniform vec3 uCameraPos;
-uniform vec3 uLightDir;
-uniform vec3 uLightColor;
-uniform vec3 uSceneAmbient;
-
-uniform vec4 uMatAmbient;
-uniform vec4 uMatDiffuse;
-uniform vec4 uMatSpecular;
-uniform vec4 uMatEmissive;
-uniform float uMatPower;
-uniform int uHasTexture;
-uniform int uAlphaTest;
-uniform float uAlphaMult;
-uniform float uGlassFresnel;
-uniform int uShaderMode;  // 0=TexturedLit, 1=Normals, 2=UVs, 3=SolidWire, 4=BlobShadow
-uniform vec4 uWireColor;
-uniform vec3 uFogColor;
-uniform float uFogStrength;
-uniform sampler2D uTex;
-
-out vec4 FragColor;
-
-void main() {
-    if (uShaderMode == 3) {
-        FragColor = uWireColor;
-        return;
-    }
-
-    if (uShaderMode == 4) {
-        float r2 = dot(vUV, vUV);
-        if (r2 >= 1.0) {
-            discard;
-        }
-        float r = sqrt(r2);
-        float core = exp(-r2 * 2.2) * (1.0 - r2);
-        float penumbra = smoothstep(1.0, 0.25, r);
-        float falloff = mix(core, penumbra, 0.45);
-        FragColor = vec4(0.02, 0.03, 0.05, clamp(falloff * uAlphaMult, 0.0, 0.82));
-        return;
-    }
-
-    float nLen2 = dot(vNormal, vNormal);
-    vec3 N = (nLen2 > 1e-8) ? (vNormal * inversesqrt(nLen2)) : vec3(0.0, 1.0, 0.0);
-    if (uShaderMode == 1) {
-        FragColor = vec4(N * 0.5 + 0.5, 1.0);
-        return;
-    }
-
-    if (uShaderMode == 2) {
-        vec2 uv = fract(vUV);
-        vec2 grid = floor(vUV * 4.0);
-        float chk = mod(grid.x + grid.y, 2.0);
-        vec3 col = mix(vec3(uv.x, uv.y, 0.25), vec3(uv.x, uv.y, 0.75), chk * 0.45);
-        FragColor = vec4(col, 1.0);
-        return;
-    }
-
-    vec4 texColor = (uHasTexture != 0) ? texture(uTex, vUV) : vec4(1.0);
-    float alpha = uMatDiffuse.a * texColor.a * uAlphaMult;
-    if (uAlphaTest != 0 && alpha < 0.05) {
-        discard;
-    }
-
-    vec3 L = normalize(uLightDir);
-    vec3 vRaw = uCameraPos - vWorldPos;
-    float vLen2 = dot(vRaw, vRaw);
-    vec3 V = (vLen2 > 1e-8) ? (vRaw * inversesqrt(vLen2)) : vec3(0.0, 1.0, 0.0);
-    vec3 hRaw = L + V;
-    float hLen2 = dot(hRaw, hRaw);
-    vec3 H = (hLen2 > 1e-8) ? (hRaw * inversesqrt(hLen2)) : N;
-    float ndotl = max(dot(N, L), 0.0);
-
-    // Subtle opposite rim/fill light so shadowed track faces keep clear 3D form.
-    vec3 fillDir = normalize(vec3(-L.x, 0.35, -L.z));
-    float fillTerm = 0.16 * max(dot(N, fillDir), 0.0);
-
-    // Hemisphere ambient blending skyward vs downward normals.
-    float hemiMix = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 baseAmb = max(uMatAmbient.rgb, vec3(0.30));
-    vec3 sceneAmb = max(uSceneAmbient, vec3(0.28));
-    vec3 hemiAmb = mix(sceneAmb * 0.74, sceneAmb * 1.15, hemiMix);
-
-    vec3 baseDiff = (length(uMatDiffuse.rgb) < 0.01) ? vec3(1.0) : uMatDiffuse.rgb;
-    vec3 ambientTerm = baseAmb * hemiAmb;
-    vec3 diffuseTerm = baseDiff * uLightColor * (ndotl + fillTerm);
-    vec3 lit = clamp(uMatEmissive.rgb + ambientTerm + diffuseTerm, 0.0, 1.0);
-    vec3 finalRgb = lit * texColor.rgb;
-
-    // Gentle Blinn-Phong specular highlight on non-glass opaque/actor surfaces.
-    if (uGlassFresnel <= 0.0) {
-        float specStrength = max(max(uMatSpecular.r, uMatSpecular.g), uMatSpecular.b);
-        if (specStrength > 0.02 && ndotl > 0.0) {
-            float specPow = max(uMatPower, 18.0);
-            float spec = pow(max(dot(N, H), 0.0), specPow) * 0.32;
-            finalRgb += uMatSpecular.rgb * uLightColor * spec;
-        }
-    }
-
-    if (uGlassFresnel > 0.0) {
-        float fresnel = pow(1.0 - max(abs(dot(N, V)), 0.0), 2.4);
-        float spec = pow(max(dot(N, H), 0.0), max(uMatPower, 28.0));
-        finalRgb += vec3(0.85, 0.94, 1.0) * (fresnel * 0.42 + spec * 0.65) * uGlassFresnel;
-        alpha = clamp(alpha + fresnel * 0.32 * uGlassFresnel + spec * 0.35 * uGlassFresnel, 0.0, 0.92);
-    }
-
-    // Gentle atmospheric distance fog blending toward horizon color.
-    float dist = length(uCameraPos - vWorldPos);
-    float fogFactor = smoothstep(2600.0, 9500.0, dist) * uFogStrength;
-    finalRgb = mix(finalRgb, uFogColor, fogFactor);
-
-    FragColor = vec4(clamp(finalRgb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
-}
-)GLSL";
-
-constexpr const char* kSkyVertexShaderSrc = R"GLSL(#version 300 es
-precision highp float;
-
-out vec2 vUV;
-
-void main() {
-    vec2 pos;
-    if (gl_VertexID == 0) {
-        pos = vec2(-1.0, -1.0);
-    } else if (gl_VertexID == 1) {
-        pos = vec2(3.0, -1.0);
-    } else {
-        pos = vec2(-1.0, 3.0);
-    }
-    vUV = pos * 0.5 + 0.5;
-    gl_Position = vec4(pos, 0.9999, 1.0);
-}
-)GLSL";
-
-constexpr const char* kSkyFragmentShaderSrc = R"GLSL(#version 300 es
-precision highp float;
-
-in vec2 vUV;
-uniform vec3 uSkyZenith;
-uniform vec3 uSkyHorizon;
-uniform vec3 uSkyNadir;
-uniform int uHasSkyTex;
-uniform float uCloudOpacity;
-uniform vec4 uSkyParams;  // x = aspect, y = yaw_rad, z = cloud_tile_scale, w = unused
-uniform sampler2D uSkyTex;
-out vec4 FragColor;
-
-void main() {
-    float h = clamp(vUV.y, 0.0, 1.0);
-    vec3 col;
-    if (h >= 0.46) {
-        float t = smoothstep(0.46, 1.0, h);
-        col = mix(uSkyHorizon, uSkyZenith, pow(t, 0.88));
-    } else {
-        float t = smoothstep(0.46, 0.0, h);
-        col = mix(uSkyHorizon, uSkyNadir, pow(t, 0.92));
-    }
-
-    if (uHasSkyTex != 0 && uCloudOpacity > 0.001) {
-        float skyV = clamp(1.0 - h, 0.0, 1.0);
-        float skyU = vUV.x * max(uSkyParams.x, 0.5) * uSkyParams.z + uSkyParams.y * 0.14;
-        vec3 cloudCol = texture(uSkyTex, vec2(skyU, skyV)).rgb;
-        float nadirFade = smoothstep(0.08, 0.34, h);
-        col = mix(col, cloudCol, uCloudOpacity * nadirFade);
-    }
-
-    float maxCol = max(max(col.r, col.g), col.b);
-    if (maxCol > 1e-4) {
-        // Subtle 1/255 screen-space dither eliminates 8-bit sky gradient banding.
-        float dither = (fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453) - 0.5) / 255.0;
-        col = clamp(col + dither, 0.0, 1.0);
-    }
-    FragColor = vec4(col, 1.0);
-}
-)GLSL";
 
 GLuint compile_shader(const GlApi& gl, GLenum type, const char* src, std::string& error_out) {
     const GLuint shader = gl.CreateShader(type);
@@ -329,11 +109,11 @@ void SceneRenderer::shutdown() {
 }
 
 bool SceneRenderer::compile_program(std::string& error_out) {
-    const GLuint vs = compile_shader(gl_, GL_VERTEX_SHADER, kVertexShaderSrc, error_out);
+    const GLuint vs = compile_shader(gl_, GL_VERTEX_SHADER, shaders::kWorldVertexShaderSrc, error_out);
     if (vs == 0) {
         return false;
     }
-    const GLuint fs = compile_shader(gl_, GL_FRAGMENT_SHADER, kFragmentShaderSrc, error_out);
+    const GLuint fs = compile_shader(gl_, GL_FRAGMENT_SHADER, shaders::kWorldFragmentShaderSrc, error_out);
     if (fs == 0) {
         gl_.DeleteShader(vs);
         return false;
@@ -364,16 +144,20 @@ bool SceneRenderer::compile_program(std::string& error_out) {
     uniforms_.uCameraPos = gl_.GetUniformLocation(program_, "uCameraPos");
     uniforms_.uLightDir = gl_.GetUniformLocation(program_, "uLightDir");
     uniforms_.uLightColor = gl_.GetUniformLocation(program_, "uLightColor");
-    uniforms_.uSceneAmbient = gl_.GetUniformLocation(program_, "uSceneAmbient");
+    uniforms_.uSkyAmbient = gl_.GetUniformLocation(program_, "uSkyAmbient");
+    uniforms_.uGroundAmbient = gl_.GetUniformLocation(program_, "uGroundAmbient");
     uniforms_.uMatAmbient = gl_.GetUniformLocation(program_, "uMatAmbient");
     uniforms_.uMatDiffuse = gl_.GetUniformLocation(program_, "uMatDiffuse");
     uniforms_.uMatSpecular = gl_.GetUniformLocation(program_, "uMatSpecular");
     uniforms_.uMatEmissive = gl_.GetUniformLocation(program_, "uMatEmissive");
     uniforms_.uMatPower = gl_.GetUniformLocation(program_, "uMatPower");
+    uniforms_.uSurfaceParams = gl_.GetUniformLocation(program_, "uSurfaceParams");
+    uniforms_.uPointLightPosRadius = gl_.GetUniformLocation(program_, "uPointLightPosRadius");
+    uniforms_.uPointLightColor = gl_.GetUniformLocation(program_, "uPointLightColor");
     uniforms_.uHasTexture = gl_.GetUniformLocation(program_, "uHasTexture");
     uniforms_.uAlphaTest = gl_.GetUniformLocation(program_, "uAlphaTest");
     uniforms_.uAlphaMult = gl_.GetUniformLocation(program_, "uAlphaMult");
-    uniforms_.uGlassFresnel = gl_.GetUniformLocation(program_, "uGlassFresnel");
+    uniforms_.uShadowSoftness = gl_.GetUniformLocation(program_, "uShadowSoftness");
     uniforms_.uShaderMode = gl_.GetUniformLocation(program_, "uShaderMode");
     uniforms_.uWireColor = gl_.GetUniformLocation(program_, "uWireColor");
     uniforms_.uFogColor = gl_.GetUniformLocation(program_, "uFogColor");
@@ -384,11 +168,11 @@ bool SceneRenderer::compile_program(std::string& error_out) {
 }
 
 bool SceneRenderer::compile_sky_program(std::string& error_out) {
-    const GLuint vs = compile_shader(gl_, GL_VERTEX_SHADER, kSkyVertexShaderSrc, error_out);
+    const GLuint vs = compile_shader(gl_, GL_VERTEX_SHADER, shaders::kSkyVertexShaderSrc, error_out);
     if (vs == 0) {
         return false;
     }
-    const GLuint fs = compile_shader(gl_, GL_FRAGMENT_SHADER, kSkyFragmentShaderSrc, error_out);
+    const GLuint fs = compile_shader(gl_, GL_FRAGMENT_SHADER, shaders::kSkyFragmentShaderSrc, error_out);
     if (fs == 0) {
         gl_.DeleteShader(vs);
         return false;
@@ -512,7 +296,7 @@ void SceneRenderer::draw_blob_shadow(const BlobShadow& shadow) const {
     const hb::math::Vec3 light_proj = (anti_light - up * anti_light.dot(up));
     const hb::math::Vec3 shadow_shift =
         (light_proj.length_sq() > 1e-4f) ? (light_proj.normalized() * 4.5f) : hb::math::Vec3{};
-    const hb::math::Vec3 pos = shadow.position + shadow_shift + up * 0.65f;
+    const hb::math::Vec3 pos = shadow.position + shadow_shift + up * 0.75f;
 
     hb::math::Mat4 model = hb::math::Mat4::identity();
     model.at(0, 0) = tangent.x * shadow.radius;
@@ -533,12 +317,13 @@ void SceneRenderer::draw_blob_shadow(const BlobShadow& shadow) const {
     gl_.BlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     gl_.DepthMask(GL_FALSE);
     gl_.Enable(GL_POLYGON_OFFSET_FILL);
-    gl_.PolygonOffset(-3.0f, -3.0f);
+    gl_.PolygonOffset(-2.5f, -2.5f);
 
     gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, model.m.data());
     gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
     gl_.Uniform1i(uniforms_.uShaderMode, 4);
     gl_.Uniform1f(uniforms_.uAlphaMult, shadow.opacity);
+    gl_.Uniform1f(uniforms_.uShadowSoftness, shadow.softness);
 
     gl_.BindVertexArray(shadow_vao_);
     gl_.DrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, nullptr);
@@ -583,6 +368,7 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
     background_color_ = world.background_color;
     ambient_color_ = world.ambient_color;
     backdrop_ = resolve_race_backdrop(level_stem, world.background_color);
+    lighting_ = resolve_race_lighting(level_stem, backdrop_, world.ambient_color);
     sky_texture_id_ = (!backdrop_.sky_texture.empty())
                           ? textures_.get_or_load(backdrop_.sky_texture, TextureUsage::BackdropSky)
                           : 0;
@@ -620,9 +406,16 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
     gl_.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
                             reinterpret_cast<const void*>(offsetof(hb::core::MeshVertex, u)));
 
+    const std::vector<bool> dup_flags = find_duplicate_static_geom_indices(world);
+    size_t skipped_dups = 0;
     batches_.reserve(world.geoms.size());
-    for (const auto& geom : world.geoms) {
+    for (size_t geom_idx = 0; geom_idx < world.geoms.size(); ++geom_idx) {
+        const auto& geom = world.geoms[geom_idx];
         if (geom.indices.empty()) {
+            continue;
+        }
+        if (geom_idx < dup_flags.size() && dup_flags[geom_idx]) {
+            ++skipped_dups;
             continue;
         }
         PassBucket bucket = PassBucket::Opaque;
@@ -677,6 +470,9 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
             group_tris[0] = geom.indices;
         }
 
+        const SurfaceMaterialParams surf_params =
+            classify_surface_material(geom, lighting_.enable_ball_spotlight);
+
         for (size_t gid = 0; gid < group_tris.size(); ++gid) {
             const auto& tri_indices = group_tris[gid];
             if (tri_indices.empty()) {
@@ -686,6 +482,7 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
             batch.material = geom.material;
             batch.is_alpha_test = geom.flags.is_alpha_test;
             batch.is_reflective_glass = is_reflective_glass;
+            batch.surface_params = surf_params;
             batch.bucket = bucket;
             batch.texture_id = tex_id;
             batch.visual_group_id = static_cast<uint8_t>(gid);
@@ -726,6 +523,10 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
     gl_.BindVertexArray(0);
     gl_.BindBuffer(GL_ARRAY_BUFFER, 0);
     gl_.BindBuffer(GL_ELEMENT_ARRAY_BUFFER, 0);
+    if (skipped_dups > 0) {
+        SDL_Log("[SceneRenderer] Skipped %llu duplicate coplanar static geom(s) (Z-fighting guard)",
+                static_cast<unsigned long long>(skipped_dups));
+    }
     return true;
 }
 
@@ -904,7 +705,12 @@ void SceneRenderer::draw_world_batch(const DrawBatch& batch, int shader_mode) co
     gl_.Uniform1i(uniforms_.uHasTexture, m.has_texture ? 1 : 0);
     gl_.Uniform1i(uniforms_.uAlphaTest, batch.is_alpha_test ? 1 : 0);
     gl_.Uniform1f(uniforms_.uAlphaMult, 1.0f);
-    gl_.Uniform1f(uniforms_.uGlassFresnel, batch.is_reflective_glass ? 0.55f : 0.0f);
+    gl_.Uniform4f(uniforms_.uSurfaceParams,
+                  batch.surface_params.spec_intensity,
+                  batch.surface_params.spec_power,
+                  batch.surface_params.fresnel_strength,
+                  batch.surface_params.emissive_boost);
+    gl_.Uniform1f(uniforms_.uShadowSoftness, 0.0f);
     gl_.Uniform1i(uniforms_.uShaderMode, shader_mode);
 
     gl_.ActiveTexture(GL_TEXTURE0);
@@ -939,7 +745,7 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
                   inst.wave_params[0], inst.wave_params[1],
                   inst.wave_params[2], inst.wave_params[3]);
     gl_.Uniform1f(uniforms_.uAlphaMult, inst.alpha_multiplier);
-    gl_.Uniform1f(uniforms_.uGlassFresnel, inst.translucent_glass ? 1.0f : 0.0f);
+    gl_.Uniform1f(uniforms_.uShadowSoftness, 0.0f);
     gl_.Uniform1i(uniforms_.uAlphaTest, 0);
     gl_.Uniform1i(uniforms_.uShaderMode, shader_mode);
 
@@ -967,6 +773,18 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
         gl_.Uniform4f(uniforms_.uMatSpecular, m.specular.r, m.specular.g, m.specular.b, m.specular.a);
         gl_.Uniform4f(uniforms_.uMatEmissive, m.emissive.r, m.emissive.g, m.emissive.b, m.emissive.a);
         gl_.Uniform1f(uniforms_.uMatPower, m.power);
+        if (inst.translucent_glass) {
+            gl_.Uniform4f(uniforms_.uSurfaceParams, 0.78f, 64.0f, 1.0f, 1.0f);
+        } else {
+            const float max_emi = std::max({m.emissive.r, m.emissive.g, m.emissive.b});
+            if (lighting_.enable_ball_spotlight && max_emi > 0.05f) {
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.38f, 36.0f, 0.0f, lighting_.neon_emissive_boost);
+            } else if (m.has_texture) {
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.22f, 26.0f, 0.0f, 1.0f);
+            } else {
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.42f, 40.0f, 0.0f, 1.0f);
+            }
+        }
         gl_.Uniform1i(uniforms_.uHasTexture, m.has_texture ? 1 : 0);
 
         gl_.ActiveTexture(GL_TEXTURE0);
@@ -1031,7 +849,23 @@ void SceneRenderer::render(const CameraView& camera,
     gl_.Uniform3f(uniforms_.uCameraPos, camera.camera_pos.x, camera.camera_pos.y, camera.camera_pos.z);
     gl_.Uniform3f(uniforms_.uLightDir, light_dir_.x, light_dir_.y, light_dir_.z);
     gl_.Uniform3f(uniforms_.uLightColor, light_color_.r, light_color_.g, light_color_.b);
-    gl_.Uniform3f(uniforms_.uSceneAmbient, ambient_color_.r, ambient_color_.g, ambient_color_.b);
+    gl_.Uniform3f(uniforms_.uSkyAmbient,
+                  lighting_.sky_ambient.r, lighting_.sky_ambient.g, lighting_.sky_ambient.b);
+    gl_.Uniform3f(uniforms_.uGroundAmbient,
+                  lighting_.ground_ambient.r, lighting_.ground_ambient.g, lighting_.ground_ambient.b);
+    if (lighting_.enable_ball_spotlight && lighting_.spotlight_radius > 1.0f) {
+        const hb::math::Vec3 spot_pos = camera.focus_pos + camera.focus_up * 42.0f;
+        gl_.Uniform4f(uniforms_.uPointLightPosRadius,
+                      spot_pos.x, spot_pos.y, spot_pos.z, lighting_.spotlight_radius);
+        gl_.Uniform4f(uniforms_.uPointLightColor,
+                      lighting_.spotlight_color.r,
+                      lighting_.spotlight_color.g,
+                      lighting_.spotlight_color.b,
+                      lighting_.spotlight_intensity);
+    } else {
+        gl_.Uniform4f(uniforms_.uPointLightPosRadius, 0.0f, 0.0f, 0.0f, 0.0f);
+        gl_.Uniform4f(uniforms_.uPointLightColor, 0.0f, 0.0f, 0.0f, 0.0f);
+    }
     gl_.Uniform3f(uniforms_.uFogColor,
                   backdrop_.fog_color.r, backdrop_.fog_color.g, backdrop_.fog_color.b);
     gl_.Uniform1f(uniforms_.uFogStrength, backdrop_.fog_strength);
