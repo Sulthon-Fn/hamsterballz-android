@@ -9,14 +9,17 @@ precision highp float;
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
+layout(location = 3) in float aVertexAO;
 
 uniform mat4 uViewProj;
 uniform mat4 uModel;
 uniform vec4 uWaveParams;
+uniform int uUseVertexAO;
 
 out vec3 vWorldPos;
 out vec3 vNormal;
 out vec2 vUV;
+out float vVertexAO;
 
 void main() {
     vec3 localPos = aPos;
@@ -38,17 +41,18 @@ void main() {
     vWorldPos = worldPos.xyz;
     vNormal = mat3(uModel) * localNormal;
     vUV = aUV;
+    vVertexAO = (uUseVertexAO != 0) ? clamp(aVertexAO, 0.75, 1.0) : 1.0;
     gl_Position = uViewProj * worldPos;
 }
 )GLSL";
 
 /**
- * OpenGL ES 3.0 arcade lighting fragment shader:
- * - Sky/ground hemisphere ambient + directional key light + subtle rim/fill light
- * - Per-material Blinn-Phong specular & Fresnel glass/tube sheen
- * - Optional dynamic radial spotlight around the hamster ball (Race 7 Neon)
- * - Soft contact/airborne drop shadow mode (uShaderMode == 4)
- * - Smooth atmospheric distance fog & C1 highlight roll-off above 0.90
+ * OpenGL ES 3.0 lightweight single-pass Pseudo-GI lighting shader:
+ * - sRGB -> Linear albedo lighting + Khronos Neutral soft highlight roll-off -> sRGB
+ * - Backdrop-driven sky/ground hemisphere bounce modulated by load-time vertex AO
+ * - Per-race calibrated LightingProfile (exposure, key, ambient, contrast, specular)
+ * - Soft wrap diffuse + 90-degree dFdx/dFdy micro-bevel softening
+ * - Dynamic ball spotlight for Race 7 Neon Dark & Fresnel glass/tube sheen
  */
 inline constexpr const char* kWorldFragmentShaderSrc = R"GLSL(#version 300 es
 precision highp float;
@@ -56,12 +60,15 @@ precision highp float;
 in vec3 vWorldPos;
 in vec3 vNormal;
 in vec2 vUV;
+in float vVertexAO;
 
 uniform vec3 uCameraPos;
 uniform vec3 uLightDir;
 uniform vec3 uLightColor;
-uniform vec3 uSkyAmbient;
-uniform vec3 uGroundAmbient;
+uniform vec3 uSkyBounceColor;
+uniform vec3 uGroundBounceColor;
+uniform vec4 uLightProfile;         // x=exposure, y=key_intensity, z=ambient_intensity, w=contrast_bias
+uniform float uSpecScale;
 
 uniform vec4 uMatAmbient;
 uniform vec4 uMatDiffuse;
@@ -83,6 +90,37 @@ uniform float uFogStrength;
 uniform sampler2D uTex;
 
 out vec4 FragColor;
+
+vec3 srgbToLinear(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(2.2));
+}
+
+vec3 linearToSrgb(vec3 c) {
+    return pow(max(c, vec3(0.0)), vec3(1.0 / 2.2));
+}
+
+// Soft Khronos PBR Neutral-style tone mapping (preserves arcade saturation & prevents white blowout).
+vec3 softToneMap(vec3 color) {
+    vec3 x = max(color, vec3(0.0));
+    float startCompression = 0.78;
+    float desaturation = 0.08;
+
+    float xMin = min(x.r, min(x.g, x.b));
+    float offset = (xMin < 0.08) ? (xMin - 6.25 * xMin * xMin) : 0.04;
+    x = max(x - offset, vec3(0.0));
+
+    float peak = max(x.r, max(x.g, x.b));
+    if (peak < startCompression) {
+        return x;
+    }
+
+    float d = 1.0 - startCompression;
+    float newPeak = 1.0 - (d * d) / (peak + d - startCompression);
+    x *= newPeak / max(peak, 1e-5);
+
+    float g = 1.0 - 1.0 / (desaturation * (peak - newPeak) + 1.0);
+    return mix(x, vec3(newPeak), g);
+}
 
 void main() {
     if (uShaderMode == 3) {
@@ -122,11 +160,14 @@ void main() {
     }
 
     vec4 texColor = (uHasTexture != 0) ? texture(uTex, vUV) : vec4(1.0);
+    vec3 baseDiff = (length(uMatDiffuse.rgb) < 0.01) ? vec3(1.0) : uMatDiffuse.rgb;
     float alpha = uMatDiffuse.a * texColor.a * uAlphaMult;
     if (uAlphaTest != 0 && alpha < 0.05) {
         discard;
     }
 
+    vec3 albedoLin = srgbToLinear(clamp(texColor.rgb * baseDiff, 0.0, 1.0));
+    vec3 lightLin = srgbToLinear(uLightColor);
     vec3 L = normalize(uLightDir);
     vec3 vRaw = uCameraPos - vWorldPos;
     float vLen2 = dot(vRaw, vRaw);
@@ -136,51 +177,51 @@ void main() {
     vec3 H = (hLen2 > 1e-8) ? (hRaw * inversesqrt(hLen2)) : N;
     float ndotl = max(dot(N, L), 0.0);
 
-    // Opposite rim-fill keeps shadowed faces legible without washing out side contrast.
-    vec3 fillDir = normalize(vec3(-L.x, 0.35, -L.z));
-    float fillTerm = 0.13 * max(dot(N, fillDir), 0.0);
-
-    // Sky/ground hemisphere ambient with stronger top-vs-side face separation (dark on Race 7 Neon).
+    // Backdrop-driven hemisphere bounce in linear space, modulated ONLY by load-time vertex AO.
     float hemiMix = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
     float sideMask = 1.0 - abs(N.y);
-    float sideAmbScale = mix(1.0, 0.80 + 0.14 * ndotl, sideMask);
-    vec3 hemiAmb = mix(uGroundAmbient, uSkyAmbient, hemiMix) * sideAmbScale;
-    vec3 baseAmb = max(uMatAmbient.rgb, vec3(0.30));
-    vec3 baseDiff = (length(uMatDiffuse.rgb) < 0.01) ? vec3(1.0) : uMatDiffuse.rgb;
+    float sideBounceScale = mix(1.0, 0.82 + 0.12 * ndotl, sideMask);
+    float matAmbLin = srgbToLinear(vec3(max(max(uMatAmbient.r, uMatAmbient.g), max(uMatAmbient.b, 0.40)))).x;
+    vec3 hemiBounceLin = mix(srgbToLinear(uGroundBounceColor), srgbToLinear(uSkyBounceColor), hemiMix);
+    vec3 ambientLin = hemiBounceLin * (sideBounceScale * uLightProfile.z * (0.45 + 0.55 * matAmbLin) * vVertexAO);
 
-    vec3 diffuseAccum = baseDiff * uLightColor * (ndotl + fillTerm);
-    vec3 specAccum = vec3(0.0);
+    // Single key directional light with soft wrap-diffuse + gentle opposite fill.
+    float wrapNdotL = max((dot(N, L) + 0.16) / 1.16, 0.0);
+    float keyDiff = mix(ndotl, wrapNdotL, 0.20);
+    vec3 fillDir = normalize(vec3(-L.x, 0.35, -L.z));
+    float fillTerm = 0.10 * max(dot(N, fillDir), 0.0);
+    vec3 directLin = lightLin * (uLightProfile.y * (keyDiff + fillTerm));
 
     float specIntensity = uSurfaceParams.x;
     float specPower = max(uSurfaceParams.y, max(uMatPower, 18.0));
     float fresnelStrength = uSurfaceParams.z;
     float emissiveBoost = uSurfaceParams.w;
+    vec3 specLin = vec3(0.0);
 
-    // Subtle wrap-diffuse + vertical gradient + satin sheen on plain untextured walls/pillars.
+    // Gentle vertical gradient & satin sheen on plain untextured walls/pillars.
     if (uHasTexture == 0 && fresnelStrength <= 0.0) {
-        float wrapNdotL = max((dot(N, L) + 0.22) / 1.22, 0.0);
-        float plainGrad = mix(0.92, 1.04, hemiMix);
-        diffuseAccum = diffuseAccum * plainGrad + baseDiff * uLightColor * (0.14 * wrapNdotL);
+        directLin *= mix(0.93, 1.03, hemiMix);
         if (ndotl > 0.0 && specIntensity <= 0.005) {
-            float satin = pow(max(dot(N, H), 0.0), 28.0) * 0.09 * ndotl;
-            specAccum += uLightColor * satin;
+            float satin = pow(max(dot(N, H), 0.0), 28.0) * 0.06 * ndotl * uSpecScale;
+            specLin += lightLin * (uLightProfile.y * satin);
         }
     }
 
-    // Non-glass specular: material-driven boost (e.g. Tar) or authored material specular (6f702e5).
+    // Material-driven specular (Tar glossy sheen or authored .MESH specular).
     if (fresnelStrength <= 0.0 && ndotl > 0.0) {
         float matSpecPeak = max(max(uMatSpecular.r, uMatSpecular.g), uMatSpecular.b);
         if (specIntensity > 0.005) {
-            vec3 specTint = (matSpecPeak > 0.05) ? uMatSpecular.rgb : vec3(1.0);
-            float spec = pow(max(dot(N, H), 0.0), specPower) * specIntensity;
-            specAccum += specTint * uLightColor * spec;
+            vec3 specTint = (matSpecPeak > 0.05) ? srgbToLinear(uMatSpecular.rgb) : vec3(1.0);
+            float spec = pow(max(dot(N, H), 0.0), specPower) * specIntensity * uSpecScale;
+            specLin += specTint * lightLin * (uLightProfile.y * spec);
         } else if (matSpecPeak > 0.02) {
-            float spec = pow(max(dot(N, H), 0.0), max(uMatPower, 18.0)) * 0.32;
-            specAccum += uMatSpecular.rgb * uLightColor * spec;
+            float spec = pow(max(dot(N, H), 0.0), max(uMatPower, 18.0)) * 0.22 * uSpecScale;
+            specLin += srgbToLinear(uMatSpecular.rgb) * lightLin * (uLightProfile.y * spec);
         }
     }
 
-    // Dynamic radial spotlight centered on the hamster ball (Race 7 Neon).
+    // Dynamic radial spotlight centered on the hamster ball (Race 7 Neon Dark — unaffected by AO).
+    vec3 spotLin = vec3(0.0);
     if (uPointLightPosRadius.w > 1.0 && uPointLightColor.a > 0.001) {
         vec3 pVec = uPointLightPosRadius.xyz - vWorldPos;
         float pDist = length(pVec);
@@ -189,46 +230,48 @@ void main() {
         if (att > 0.001) {
             vec3 pL = pVec / max(pDist, 1e-4);
             float pNdotL = 0.45 + 0.55 * max(dot(N, pL), 0.0);
-            vec3 pLight = uPointLightColor.rgb * (uPointLightColor.a * att);
-            diffuseAccum += baseDiff * pLight * pNdotL;
+            vec3 pLight = srgbToLinear(uPointLightColor.rgb) * (uPointLightColor.a * att);
+            spotLin += pLight * pNdotL;
             if (specIntensity > 0.005) {
                 vec3 pH = normalize(pL + V);
-                specAccum += pLight * pow(max(dot(N, pH), 0.0), specPower) * (specIntensity * 0.65);
+                specLin += pLight * pow(max(dot(N, pH), 0.0), specPower) * (specIntensity * 0.55 * uSpecScale);
             }
         }
     }
 
-    vec3 emissiveTerm = uMatEmissive.rgb * emissiveBoost;
-    vec3 ambientTerm = baseAmb * hemiAmb;
-    vec3 lit = clamp(emissiveTerm + ambientTerm + diffuseAccum, 0.0, 1.0);
-
-    // Subtle micro-bevel softening along 90-degree face transitions
+    // Subtle micro-bevel catch along 90-degree face transitions.
     float nGrad = length(dFdx(N)) + length(dFdy(N));
     float bevelEdge = smoothstep(0.18, 0.78, nGrad);
-    float keyStrength = clamp(dot(uLightColor, vec3(0.3333)), 0.0, 1.0);
-    float edgeCatch = bevelEdge * (0.25 + 0.75 * ndotl) * keyStrength;
-    lit = clamp(lit + vec3(0.055 * edgeCatch), 0.0, 1.0);
+    float edgeCatch = bevelEdge * (0.25 + 0.75 * ndotl) * uLightProfile.y;
+    directLin += lightLin * (0.045 * edgeCatch);
 
-    vec3 finalRgb = lit * texColor.rgb + specAccum;
+    // Emissive contribution is never dimmed by AO and respects texture albedo/alpha.
+    vec3 emissiveLin = srgbToLinear(uMatEmissive.rgb) * emissiveBoost;
 
+    vec3 litLin = (albedoLin * (ambientLin + directLin + spotLin + emissiveLin) + specLin) * uLightProfile.x;
+
+    // Fresnel glass & tube sheen in linear space.
     if (fresnelStrength > 0.0) {
         float fresnel = pow(1.0 - max(abs(dot(N, V)), 0.0), 2.5);
         float spec = pow(max(dot(N, H), 0.0), max(specPower, 42.0));
-        vec3 rimTint = mix(vec3(0.88, 0.95, 1.0), baseDiff + vec3(0.25), 0.35);
-        finalRgb += rimTint * (fresnel * 0.46 + spec * max(specIntensity, 0.55)) * fresnelStrength;
+        vec3 rimTint = mix(vec3(0.75, 0.89, 1.0), srgbToLinear(baseDiff) + vec3(0.12), 0.35);
+        litLin += rimTint * (fresnel * 0.38 + spec * max(specIntensity, 0.50)) * fresnelStrength * uSpecScale;
         alpha = clamp(alpha + fresnel * 0.32 * fresnelStrength + spec * 0.28 * fresnelStrength, 0.0, 0.94);
     }
 
-    // Gentle dark-preserving arcade vibrance & micro-contrast (keeps Race 7 Neon shadows deep).
-    float luma = dot(finalRgb, vec3(0.299, 0.587, 0.114));
-    float vibranceMask = smoothstep(0.05, 0.20, luma);
-    finalRgb = mix(vec3(luma), finalRgb, 1.0 + 0.11 * vibranceMask);
-    finalRgb = mix(finalRgb, finalRgb * finalRgb * (3.0 - 2.0 * finalRgb), 0.10 * vibranceMask);
-
-    // Gentle atmospheric distance fog blending toward race horizon color.
+    // Soft neutral tone map in linear space + linear atmospheric distance fog.
+    vec3 mappedLin = softToneMap(litLin);
     float dist = length(uCameraPos - vWorldPos);
     float fogFactor = smoothstep(2600.0, 9500.0, dist) * uFogStrength;
-    finalRgb = mix(finalRgb, uFogColor, fogFactor);
+    mappedLin = mix(mappedLin, srgbToLinear(uFogColor), fogFactor);
+
+    vec3 finalRgb = linearToSrgb(mappedLin);
+
+    // Gentle dark-preserving contrast bias (keeps Race 7 Neon shadows deep).
+    float luma = dot(finalRgb, vec3(0.299, 0.587, 0.114));
+    float cMask = smoothstep(0.05, 0.22, luma);
+    float cBias = uLightProfile.w * cMask;
+    finalRgb = mix(finalRgb, finalRgb * finalRgb * (3.0 - 2.0 * finalRgb), cBias);
 
     FragColor = vec4(clamp(finalRgb, 0.0, 1.0), clamp(alpha, 0.0, 1.0));
 }

@@ -303,42 +303,120 @@ bool classify_decal_wrap_clamp(const hb::core::MeshWorld& world,
     return true;
 }
 
-RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
-                                         const RaceBackdropConfig& /*backdrop*/,
-                                         hb::core::ColorRGB world_ambient) {
+LightingProfile resolve_lighting_profile(std::string_view level_stem) {
     const std::string stem = to_upper(level_stem);
-    RaceLightingConfig cfg;
 
+    // Neon Dark (Race 7: NEON RACE)
     if (stem == "LEVELDARK") {
-        // Restore genuinely dark Race 7 Neon atmosphere with focused spotlight around the ball.
-        cfg.sky_ambient = {0.04f, 0.04f, 0.05f};
-        cfg.ground_ambient = {0.015f, 0.015f, 0.02f};
-        cfg.directional_scale = 0.20f;
+        return LightingProfile{
+            LightingProfileKind::NeonDark,
+            1.00f,   // exposure
+            0.045f,  // key_intensity (linear -> truly dark ambient outside ball spotlight)
+            0.02f,   // ambient_intensity
+            0.02f,   // contrast_bias
+            1.00f,   // specular_scale
+        };
+    }
+
+    // Bright / Pastel (Races 1, 5, 12, 13)
+    if (stem == "LEVEL1" || stem == "LEVEL4" || stem == "LEVELGLASS" || stem == "LEVEL9") {
+        return LightingProfile{
+            LightingProfileKind::BrightPastel,
+            0.94f,  // exposure
+            0.86f,  // key_intensity
+            0.78f,  // ambient_intensity
+            0.06f,  // contrast_bias
+            0.90f,  // specular_scale
+        };
+    }
+
+    // Rich / Dark (Races 4, 14, 15)
+    if (stem == "LEVEL3" || stem == "LEVEL10" || stem == "LEVELIMPOSSIBLE") {
+        return LightingProfile{
+            LightingProfileKind::RichDark,
+            1.06f,  // exposure
+            0.94f,  // key_intensity
+            0.95f,  // ambient_intensity
+            0.05f,  // contrast_bias
+            1.05f,  // specular_scale
+        };
+    }
+
+    // Standard Arcade (Races 2, 3, 6, 8, 9, 10, 11, and fallback)
+    return LightingProfile{
+        LightingProfileKind::StandardArcade,
+        1.00f,  // exposure
+        0.96f,  // key_intensity
+        0.85f,  // ambient_intensity
+        0.08f,  // contrast_bias
+        1.00f,  // specular_scale
+    };
+}
+
+RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
+                                         const RaceBackdropConfig& backdrop,
+                                         hb::core::ColorRGB world_ambient) {
+    (void)world_ambient;
+    RaceLightingConfig cfg;
+    cfg.profile = resolve_lighting_profile(level_stem);
+
+    if (cfg.profile.kind == LightingProfileKind::NeonDark) {
+        // Truly dark Race 7 Neon atmosphere with focused ball spotlight and glowing emissive strips.
+        cfg.sky_bounce_color = {0.035f, 0.040f, 0.055f};
+        cfg.ground_bounce_color = {0.012f, 0.014f, 0.022f};
+        cfg.sky_ambient = cfg.sky_bounce_color;
+        cfg.ground_ambient = cfg.ground_bounce_color;
+        cfg.directional_scale = cfg.profile.key_intensity;
         cfg.enable_ball_spotlight = true;
         cfg.spotlight_radius = 360.0f;
         cfg.spotlight_color = {1.0f, 0.96f, 0.84f};
-        cfg.spotlight_intensity = 0.95f;
-        cfg.neon_emissive_boost = 1.30f;
+        cfg.spotlight_intensity = 0.90f;
+        cfg.neon_emissive_boost = 1.25f;
         return cfg;
     }
 
-    // Non-Neon races: stronger top-vs-side hemisphere contrast so checkerboards and plain walls read with crisp 3D depth.
-    const hb::core::ColorRGB base{
-        std::max(clamp01(world_ambient.r), 0.28f),
-        std::max(clamp01(world_ambient.g), 0.28f),
-        std::max(clamp01(world_ambient.b), 0.28f),
+    // Derive soft hemisphere sky & ground bounce colors automatically from the race backdrop.
+    const hb::core::ColorRGB raw_sky{
+        backdrop.zenith_color.r * 0.45f + backdrop.horizon_color.r * 0.55f,
+        backdrop.zenith_color.g * 0.45f + backdrop.horizon_color.g * 0.55f,
+        backdrop.zenith_color.b * 0.45f + backdrop.horizon_color.b * 0.55f,
     };
+    const hb::core::ColorRGB raw_gnd{
+        backdrop.nadir_color.r * 0.65f + backdrop.horizon_color.r * 0.35f,
+        backdrop.nadir_color.g * 0.65f + backdrop.horizon_color.g * 0.35f,
+        backdrop.nadir_color.b * 0.65f + backdrop.horizon_color.b * 0.35f,
+    };
+
+    const float sky_peak = std::max({raw_sky.r, raw_sky.g, raw_sky.b});
+    const bool dark_void_backdrop = (sky_peak < 0.08f);
+    if (dark_void_backdrop) {
+        // Master Race (Level10) uses a black backdrop — keep clean neutral silver bounce instead of black.
+        cfg.sky_bounce_color = {0.62f, 0.65f, 0.72f};
+        cfg.ground_bounce_color = {0.26f, 0.27f, 0.32f};
+    } else {
+        cfg.sky_bounce_color = clamp_rgb({
+            std::clamp(raw_sky.r * 0.62f + 0.74f * 0.38f, 0.46f, 0.84f),
+            std::clamp(raw_sky.g * 0.62f + 0.78f * 0.38f, 0.49f, 0.86f),
+            std::clamp(raw_sky.b * 0.62f + 0.84f * 0.38f, 0.55f, 0.90f),
+        });
+        cfg.ground_bounce_color = clamp_rgb({
+            std::clamp(raw_gnd.r * 0.60f + 0.30f * 0.40f, 0.18f, 0.36f),
+            std::clamp(raw_gnd.g * 0.60f + 0.31f * 0.40f, 0.18f, 0.37f),
+            std::clamp(raw_gnd.b * 0.60f + 0.36f * 0.40f, 0.20f, 0.39f),
+        });
+    }
+
     cfg.sky_ambient = clamp_rgb({
-        std::clamp(base.r * 0.96f, 0.30f, 0.72f),
-        std::clamp(base.g * 0.98f, 0.31f, 0.74f),
-        std::clamp(base.b * 1.03f, 0.33f, 0.78f),
+        cfg.sky_bounce_color.r * cfg.profile.ambient_intensity,
+        cfg.sky_bounce_color.g * cfg.profile.ambient_intensity,
+        cfg.sky_bounce_color.b * cfg.profile.ambient_intensity,
     });
     cfg.ground_ambient = clamp_rgb({
-        std::clamp(base.r * 0.44f, 0.14f, 0.34f),
-        std::clamp(base.g * 0.45f, 0.14f, 0.35f),
-        std::clamp(base.b * 0.50f, 0.16f, 0.38f),
+        cfg.ground_bounce_color.r * cfg.profile.ambient_intensity,
+        cfg.ground_bounce_color.g * cfg.profile.ambient_intensity,
+        cfg.ground_bounce_color.b * cfg.profile.ambient_intensity,
     });
-    cfg.directional_scale = 1.0f;
+    cfg.directional_scale = cfg.profile.key_intensity;
     cfg.enable_ball_spotlight = false;
     cfg.spotlight_radius = 0.0f;
     cfg.spotlight_intensity = 0.0f;
@@ -350,26 +428,206 @@ float evaluate_face_lighting_luma(const RaceLightingConfig& lt,
                                   const hb::math::Vec3& normal,
                                   const hb::math::Vec3& light_dir,
                                   float mat_ambient) {
+    auto srgb_to_lin = [](float c) -> float {
+        return std::pow(std::max(c, 0.0f), 2.2f);
+    };
+    auto lin_to_srgb = [](float c) -> float {
+        return std::pow(std::max(c, 0.0f), 1.0f / 2.2f);
+    };
+    auto soft_tm = [](float x) -> float {
+        constexpr float kStart = 0.78f;
+        const float v = std::max(x, 0.0f);
+        if (v < kStart) {
+            return v;
+        }
+        const float d = 1.0f - kStart;
+        return 1.0f - (d * d) / (v + d - kStart);
+    };
+
     const hb::math::Vec3 n = normal.normalized({0.0f, 1.0f, 0.0f});
     const hb::math::Vec3 l = light_dir.normalized({0.45f, 0.78f, -0.43f});
     const float ndotl = std::max(n.dot(l), 0.0f);
+    const float wrap_diff = std::max((n.dot(l) + 0.16f) / 1.16f, 0.0f);
+    const float key_diff = ndotl * 0.80f + wrap_diff * 0.20f;
     const hb::math::Vec3 fill_dir = hb::math::Vec3{-l.x, 0.35f, -l.z}.normalized({0.0f, 1.0f, 0.0f});
-    const float fill_term = 0.13f * std::max(n.dot(fill_dir), 0.0f);
+    const float fill_term = 0.10f * std::max(n.dot(fill_dir), 0.0f);
 
-    const float base_amb = std::max(mat_ambient, 0.30f);
     const float hemi_mix = clamp01(n.y * 0.5f + 0.5f);
     const float side_mask = 1.0f - std::abs(n.y);
-    const float side_amb_scale = 1.0f + ((0.80f + 0.14f * ndotl) - 1.0f) * side_mask;
+    const float side_scale = 1.0f + ((0.82f + 0.12f * ndotl) - 1.0f) * side_mask;
+    const float base_amb = srgb_to_lin(std::max(mat_ambient, 0.40f));
 
-    const float ar = base_amb * (lt.ground_ambient.r + (lt.sky_ambient.r - lt.ground_ambient.r) * hemi_mix) * side_amb_scale;
-    const float ag = base_amb * (lt.ground_ambient.g + (lt.sky_ambient.g - lt.ground_ambient.g) * hemi_mix) * side_amb_scale;
-    const float ab = base_amb * (lt.ground_ambient.b + (lt.sky_ambient.b - lt.ground_ambient.b) * hemi_mix) * side_amb_scale;
+    const float sky_r = srgb_to_lin(lt.sky_bounce_color.r);
+    const float sky_g = srgb_to_lin(lt.sky_bounce_color.g);
+    const float sky_b = srgb_to_lin(lt.sky_bounce_color.b);
+    const float gnd_r = srgb_to_lin(lt.ground_bounce_color.r);
+    const float gnd_g = srgb_to_lin(lt.ground_bounce_color.g);
+    const float gnd_b = srgb_to_lin(lt.ground_bounce_color.b);
 
-    const float d = lt.directional_scale * (ndotl + fill_term);
-    const float r = clamp01(ar + d);
-    const float g = clamp01(ag + d);
-    const float b = clamp01(ab + d);
-    return 0.299f * r + 0.587f * g + 0.114f * b;
+    const float amb_mult = side_scale * lt.profile.ambient_intensity * (0.45f + 0.55f * base_amb);
+    const float ar = (gnd_r + (sky_r - gnd_r) * hemi_mix) * amb_mult;
+    const float ag = (gnd_g + (sky_g - gnd_g) * hemi_mix) * amb_mult;
+    const float ab = (gnd_b + (sky_b - gnd_b) * hemi_mix) * amb_mult;
+
+    const float direct = lt.profile.key_intensity * (key_diff + fill_term);
+    const float r = lin_to_srgb(soft_tm((ar + direct) * lt.profile.exposure));
+    const float g = lin_to_srgb(soft_tm((ag + direct) * lt.profile.exposure));
+    const float b = lin_to_srgb(soft_tm((ab + direct) * lt.profile.exposure));
+    return clamp01(0.299f * r + 0.587f * g + 0.114f * b);
+}
+
+std::vector<float> compute_world_vertex_ao(const hb::core::MeshWorld& world) {
+    const size_t n_verts = world.vertices.size();
+    std::vector<float> ao(n_verts, 1.0f);
+    if (n_verts == 0 || world.geoms.empty()) {
+        return ao;
+    }
+
+    std::vector<uint8_t> used(n_verts, 0);
+    for (const auto& geom : world.geoms) {
+        if (geom.flags.is_hidden() || geom.flags.no_render || geom.flags.is_decal ||
+            geom.flags.is_translucent || geom.material.diffuse.a < 0.99f) {
+            continue;
+        }
+        for (uint32_t idx : geom.indices) {
+            if (idx < n_verts) {
+                used[idx] = 1;
+            }
+        }
+    }
+
+    constexpr float kCellSize = 24.0f;
+    constexpr float kInvCell = 1.0f / kCellSize;
+    constexpr float kMaxDist = 44.0f;
+    constexpr float kMaxDistSq = kMaxDist * kMaxDist;
+
+    auto pack_cell = [](int64_t ix, int64_t iy, int64_t iz) -> uint64_t {
+        const uint64_t ux = static_cast<uint64_t>(ix + 1048576) & 0x1FFFFFULL;
+        const uint64_t uy = static_cast<uint64_t>(iy + 1048576) & 0x1FFFFFULL;
+        const uint64_t uz = static_cast<uint64_t>(iz + 1048576) & 0x1FFFFFULL;
+        return (ux << 42) | (uy << 21) | uz;
+    };
+
+    struct AoCell {
+        float px = 0.0f;
+        float py = 0.0f;
+        float pz = 0.0f;
+        float nx = 0.0f;
+        float ny = 0.0f;
+        float nz = 0.0f;
+        float max_y = -1e30f;
+        uint32_t count = 0;
+        uint8_t dir_mask = 0;
+    };
+
+    std::unordered_map<uint64_t, AoCell> grid;
+    grid.reserve(n_verts / 2 + 16);
+
+    for (size_t i = 0; i < n_verts; ++i) {
+        if (!used[i]) {
+            continue;
+        }
+        const auto& v = world.vertices[i];
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
+            !std::isfinite(v.nx) || !std::isfinite(v.ny) || !std::isfinite(v.nz)) {
+            continue;
+        }
+        const int64_t ix = static_cast<int64_t>(std::floor(v.x * kInvCell));
+        const int64_t iy = static_cast<int64_t>(std::floor(v.y * kInvCell));
+        const int64_t iz = static_cast<int64_t>(std::floor(v.z * kInvCell));
+        AoCell& cell = grid[pack_cell(ix, iy, iz)];
+        cell.px += v.x;
+        cell.py += v.y;
+        cell.pz += v.z;
+        cell.nx += v.nx;
+        cell.ny += v.ny;
+        cell.nz += v.nz;
+        cell.max_y = std::max(cell.max_y, v.y);
+        ++cell.count;
+        if (v.ny > 0.5f)       cell.dir_mask |= 0x01;
+        else if (v.ny < -0.5f) cell.dir_mask |= 0x02;
+        if (v.nx > 0.5f)       cell.dir_mask |= 0x04;
+        else if (v.nx < -0.5f) cell.dir_mask |= 0x08;
+        if (v.nz > 0.5f)       cell.dir_mask |= 0x10;
+        else if (v.nz < -0.5f) cell.dir_mask |= 0x20;
+    }
+
+    for (auto& [key, c] : grid) {
+        if (c.count > 0) {
+            const float inv_n = 1.0f / static_cast<float>(c.count);
+            c.px *= inv_n;
+            c.py *= inv_n;
+            c.pz *= inv_n;
+            const float nlen = std::sqrt(c.nx * c.nx + c.ny * c.ny + c.nz * c.nz);
+            if (nlen > 1e-4f) {
+                c.nx /= nlen;
+                c.ny /= nlen;
+                c.nz /= nlen;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < n_verts; ++i) {
+        if (!used[i]) {
+            continue;
+        }
+        const auto& v = world.vertices[i];
+        if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z)) {
+            continue;
+        }
+        const float nlen = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+        const float vnx = (nlen > 1e-4f) ? (v.nx / nlen) : 0.0f;
+        const float vny = (nlen > 1e-4f) ? (v.ny / nlen) : 1.0f;
+        const float vnz = (nlen > 1e-4f) ? (v.nz / nlen) : 0.0f;
+
+        const int64_t ix0 = static_cast<int64_t>(std::floor(v.x * kInvCell));
+        const int64_t iy0 = static_cast<int64_t>(std::floor(v.y * kInvCell));
+        const int64_t iz0 = static_cast<int64_t>(std::floor(v.z * kInvCell));
+
+        float occ = 0.0f;
+        if (const auto self_it = grid.find(pack_cell(ix0, iy0, iz0)); self_it != grid.end()) {
+            const uint8_t m = self_it->second.dir_mask;
+            const bool has_vert = ((m & 0x03) != 0);
+            const bool has_side = ((m & 0x3C) != 0);
+            if (has_vert && has_side && vny > 0.5f && self_it->second.max_y > v.y + 4.0f) {
+                occ += 0.08f;
+            }
+        }
+
+        for (int64_t dz = -1; dz <= 1; ++dz) {
+            for (int64_t dy = -1; dy <= 1; ++dy) {
+                for (int64_t dx = -1; dx <= 1; ++dx) {
+                    const auto it = grid.find(pack_cell(ix0 + dx, iy0 + dy, iz0 + dz));
+                    if (it == grid.end()) {
+                        continue;
+                    }
+                    const AoCell& c = it->second;
+                    const float rx = c.px - v.x;
+                    const float ry = c.py - v.y;
+                    const float rz = c.pz - v.z;
+                    const float d2 = rx * rx + ry * ry + rz * rz;
+                    if (d2 < 1.0f || d2 >= kMaxDistSq) {
+                        continue;
+                    }
+                    const float dist = std::sqrt(d2);
+                    const float inv_d = 1.0f / dist;
+                    const float front = (rx * vnx + ry * vny + rz * vnz) * inv_d;
+                    if (front <= 0.18f) {
+                        continue;
+                    }
+                    const float n_dot = std::clamp(vnx * c.nx + vny * c.ny + vnz * c.nz, -1.0f, 1.0f);
+                    const float div = 0.35f + 0.65f * (1.0f - n_dot);
+                    const float falloff = 1.0f - dist / kMaxDist;
+                    occ += front * div * falloff * 0.075f;
+                }
+            }
+        }
+
+        const float clamped_ao = std::clamp(1.0f - std::min(occ, 0.22f), 0.78f, 1.0f);
+        ao[i] = std::isfinite(clamped_ao) ? clamped_ao : 1.0f;
+    }
+
+    return ao;
 }
 
 SurfaceMaterialParams classify_surface_material(const hb::core::MeshGeom& geom,

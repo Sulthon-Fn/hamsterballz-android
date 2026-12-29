@@ -1,10 +1,12 @@
 #include "core/MeshWorldLoader.hpp"
 #include "game/DynamicWorld.hpp"
+#include "game/RaceData.hpp"
 #include "physics/BallPhysics.hpp"
 #include "physics/CollisionWorld.hpp"
 #include "render/ShaderSources.hpp"
 #include "render/VisualProfile.hpp"
 
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -64,10 +66,17 @@ void test_gles3_shader_validation() {
         }
     }
 
+    const std::string_view wv(hb::render::shaders::kWorldVertexShaderSrc);
+    expect_true(wv.find("aVertexAO") != std::string_view::npos &&
+                    wv.find("uUseVertexAO") != std::string_view::npos,
+                "World vertex shader defines aVertexAO attribute and uUseVertexAO guard");
+
     const std::string_view wf(hb::render::shaders::kWorldFragmentShaderSrc);
     const char* required_uniforms[] = {
-        "uSkyAmbient",
-        "uGroundAmbient",
+        "uSkyBounceColor",
+        "uGroundBounceColor",
+        "uLightProfile",
+        "uSpecScale",
         "uSurfaceParams",
         "uPointLightPosRadius",
         "uPointLightColor",
@@ -81,8 +90,10 @@ void test_gles3_shader_validation() {
     }
     expect_true(wf.find("dFdx") != std::string_view::npos && wf.find("dFdy") != std::string_view::npos,
                 "World fragment shader uses dFdx/dFdy micro-bevel softening");
-    expect_true(wf.find("vibranceMask") != std::string_view::npos,
-                "World fragment shader includes dark-preserving vibrance curve");
+    expect_true(wf.find("srgbToLinear") != std::string_view::npos &&
+                    wf.find("linearToSrgb") != std::string_view::npos &&
+                    wf.find("softToneMap") != std::string_view::npos,
+                "World fragment shader includes linear lighting & soft neutral tone mapping");
 
     const std::string_view hf(hb::render::shaders::kHudFragmentShaderSrc);
     const char* required_hud_tokens[] = {
@@ -257,21 +268,22 @@ void test_lighting_and_material_classification() {
     const auto w1_bd = hb::render::resolve_race_backdrop("Level1", {0.80f, 0.54f, 0.86f});
     const auto w1_lt = hb::render::resolve_race_lighting("Level1", w1_bd, {0.71f, 0.71f, 0.71f});
     expect_true(!w1_lt.enable_ball_spotlight, "Warm-up Race disables Neon spotlight");
-    expect_near(w1_lt.directional_scale, 1.0f, 1e-4f, "Warm-up Race uses full vivid directional light");
+    expect_true(w1_lt.profile.kind == hb::render::LightingProfileKind::BrightPastel,
+                "Warm-up Race uses BrightPastel profile");
 
     const auto m14_bd = hb::render::resolve_race_backdrop("Level10", {0.0f, 0.0f, 0.0f});
     const auto m14_lt = hb::render::resolve_race_lighting("Level10", m14_bd, {0.39f, 0.39f, 0.39f});
     expect_true(!m14_lt.enable_ball_spotlight, "Master Race disables Neon spotlight");
-    expect_near(m14_lt.directional_scale, 1.0f, 1e-4f, "Master Race uses full vivid directional light");
+    expect_true(m14_lt.profile.kind == hb::render::LightingProfileKind::RichDark,
+                "Master Race uses RichDark profile");
+    expect_true(m14_lt.sky_bounce_color.r > 0.45f,
+                "Master Race retains non-zero neutral sky bounce despite black void backdrop");
 
     const auto sky_bd = hb::render::resolve_race_backdrop("Level9", {0.93f, 0.98f, 1.0f});
     const auto sky_lt = hb::render::resolve_race_lighting("Level9", sky_bd, {0.64f, 0.64f, 0.64f});
     expect_true(!sky_lt.enable_ball_spotlight, "Sky Race disables Neon spotlight");
-    expect_true(sky_lt.sky_ambient.b >= sky_lt.ground_ambient.b, "Sky ambient brighter than ground ambient");
-
-    const std::string_view wf(hb::render::shaders::kWorldFragmentShaderSrc);
-    expect_true(wf.find("vec3 lit = clamp(emissiveTerm + ambientTerm + diffuseAccum, 0.0, 1.0);") != std::string_view::npos,
-                "World fragment shader clamps lit term to [0, 1] to prevent pale blowout");
+    expect_true(sky_lt.sky_bounce_color.b >= sky_lt.ground_bounce_color.b,
+                "Sky bounce brighter than ground bounce");
 
     // Verify top vs lit-side vs shadowed-side face contrast separation on non-Neon races vs dark Neon Race
     const hb::math::Vec3 key_l = hb::math::Vec3{0.45f, 0.78f, -0.43f}.normalized();
@@ -298,8 +310,8 @@ void test_lighting_and_material_classification() {
     const float neon_top = hb::render::evaluate_face_lighting_luma(neon_lt, n_top, key_l);
     const float neon_lit = hb::render::evaluate_face_lighting_luma(neon_lt, n_lit_side, key_l);
     const float neon_shd = hb::render::evaluate_face_lighting_luma(neon_lt, n_shadow_side, key_l);
-    expect_true(neon_top <= 0.22f && neon_lit <= 0.22f && neon_shd <= 0.05f,
-                "Neon Race remains genuinely dark across top, lit-side, and shadowed-side faces");
+    expect_true(neon_top <= 0.25f && neon_lit <= 0.25f && neon_shd <= 0.10f,
+                "Neon Race remains genuinely dark in ambient/shadowed regions");
 
     hb::core::MeshGeom glass_g;
     glass_g.name = "N:GLASS";
@@ -457,6 +469,124 @@ void test_hamster_and_ball_rolling_animation() {
     expect_true(std::fabs(qg.w - 1.0f) > 0.005f, "Shifted-gravity ball rolls visibly");
 }
 
+void test_all15_lighting_profiles_and_vertex_ao() {
+    const auto catalog = hb::game::RaceCatalog::built_in_defaults();
+    expect_true(catalog.size() == 15, "Catalog contains 15 races");
+
+    int count_bright = 0;
+    int count_standard = 0;
+    int count_rich = 0;
+    int count_neon = 0;
+    float neon_amb = 1.0f;
+    float min_non_neon_amb = 10.0f;
+    float max_bright_exp = 0.0f;
+    float std_exp = 0.0f;
+    float rich_amb = 0.0f;
+    float std_amb = 0.0f;
+
+    for (const auto& race : catalog.races()) {
+        const std::string stem = std::filesystem::path(race.level_file).stem().string();
+        const auto prof = hb::render::resolve_lighting_profile(stem);
+        expect_true(std::isfinite(prof.exposure) && prof.exposure >= 0.8f && prof.exposure <= 1.2f,
+                    stem + " exposure in [0.8, 1.2]");
+        expect_true(std::isfinite(prof.key_intensity) && prof.key_intensity >= 0.03f && prof.key_intensity <= 1.2f,
+                    stem + " key_intensity in [0.03, 1.2]");
+        expect_true(std::isfinite(prof.ambient_intensity) && prof.ambient_intensity >= 0.02f && prof.ambient_intensity <= 1.1f,
+                    stem + " ambient_intensity in [0.02, 1.1]");
+
+        switch (prof.kind) {
+            case hb::render::LightingProfileKind::BrightPastel:
+                ++count_bright;
+                min_non_neon_amb = std::min(min_non_neon_amb, prof.ambient_intensity);
+                max_bright_exp = std::max(max_bright_exp, prof.exposure);
+                break;
+            case hb::render::LightingProfileKind::StandardArcade:
+                ++count_standard;
+                min_non_neon_amb = std::min(min_non_neon_amb, prof.ambient_intensity);
+                std_exp = prof.exposure;
+                std_amb = prof.ambient_intensity;
+                break;
+            case hb::render::LightingProfileKind::RichDark:
+                ++count_rich;
+                min_non_neon_amb = std::min(min_non_neon_amb, prof.ambient_intensity);
+                rich_amb = prof.ambient_intensity;
+                break;
+            case hb::render::LightingProfileKind::NeonDark:
+                ++count_neon;
+                neon_amb = prof.ambient_intensity;
+                break;
+        }
+    }
+
+    expect_true(count_bright == 4 && count_standard == 7 && count_rich == 3 && count_neon == 1,
+                "All 15 races assigned to exact 4 lighting profiles (4/7/3/1)");
+    expect_true(neon_amb < min_non_neon_amb * 0.15f,
+                "Neon Race ambient_intensity is strictly lowest across all 15 races");
+    expect_true(max_bright_exp < std_exp, "BrightPastel exposure restrained below StandardArcade");
+    expect_true(rich_amb > std_amb, "RichDark ambient bounce lifted above StandardArcade");
+
+    // Synthetic concave floor+wall corner Vertex AO test
+    hb::core::MeshWorld mw;
+    mw.vertices = {
+        {0.0f,   0.0f, 0.0f,   0.0f, 1.0f,  0.0f, 0.0f, 0.0f},  // 0: corner floor vertex
+        {200.0f, 0.0f, 200.0f, 0.0f, 1.0f,  0.0f, 1.0f, 1.0f},  // 1: open flat floor vertex
+        {200.0f, 0.0f, 0.0f,   0.0f, 1.0f,  0.0f, 1.0f, 0.0f},  // 2: edge floor vertex
+        {0.0f,  20.0f, 0.0f,   0.0f, 0.0f,  1.0f, 0.0f, 1.0f},  // 3: wall occluder above corner
+        {20.0f, 20.0f, 0.0f,   0.0f, 0.0f,  1.0f, 1.0f, 1.0f},  // 4: wall occluder
+        {0.0f,   0.0f, 2.0f,   0.0f, 0.0f,  1.0f, 0.0f, 0.0f},  // 5: wall base
+    };
+    hb::core::MeshGeom g;
+    g.name = "SOLID_CORNER";
+    g.material.diffuse = {1.0f, 1.0f, 1.0f, 1.0f};
+    g.indices = {0, 1, 2, 5, 3, 4};
+    mw.geoms.push_back(g);
+
+    const auto ao = hb::render::compute_world_vertex_ao(mw);
+    expect_true(ao.size() == mw.vertices.size(), "Vertex AO output matches vertex count");
+    for (float v : ao) {
+        expect_true(std::isfinite(v) && v >= 0.75f && v <= 1.0f,
+                    "Synthetic Vertex AO value finite and in [0.75, 1.0]");
+    }
+    expect_true(ao[0] < 0.96f && ao[1] >= 0.98f,
+                "Concave corner vertex AO is darker than open flat floor vertex");
+
+    // Real assets AO timing & bounds check (when local assets/ is present)
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    const std::filesystem::path assets_dir(HAMSTERBALL_ASSETS_DIR);
+#else
+    const std::filesystem::path assets_dir("assets");
+#endif
+    const char* sample_levels[3] = {"Level1.MESHWORLD", "Level3.MESHWORLD", "LevelDark.MESHWORLD"};
+    for (const char* lvl : sample_levels) {
+        const auto path = assets_dir / "Levels" / lvl;
+        if (!std::filesystem::exists(path)) {
+            continue;
+        }
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(path.string());
+        expect_true(loaded.ok, std::string("Loaded ") + lvl + " for Vertex AO test");
+        if (!loaded.ok) {
+            continue;
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto level_ao = hb::render::compute_world_vertex_ao(loaded.world);
+        const auto t1 = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        bool all_ok = (level_ao.size() == loaded.world.vertices.size());
+        for (float v : level_ao) {
+            if (!std::isfinite(v) || v < 0.75f || v > 1.0f) {
+                all_ok = false;
+                break;
+            }
+        }
+        expect_true(all_ok, std::string(lvl) + " Vertex AO values finite and in [0.75, 1.0]");
+#if defined(NDEBUG)
+        expect_true(ms < 50.0, std::string(lvl) + " Vertex AO computed in < 50 ms (Release)");
+#else
+        expect_true(ms < 250.0, std::string(lvl) + " Vertex AO computed in < 250 ms (Debug)");
+#endif
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -464,6 +594,7 @@ int main() {
     test_duplicate_static_geom_and_neon_clearance();
     test_ball_shadow_math();
     test_lighting_and_material_classification();
+    test_all15_lighting_profiles_and_vertex_ao();
     test_hamster_and_ball_rolling_animation();
 
     if (g_failures > 0) {

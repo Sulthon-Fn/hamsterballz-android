@@ -162,8 +162,11 @@ private:
         GLint uCameraPos = -1;
         GLint uLightDir = -1;
         GLint uLightColor = -1;
-        GLint uSkyAmbient = -1;
-        GLint uGroundAmbient = -1;
+        GLint uSkyBounceColor = -1;
+        GLint uGroundBounceColor = -1;
+        GLint uLightProfile = -1;
+        GLint uSpecScale = -1;
+        GLint uUseVertexAO = -1;
         GLint uMatAmbient = -1;
         GLint uMatDiffuse = -1;
         GLint uMatSpecular = -1;
@@ -217,6 +220,7 @@ private:
 
     GLuint world_vao_ = 0;
     GLuint world_vbo_ = 0;
+    GLuint world_ao_vbo_ = 0;
     std::vector<DrawBatch> batches_;
 
     hb::core::ColorRGB background_color_{0.53f, 0.72f, 0.94f};

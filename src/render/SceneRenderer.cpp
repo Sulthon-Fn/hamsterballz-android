@@ -7,6 +7,7 @@
 #include <SDL3/SDL_surface.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <unordered_map>
@@ -144,8 +145,11 @@ bool SceneRenderer::compile_program(std::string& error_out) {
     uniforms_.uCameraPos = gl_.GetUniformLocation(program_, "uCameraPos");
     uniforms_.uLightDir = gl_.GetUniformLocation(program_, "uLightDir");
     uniforms_.uLightColor = gl_.GetUniformLocation(program_, "uLightColor");
-    uniforms_.uSkyAmbient = gl_.GetUniformLocation(program_, "uSkyAmbient");
-    uniforms_.uGroundAmbient = gl_.GetUniformLocation(program_, "uGroundAmbient");
+    uniforms_.uSkyBounceColor = gl_.GetUniformLocation(program_, "uSkyBounceColor");
+    uniforms_.uGroundBounceColor = gl_.GetUniformLocation(program_, "uGroundBounceColor");
+    uniforms_.uLightProfile = gl_.GetUniformLocation(program_, "uLightProfile");
+    uniforms_.uSpecScale = gl_.GetUniformLocation(program_, "uSpecScale");
+    uniforms_.uUseVertexAO = gl_.GetUniformLocation(program_, "uUseVertexAO");
     uniforms_.uMatAmbient = gl_.GetUniformLocation(program_, "uMatAmbient");
     uniforms_.uMatDiffuse = gl_.GetUniformLocation(program_, "uMatDiffuse");
     uniforms_.uMatSpecular = gl_.GetUniformLocation(program_, "uMatSpecular");
@@ -346,6 +350,10 @@ void SceneRenderer::clear_world() {
     }
     batches_.clear();
     sky_texture_id_ = 0;
+    if (world_ao_vbo_ != 0) {
+        gl_.DeleteBuffers(1, &world_ao_vbo_);
+        world_ao_vbo_ = 0;
+    }
     if (world_vbo_ != 0) {
         gl_.DeleteBuffers(1, &world_vbo_);
         world_vbo_ = 0;
@@ -405,6 +413,24 @@ bool SceneRenderer::upload_world(const hb::core::MeshWorld& world,
     gl_.EnableVertexAttribArray(2);
     gl_.VertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride,
                             reinterpret_cast<const void*>(offsetof(hb::core::MeshVertex, u)));
+
+    const auto ao_t0 = std::chrono::steady_clock::now();
+    const std::vector<float> vertex_ao = compute_world_vertex_ao(world);
+    const auto ao_t1 = std::chrono::steady_clock::now();
+    const double ao_ms = std::chrono::duration<double, std::milli>(ao_t1 - ao_t0).count();
+    SDL_Log("[SceneRenderer] Baked load-time vertex AO (%llu verts) in %.2f ms (profile=%d)",
+            static_cast<unsigned long long>(vertex_ao.size()),
+            ao_ms,
+            static_cast<int>(lighting_.profile.kind));
+
+    gl_.GenBuffers(1, &world_ao_vbo_);
+    gl_.BindBuffer(GL_ARRAY_BUFFER, world_ao_vbo_);
+    gl_.BufferData(GL_ARRAY_BUFFER,
+                   static_cast<GLsizeiptr>(vertex_ao.size() * sizeof(float)),
+                   vertex_ao.data(),
+                   GL_STATIC_DRAW);
+    gl_.EnableVertexAttribArray(3);
+    gl_.VertexAttribPointer(3, 1, GL_FLOAT, GL_FALSE, 0, nullptr);
 
     const std::vector<bool> dup_flags = find_duplicate_static_geom_indices(world);
     size_t skipped_dups = 0;
@@ -931,14 +957,22 @@ void SceneRenderer::render(const CameraView& camera,
     gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
     gl_.Uniform3f(uniforms_.uCameraPos, camera.camera_pos.x, camera.camera_pos.y, camera.camera_pos.z);
     gl_.Uniform3f(uniforms_.uLightDir, light_dir_.x, light_dir_.y, light_dir_.z);
-    gl_.Uniform3f(uniforms_.uLightColor,
-                  light_color_.r * lighting_.directional_scale,
-                  light_color_.g * lighting_.directional_scale,
-                  light_color_.b * lighting_.directional_scale);
-    gl_.Uniform3f(uniforms_.uSkyAmbient,
-                  lighting_.sky_ambient.r, lighting_.sky_ambient.g, lighting_.sky_ambient.b);
-    gl_.Uniform3f(uniforms_.uGroundAmbient,
-                  lighting_.ground_ambient.r, lighting_.ground_ambient.g, lighting_.ground_ambient.b);
+    gl_.Uniform3f(uniforms_.uLightColor, light_color_.r, light_color_.g, light_color_.b);
+    gl_.Uniform3f(uniforms_.uSkyBounceColor,
+                  lighting_.sky_bounce_color.r,
+                  lighting_.sky_bounce_color.g,
+                  lighting_.sky_bounce_color.b);
+    gl_.Uniform3f(uniforms_.uGroundBounceColor,
+                  lighting_.ground_bounce_color.r,
+                  lighting_.ground_bounce_color.g,
+                  lighting_.ground_bounce_color.b);
+    gl_.Uniform4f(uniforms_.uLightProfile,
+                  lighting_.profile.exposure,
+                  lighting_.profile.key_intensity,
+                  lighting_.profile.ambient_intensity,
+                  lighting_.profile.contrast_bias);
+    gl_.Uniform1f(uniforms_.uSpecScale, lighting_.profile.specular_scale);
+    gl_.Uniform1i(uniforms_.uUseVertexAO, 0);
     if (lighting_.enable_ball_spotlight && lighting_.spotlight_radius > 1.0f) {
         const hb::math::Vec3 spot_pos = camera.focus_pos + camera.focus_up * 42.0f;
         gl_.Uniform4f(uniforms_.uPointLightPosRadius,
@@ -968,6 +1002,7 @@ void SceneRenderer::render(const CameraView& camera,
 
     if (draw_filled && world_vao_ != 0) {
         gl_.BindVertexArray(world_vao_);
+        gl_.Uniform1i(uniforms_.uUseVertexAO, 1);
 
         // Pass 1: Opaque .MESHWORLD geometry
         gl_.Disable(GL_BLEND);
@@ -992,6 +1027,7 @@ void SceneRenderer::render(const CameraView& camera,
         }
         gl_.Disable(GL_POLYGON_OFFSET_FILL);
         gl_.DepthMask(GL_TRUE);
+        gl_.Uniform1i(uniforms_.uUseVertexAO, 0);
     }
 
     // Pass 3a: Opaque dynamic world entities (platforms, bridges, gears, etc.)
@@ -1034,6 +1070,7 @@ void SceneRenderer::render(const CameraView& camera,
     // Pass 4: Translucent .MESHWORLD geoms (O:, N:GLASS)
     if (draw_filled && world_vao_ != 0) {
         gl_.BindVertexArray(world_vao_);
+        gl_.Uniform1i(uniforms_.uUseVertexAO, 1);
         gl_.UniformMatrix4fv(uniforms_.uModel, 1, GL_FALSE, identity.m.data());
         gl_.Uniform4f(uniforms_.uWaveParams, 0.0f, 0.0f, 0.0f, 0.0f);
         gl_.Enable(GL_BLEND);
@@ -1044,6 +1081,7 @@ void SceneRenderer::render(const CameraView& camera,
                 draw_world_batch(b, fill_shader_mode);
             }
         }
+        gl_.Uniform1i(uniforms_.uUseVertexAO, 0);
     }
 
     // Pass 5: Translucent .MESH actors (Sphere.MESH glass shell — back faces then front faces)

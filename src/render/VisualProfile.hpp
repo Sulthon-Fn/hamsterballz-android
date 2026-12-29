@@ -39,7 +39,26 @@ struct RaceTextureMapping {
     std::vector<std::string> unique_world_textures;
 };
 
+enum class LightingProfileKind : uint8_t {
+    BrightPastel = 0,
+    StandardArcade = 1,
+    RichDark = 2,
+    NeonDark = 3,
+};
+
+struct LightingProfile {
+    LightingProfileKind kind = LightingProfileKind::StandardArcade;
+    float exposure = 1.00f;
+    float key_intensity = 0.96f;
+    float ambient_intensity = 0.85f;
+    float contrast_bias = 0.08f;
+    float specular_scale = 1.00f;
+};
+
 struct RaceLightingConfig {
+    LightingProfile profile{};
+    hb::core::ColorRGB sky_bounce_color{0.58f, 0.62f, 0.70f};
+    hb::core::ColorRGB ground_bounce_color{0.25f, 0.27f, 0.32f};
     hb::core::ColorRGB sky_ambient{0.46f, 0.48f, 0.54f};
     hb::core::ColorRGB ground_ambient{0.30f, 0.30f, 0.34f};
     float directional_scale = 1.0f;
@@ -100,10 +119,19 @@ struct BallShadowParams {
 [[nodiscard]] bool classify_decal_wrap_clamp(const hb::core::MeshWorld& world,
                                              const hb::core::MeshGeom& geom);
 
-/** Resolves hemisphere ambient, Neon dynamic ball spotlight, and emissive boost per race. */
+/** Resolves one of the 4 calibrated per-race exposure/lighting profiles (BrightPastel, StandardArcade, RichDark, NeonDark). */
+[[nodiscard]] LightingProfile resolve_lighting_profile(std::string_view level_stem);
+
+/** Resolves hemisphere bounce, Neon dynamic ball spotlight, and per-race LightingProfile. */
 [[nodiscard]] RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
                                                        const RaceBackdropConfig& backdrop,
                                                        hb::core::ColorRGB world_ambient);
+
+/**
+ * Computes fast O(V) load-time vertex ambient occlusion for static .MESHWORLD geometry
+ * using a quantized spatial hash. Values are clamped safely to [0.78, 1.0].
+ */
+[[nodiscard]] std::vector<float> compute_world_vertex_ao(const hb::core::MeshWorld& world);
 
 /**
  * Evaluates effective face lighting luminance (matches kWorldFragmentShaderSrc ambient +
