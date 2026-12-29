@@ -1662,8 +1662,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "BLOCKDAWG")) {
             e.kind = DynamicEntityKind::BlockDawg;
             const bool is_two = starts_with(match_name, "BLOCKDAWG2");
-            e.primary_asset = is_two ? "Levels/Level8-Blockdawg2.MESHWORLD"
-                                     : "Levels/Level8-Blockdawg1.MESHWORLD";
+            e.primary_asset = is_two ? "Levels/Level8-BlockDawg2.MESHWORLD"
+                                     : "Levels/Level8-BlockDawg1.MESHWORLD";
             e.path_points = find_spline_points(world, is_two ? "DAWGPATH2" : "DAWGPATH1");
             e.radius = 52.0f;
         } else if (starts_with(match_name, "WOBBLY")) {

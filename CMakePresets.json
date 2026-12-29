@@ -1,0 +1,68 @@
+{
+  "version": 3,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 22,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "msys2-headless",
+      "displayName": "MSYS2 UCRT64 Headless (Debug)",
+      "description": "Headless core library, CLI tools, and unit tests without SDL3",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/headless",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "HAMSTERBALL_ENABLE_SDL3": "OFF",
+        "HAMSTERBALL_ENABLE_OPENMPT": "ON",
+        "HAMSTERBALL_BUILD_CLI_TOOLS": "ON",
+        "HAMSTERBALL_BUILD_TESTS": "ON"
+      }
+    },
+    {
+      "name": "msys2-desktop",
+      "displayName": "MSYS2 UCRT64 Desktop (Release + SDL3)",
+      "description": "Desktop viewer and tests with SDL3 and OpenGL ES 3.0",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/desktop",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "HAMSTERBALL_ENABLE_SDL3": "ON",
+        "HAMSTERBALL_ENABLE_OPENMPT": "ON",
+        "HAMSTERBALL_BUILD_CLI_TOOLS": "ON",
+        "HAMSTERBALL_BUILD_TESTS": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "msys2-headless",
+      "displayName": "Build Headless (Debug)",
+      "configurePreset": "msys2-headless"
+    },
+    {
+      "name": "msys2-desktop",
+      "displayName": "Build Desktop (Release + SDL3)",
+      "configurePreset": "msys2-desktop"
+    }
+  ],
+  "testPresets": [
+    {
+      "name": "msys2-headless",
+      "displayName": "Test Headless (Debug)",
+      "configurePreset": "msys2-headless",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "msys2-desktop",
+      "displayName": "Test Desktop (Release + SDL3)",
+      "configurePreset": "msys2-desktop",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
+  ]
+}

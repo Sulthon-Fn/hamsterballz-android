@@ -116,6 +116,7 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
     namespace fs = std::filesystem;
     std::vector<fs::path> candidate_roots;
 
+#if defined(HAMSTERBALL_PLATFORM_ANDROID)
     char* pref_raw = SDL_GetPrefPath("SulthonFn", "HamsterballPort");
     if (pref_raw != nullptr) {
         const fs::path pref_path(pref_raw);
@@ -126,10 +127,36 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
     } else {
         expected_path_out = "assets/Levels/LevelCascade.MESHWORLD";
     }
+#else
+    expected_path_out = "assets/Levels/LevelCascade.MESHWORLD";
 
-#if !defined(HAMSTERBALL_PLATFORM_ANDROID)
+    // (a) Current working directory
     candidate_roots.emplace_back("assets");
+
+    // (b) Executable-relative paths (SDL3 owns SDL_GetBasePath() memory; do not SDL_free)
+    const char* base_raw = SDL_GetBasePath();
+    if (base_raw != nullptr) {
+        const fs::path base_path(base_raw);
+        candidate_roots.push_back((base_path / "assets").lexically_normal());
+        candidate_roots.push_back((base_path / ".." / ".." / "assets").lexically_normal());
+        candidate_roots.push_back((base_path / ".." / "assets").lexically_normal());
+        candidate_roots.push_back((base_path / ".." / ".." / ".." / "assets").lexically_normal());
+    }
+
+    // (c) CWD parent fallbacks
     candidate_roots.emplace_back("../assets");
+    candidate_roots.emplace_back("../../assets");
+
+    // (d) User pref path fallback
+    char* pref_raw = SDL_GetPrefPath("SulthonFn", "HamsterballPort");
+    if (pref_raw != nullptr) {
+        const fs::path pref_path(pref_raw);
+        SDL_free(pref_raw);
+        candidate_roots.push_back(pref_path / "assets");
+        candidate_roots.push_back(pref_path);
+    }
+
+    // (e) Legacy RE extracted path fallbacks
     candidate_roots.emplace_back("../hamsterball-re/originals/installed/extracted");
     candidate_roots.emplace_back("../../hamsterball-re/originals/installed/extracted");
     candidate_roots.emplace_back("originals/installed/extracted");
@@ -149,7 +176,7 @@ bool auto_discover_assets(AppOptions& opts, std::string& expected_path_out) {
             continue;
         }
 
-        opts.assets_root = root.string();
+        opts.assets_root = root.lexically_normal().string();
         opts.levels_dir = levels_dir;
         if (opts.level_path.empty()) {
             opts.level_path = level_file;
