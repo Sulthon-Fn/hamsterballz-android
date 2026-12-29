@@ -322,21 +322,21 @@ RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
         return cfg;
     }
 
-    // Restore vivid Stage 1 (6f702e5) hemisphere ambient balance across all non-Neon races.
+    // Non-Neon races: stronger top-vs-side hemisphere contrast so checkerboards and plain walls read with crisp 3D depth.
     const hb::core::ColorRGB base{
         std::max(clamp01(world_ambient.r), 0.28f),
         std::max(clamp01(world_ambient.g), 0.28f),
         std::max(clamp01(world_ambient.b), 0.28f),
     };
     cfg.sky_ambient = clamp_rgb({
-        base.r * 1.15f,
-        base.g * 1.15f,
-        base.b * 1.15f,
+        std::clamp(base.r * 0.96f, 0.30f, 0.72f),
+        std::clamp(base.g * 0.98f, 0.31f, 0.74f),
+        std::clamp(base.b * 1.03f, 0.33f, 0.78f),
     });
     cfg.ground_ambient = clamp_rgb({
-        base.r * 0.74f,
-        base.g * 0.74f,
-        base.b * 0.74f,
+        std::clamp(base.r * 0.44f, 0.14f, 0.34f),
+        std::clamp(base.g * 0.45f, 0.14f, 0.35f),
+        std::clamp(base.b * 0.50f, 0.16f, 0.38f),
     });
     cfg.directional_scale = 1.0f;
     cfg.enable_ball_spotlight = false;
@@ -344,6 +344,32 @@ RaceLightingConfig resolve_race_lighting(std::string_view level_stem,
     cfg.spotlight_intensity = 0.0f;
     cfg.neon_emissive_boost = 1.0f;
     return cfg;
+}
+
+float evaluate_face_lighting_luma(const RaceLightingConfig& lt,
+                                  const hb::math::Vec3& normal,
+                                  const hb::math::Vec3& light_dir,
+                                  float mat_ambient) {
+    const hb::math::Vec3 n = normal.normalized({0.0f, 1.0f, 0.0f});
+    const hb::math::Vec3 l = light_dir.normalized({0.45f, 0.78f, -0.43f});
+    const float ndotl = std::max(n.dot(l), 0.0f);
+    const hb::math::Vec3 fill_dir = hb::math::Vec3{-l.x, 0.35f, -l.z}.normalized({0.0f, 1.0f, 0.0f});
+    const float fill_term = 0.13f * std::max(n.dot(fill_dir), 0.0f);
+
+    const float base_amb = std::max(mat_ambient, 0.30f);
+    const float hemi_mix = clamp01(n.y * 0.5f + 0.5f);
+    const float side_mask = 1.0f - std::abs(n.y);
+    const float side_amb_scale = 1.0f + ((0.80f + 0.14f * ndotl) - 1.0f) * side_mask;
+
+    const float ar = base_amb * (lt.ground_ambient.r + (lt.sky_ambient.r - lt.ground_ambient.r) * hemi_mix) * side_amb_scale;
+    const float ag = base_amb * (lt.ground_ambient.g + (lt.sky_ambient.g - lt.ground_ambient.g) * hemi_mix) * side_amb_scale;
+    const float ab = base_amb * (lt.ground_ambient.b + (lt.sky_ambient.b - lt.ground_ambient.b) * hemi_mix) * side_amb_scale;
+
+    const float d = lt.directional_scale * (ndotl + fill_term);
+    const float r = clamp01(ar + d);
+    const float g = clamp01(ag + d);
+    const float b = clamp01(ab + d);
+    return 0.299f * r + 0.587f * g + 0.114f * b;
 }
 
 SurfaceMaterialParams classify_surface_material(const hb::core::MeshGeom& geom,

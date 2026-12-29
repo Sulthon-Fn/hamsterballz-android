@@ -402,7 +402,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    // 3. Create OpenGL ES 3.0 window & context
+    // 3. Create OpenGL ES 3.0 window & context (try 4x MSAA with graceful fallback)
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
@@ -411,29 +411,54 @@ int main(int argc, char** argv) {
 
 #if defined(HAMSTERBALL_PLATFORM_ANDROID)
     const SDL_WindowFlags win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN;
-    SDL_Window* window = SDL_CreateWindow("Hamsterball Port", 0, 0, win_flags);
+    auto create_win = [&]() { return SDL_CreateWindow("Hamsterball Port", 0, 0, win_flags); };
 #else
     const SDL_WindowFlags win_flags =
         SDL_WINDOW_OPENGL | (offscreen_mode ? SDL_WINDOW_HIDDEN : SDL_WINDOW_RESIZABLE);
-    SDL_Window* window = SDL_CreateWindow("Hamsterball Native Port",
-                                          opts.width, opts.height, win_flags);
+    auto create_win = [&]() {
+        return SDL_CreateWindow("Hamsterball Native Port", opts.width, opts.height, win_flags);
+    };
 #endif
-    if (window == nullptr) {
-        log_error(std::string("SDL_CreateWindow failed: ") + SDL_GetError());
-        SDL_Quit();
-        return 1;
-    }
 
+    SDL_Window* window = nullptr;
+    SDL_GLContext gl_ctx = nullptr;
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 1);
+    SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 4);
+    window = create_win();
+    if (window != nullptr) {
 #if defined(HAMSTERBALL_PLATFORM_ANDROID)
-    SDL_SetWindowFullscreen(window, true);
+        SDL_SetWindowFullscreen(window, true);
 #endif
-
-    SDL_GLContext gl_ctx = SDL_GL_CreateContext(window);
-    if (gl_ctx == nullptr) {
-        log_error(std::string("SDL_GL_CreateContext (GLES 3.0) failed: ") + SDL_GetError());
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
+        gl_ctx = SDL_GL_CreateContext(window);
+    }
+    if (window == nullptr || gl_ctx == nullptr) {
+        if (window != nullptr) {
+            SDL_DestroyWindow(window);
+            window = nullptr;
+        }
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+        SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+        window = create_win();
+        if (window == nullptr) {
+            log_error(std::string("SDL_CreateWindow failed: ") + SDL_GetError());
+            SDL_Quit();
+            return 1;
+        }
+#if defined(HAMSTERBALL_PLATFORM_ANDROID)
+        SDL_SetWindowFullscreen(window, true);
+#endif
+        gl_ctx = SDL_GL_CreateContext(window);
+        if (gl_ctx == nullptr) {
+            log_error(std::string("SDL_GL_CreateContext (GLES 3.0) failed: ") + SDL_GetError());
+            SDL_DestroyWindow(window);
+            SDL_Quit();
+            return 1;
+        }
+    }
+    {
+        int msaa_samples = 0;
+        SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &msaa_samples);
+        SDL_Log("[Video] MSAA=%dx", msaa_samples);
     }
     SDL_GL_MakeCurrent(window, gl_ctx);
     SDL_GL_SetSwapInterval(offscreen_mode ? 0 : 1);

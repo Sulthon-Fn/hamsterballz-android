@@ -136,13 +136,15 @@ void main() {
     vec3 H = (hLen2 > 1e-8) ? (hRaw * inversesqrt(hLen2)) : N;
     float ndotl = max(dot(N, L), 0.0);
 
-    // Opposite warm/cool rim-fill keeps shadowed block faces legible.
+    // Opposite rim-fill keeps shadowed faces legible without washing out side contrast.
     vec3 fillDir = normalize(vec3(-L.x, 0.35, -L.z));
-    float fillTerm = 0.16 * max(dot(N, fillDir), 0.0);
+    float fillTerm = 0.13 * max(dot(N, fillDir), 0.0);
 
-    // Sky/ground hemisphere ambient (vivid Stage 1 balance; dark on Race 7 Neon).
+    // Sky/ground hemisphere ambient with stronger top-vs-side face separation (dark on Race 7 Neon).
     float hemiMix = clamp(N.y * 0.5 + 0.5, 0.0, 1.0);
-    vec3 hemiAmb = mix(uGroundAmbient, uSkyAmbient, hemiMix);
+    float sideMask = 1.0 - abs(N.y);
+    float sideAmbScale = mix(1.0, 0.80 + 0.14 * ndotl, sideMask);
+    vec3 hemiAmb = mix(uGroundAmbient, uSkyAmbient, hemiMix) * sideAmbScale;
     vec3 baseAmb = max(uMatAmbient.rgb, vec3(0.30));
     vec3 baseDiff = (length(uMatDiffuse.rgb) < 0.01) ? vec3(1.0) : uMatDiffuse.rgb;
 
@@ -153,6 +155,17 @@ void main() {
     float specPower = max(uSurfaceParams.y, max(uMatPower, 18.0));
     float fresnelStrength = uSurfaceParams.z;
     float emissiveBoost = uSurfaceParams.w;
+
+    // Subtle wrap-diffuse + vertical gradient + satin sheen on plain untextured walls/pillars.
+    if (uHasTexture == 0 && fresnelStrength <= 0.0) {
+        float wrapNdotL = max((dot(N, L) + 0.22) / 1.22, 0.0);
+        float plainGrad = mix(0.92, 1.04, hemiMix);
+        diffuseAccum = diffuseAccum * plainGrad + baseDiff * uLightColor * (0.14 * wrapNdotL);
+        if (ndotl > 0.0 && specIntensity <= 0.005) {
+            float satin = pow(max(dot(N, H), 0.0), 28.0) * 0.09 * ndotl;
+            specAccum += uLightColor * satin;
+        }
+    }
 
     // Non-glass specular: material-driven boost (e.g. Tar) or authored material specular (6f702e5).
     if (fresnelStrength <= 0.0 && ndotl > 0.0) {
@@ -188,6 +201,14 @@ void main() {
     vec3 emissiveTerm = uMatEmissive.rgb * emissiveBoost;
     vec3 ambientTerm = baseAmb * hemiAmb;
     vec3 lit = clamp(emissiveTerm + ambientTerm + diffuseAccum, 0.0, 1.0);
+
+    // Subtle micro-bevel softening along 90-degree face transitions
+    float nGrad = length(dFdx(N)) + length(dFdy(N));
+    float bevelEdge = smoothstep(0.18, 0.78, nGrad);
+    float keyStrength = clamp(dot(uLightColor, vec3(0.3333)), 0.0, 1.0);
+    float edgeCatch = bevelEdge * (0.25 + 0.75 * ndotl) * keyStrength;
+    lit = clamp(lit + vec3(0.055 * edgeCatch), 0.0, 1.0);
+
     vec3 finalRgb = lit * texColor.rgb + specAccum;
 
     if (fresnelStrength > 0.0) {
@@ -197,6 +218,12 @@ void main() {
         finalRgb += rimTint * (fresnel * 0.46 + spec * max(specIntensity, 0.55)) * fresnelStrength;
         alpha = clamp(alpha + fresnel * 0.32 * fresnelStrength + spec * 0.28 * fresnelStrength, 0.0, 0.94);
     }
+
+    // Gentle dark-preserving arcade vibrance & micro-contrast (keeps Race 7 Neon shadows deep).
+    float luma = dot(finalRgb, vec3(0.299, 0.587, 0.114));
+    float vibranceMask = smoothstep(0.05, 0.20, luma);
+    finalRgb = mix(vec3(luma), finalRgb, 1.0 + 0.11 * vibranceMask);
+    finalRgb = mix(finalRgb, finalRgb * finalRgb * (3.0 - 2.0 * finalRgb), 0.10 * vibranceMask);
 
     // Gentle atmospheric distance fog blending toward race horizon color.
     float dist = length(uCameraPos - vWorldPos);
@@ -267,6 +294,110 @@ void main() {
         col = clamp(col + dither, 0.0, 1.0);
     }
     FragColor = vec4(col, 1.0);
+}
+)GLSL";
+
+/** OpenGL ES 3.0 2D orthographic HUD vertex shader (virtual 800x600 or pixel space). */
+inline constexpr const char* kHudVertexShaderSrc = R"GLSL(#version 300 es
+precision highp float;
+
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUV;
+layout(location = 2) in vec4 aColor;
+
+uniform vec4 uTransform;  // (scale_x, scale_y, offset_x, offset_y) in NDC
+
+out vec2 vUV;
+out vec4 vColor;
+
+void main() {
+    vec2 ndc = aPos * uTransform.xy + uTransform.zw;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+    vUV = aUV;
+    vColor = aColor;
+}
+)GLSL";
+
+/**
+ * OpenGL ES 3.0 HUD fragment shader:
+ * - uMode == 0: textured bitmap font / sprite / solid quad
+ * - uMode == 1: anti-aliased SDF glass circle (Virtual Analog)
+ * - uMode == 2: anti-aliased SDF rounded rectangle with thin soft border & drop shadow
+ */
+inline constexpr const char* kHudFragmentShaderSrc = R"GLSL(#version 300 es
+precision highp float;
+
+in vec2 vUV;
+in vec4 vColor;
+
+uniform sampler2D uTex;
+uniform int uMode;            // 0 = textured/solid quad, 1 = SDF circle, 2 = SDF rounded box
+uniform vec4 uCircleParams;   // (inner_r, fill_alpha, border_alpha, highlight_alpha)
+uniform vec4 uBoxParams;      // (box_w, box_h, corner_radius, border_w)
+uniform vec4 uBorderColor;    // border RGBA for uMode == 2
+uniform vec4 uShadowParams;   // (blur, off_x, off_y, alpha)
+
+out vec4 FragColor;
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    if (uMode == 1) {
+        vec2 p = vUV * 2.0 - 1.0;
+        float d = length(p);
+        float aa = max(fwidth(d), 0.018);
+        float disc = 1.0 - smoothstep(1.0 - aa, 1.0, d);
+        float ring = disc * smoothstep(uCircleParams.x - aa, uCircleParams.x, d);
+        float spec = smoothstep(0.65, -0.55, p.y) * uCircleParams.w * disc;
+        float alpha = clamp(disc * uCircleParams.y + ring * uCircleParams.z + spec, 0.0, 1.0) * vColor.a;
+        vec3 col = mix(vColor.rgb, vec3(1.0), clamp(ring * 0.65 + spec * 1.4, 0.0, 1.0));
+        FragColor = vec4(col, alpha);
+    } else if (uMode == 2) {
+        // vUV carries centered local coordinates in the panel's active coordinate space
+        vec2 halfSize = uBoxParams.xy * 0.5;
+        float r = clamp(uBoxParams.z, 0.0, min(halfSize.x, halfSize.y));
+        float bw = max(uBoxParams.w, 0.0);
+
+        float d = sdRoundedBox(vUV, halfSize, r);
+        float aa = max(fwidth(d), 0.65);
+
+        // Soft drop shadow outside the panel silhouette
+        float sBlur = max(uShadowParams.x, 1.0);
+        float sd = sdRoundedBox(vUV - uShadowParams.yz, halfSize, r);
+        float shadowAlpha = (1.0 - smoothstep(-aa, sBlur, sd)) * uShadowParams.w;
+
+        // Soft-feathered outer fill & thin inner/outer border band
+        float fillCov = 1.0 - smoothstep(-aa * 0.65, aa * 0.65, d);
+        float innerCov = 1.0 - smoothstep(-bw - aa * 0.65, -bw + aa * 0.65, d);
+        float borderBand = clamp(fillCov - innerCov, 0.0, 1.0);
+
+        // Subtle vertical top sheen so rounded panels look sleek and polished
+        float sheen = clamp((-vUV.y / max(halfSize.y, 1.0)) * 0.5 + 0.5, 0.0, 1.0);
+        vec3 fillRgb = clamp(vColor.rgb + vec3(0.035 * sheen), 0.0, 1.0);
+        float fillA = vColor.a * fillCov;
+        float bordA = uBorderColor.a * borderBand;
+
+        // Premultiplied composition: drop shadow -> panel fill -> soft border
+        vec3 outRgb = vec3(0.0);
+        float outA = shadowAlpha;
+
+        outRgb = fillRgb * fillA + outRgb * (1.0 - fillA);
+        outA = fillA + outA * (1.0 - fillA);
+
+        outRgb = uBorderColor.rgb * bordA + outRgb * (1.0 - bordA);
+        outA = bordA + outA * (1.0 - bordA);
+
+        if (outA <= 0.002) {
+            discard;
+        }
+        FragColor = vec4(outRgb / outA, clamp(outA, 0.0, 1.0));
+    } else {
+        vec4 tex = texture(uTex, vUV);
+        FragColor = tex * vColor;
+    }
 }
 )GLSL";
 

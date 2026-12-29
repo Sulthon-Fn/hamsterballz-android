@@ -1,4 +1,5 @@
 #include "render/HudRenderer.hpp"
+#include "render/ShaderSources.hpp"
 
 #include <SDL3/SDL_log.h>
 
@@ -9,56 +10,6 @@
 namespace hb::render {
 
 namespace {
-
-constexpr const char* kHudVertexShader = R"GLSL(#version 300 es
-precision highp float;
-
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec2 aUV;
-layout(location = 2) in vec4 aColor;
-
-uniform vec4 uTransform;  // (scale_x, scale_y, offset_x, offset_y) in NDC
-
-out vec2 vUV;
-out vec4 vColor;
-
-void main() {
-    vec2 ndc = aPos * uTransform.xy + uTransform.zw;
-    gl_Position = vec4(ndc, 0.0, 1.0);
-    vUV = aUV;
-    vColor = aColor;
-}
-)GLSL";
-
-constexpr const char* kHudFragmentShader = R"GLSL(#version 300 es
-precision highp float;
-
-in vec2 vUV;
-in vec4 vColor;
-
-uniform sampler2D uTex;
-uniform int uMode;           // 0 = textured/solid quad, 1 = anti-aliased SDF glass circle
-uniform vec4 uCircleParams;  // (inner_r, fill_alpha, border_alpha, highlight_alpha)
-
-out vec4 FragColor;
-
-void main() {
-    if (uMode == 1) {
-        vec2 p = vUV * 2.0 - 1.0;
-        float d = length(p);
-        float aa = max(fwidth(d), 0.018);
-        float disc = 1.0 - smoothstep(1.0 - aa, 1.0, d);
-        float ring = disc * smoothstep(uCircleParams.x - aa, uCircleParams.x, d);
-        float spec = smoothstep(0.65, -0.55, p.y) * uCircleParams.w * disc;
-        float alpha = clamp(disc * uCircleParams.y + ring * uCircleParams.z + spec, 0.0, 1.0) * vColor.a;
-        vec3 col = mix(vColor.rgb, vec3(1.0), clamp(ring * 0.65 + spec * 1.4, 0.0, 1.0));
-        FragColor = vec4(col, alpha);
-    } else {
-        vec4 tex = texture(uTex, vUV);
-        FragColor = tex * vColor;
-    }
-}
-)GLSL";
 
 GLuint compile_hud_shader(const GlApi& gl, GLenum type, const char* src, std::string& err) {
     const GLuint sh = gl.CreateShader(type);
@@ -117,11 +68,11 @@ void HudRenderer::screen_to_virtual(float sx,
 }
 
 bool HudRenderer::compile_program(std::string& error_out) {
-    const GLuint vs = compile_hud_shader(*gl_, GL_VERTEX_SHADER, kHudVertexShader, error_out);
+    const GLuint vs = compile_hud_shader(*gl_, GL_VERTEX_SHADER, shaders::kHudVertexShaderSrc, error_out);
     if (vs == 0) {
         return false;
     }
-    const GLuint fs = compile_hud_shader(*gl_, GL_FRAGMENT_SHADER, kHudFragmentShader, error_out);
+    const GLuint fs = compile_hud_shader(*gl_, GL_FRAGMENT_SHADER, shaders::kHudFragmentShaderSrc, error_out);
     if (fs == 0) {
         gl_->DeleteShader(vs);
         return false;
@@ -149,6 +100,9 @@ bool HudRenderer::compile_program(std::string& error_out) {
     u_tex_ = gl_->GetUniformLocation(program_, "uTex");
     u_mode_ = gl_->GetUniformLocation(program_, "uMode");
     u_circle_params_ = gl_->GetUniformLocation(program_, "uCircleParams");
+    u_box_params_ = gl_->GetUniformLocation(program_, "uBoxParams");
+    u_border_color_ = gl_->GetUniformLocation(program_, "uBorderColor");
+    u_shadow_params_ = gl_->GetUniformLocation(program_, "uShadowParams");
     return true;
 }
 
@@ -356,15 +310,61 @@ void HudRenderer::draw_solid_rect(float x, float y, float w, float h, const Colo
     draw_textured_rect(textures_->white_texture(), x, y, w, h, 0.0f, 0.0f, 1.0f, 1.0f, color);
 }
 
+void HudRenderer::draw_rounded_panel(float x,
+                                     float y,
+                                     float w,
+                                     float h,
+                                     const ColorRGBA4& fill,
+                                     const ColorRGBA4& border,
+                                     float border_px,
+                                     float corner_radius,
+                                     float shadow_blur,
+                                     float shadow_off_x,
+                                     float shadow_off_y,
+                                     float shadow_alpha) {
+    const float max_r = std::max(0.0f, std::min(w, h) * 0.5f);
+    const float r = std::clamp(corner_radius, 0.0f, max_r);
+    const float pad = std::max(shadow_blur, 2.0f) + std::max(std::abs(shadow_off_x), std::abs(shadow_off_y)) + 2.0f;
+    const float qx = x - pad;
+    const float qy = y - pad;
+    const float qw = w + pad * 2.0f;
+    const float qh = h + pad * 2.0f;
+    const float half_qw = qw * 0.5f;
+    const float half_qh = qh * 0.5f;
+
+    flush_batch(textures_->white_texture());
+    gl_->Uniform1i(u_mode_, 2);
+    gl_->Uniform4f(u_box_params_, w, h, r, std::max(border_px, 0.0f));
+    gl_->Uniform4f(u_border_color_, border.r, border.g, border.b, border.a);
+    gl_->Uniform4f(u_shadow_params_, std::max(shadow_blur, 1.0f), shadow_off_x, shadow_off_y,
+                   std::clamp(shadow_alpha, 0.0f, 1.0f));
+    draw_textured_rect(textures_->white_texture(),
+                       qx, qy, qw, qh,
+                       -half_qw, -half_qh, half_qw, half_qh,
+                       fill);
+    flush_batch(textures_->white_texture());
+    gl_->Uniform1i(u_mode_, 0);
+}
+
 void HudRenderer::draw_bordered_panel(float x,
                                       float y,
                                       float w,
                                       float h,
                                       const ColorRGBA4& fill,
                                       const ColorRGBA4& border,
-                                      float border_px) {
-    draw_solid_rect(x - border_px, y - border_px, w + 2.0f * border_px, h + 2.0f * border_px, border);
-    draw_solid_rect(x, y, w, h, fill);
+                                      float border_px,
+                                      float corner_radius,
+                                      float shadow_alpha) {
+    const float auto_r = (h <= 60.0f)
+        ? std::min(h * 0.34f, 11.0f)
+        : std::clamp(std::min(w, h) * 0.055f, 10.0f, 16.0f);
+    const float r = (corner_radius >= 0.0f) ? corner_radius : auto_r;
+    const float thin_border = std::clamp(border_px * 0.72f, 1.0f, 2.0f);
+    const ColorRGBA4 soft_border{border.r, border.g, border.b, border.a * 0.78f};
+    const float s_blur = (h <= 60.0f) ? 6.0f : 12.0f;
+    const float s_off_y = (h <= 60.0f) ? 2.0f : 4.0f;
+    draw_rounded_panel(x, y, w, h, fill, soft_border, thin_border, r,
+                       s_blur, 0.0f, s_off_y, shadow_alpha);
 }
 
 void HudRenderer::draw_sprite_centered(const TextureEntry& tex,
@@ -555,12 +555,15 @@ void HudRenderer::draw_touch_controls(const hb::input::VirtualAnalogVisualState&
     draw_sdf_circle(ui.knob_x_px, ui.knob_y_px, ui.knob_radius_px * 0.22f, knob_tint,
                     0.0f, ui.active ? 0.55f : 0.35f, 0.0f, 0.0f);
 
-    // Bottom-right minimalist RESET button (consistent translucent style with MENU)
-    const float border_px = std::max(1.5f, 2.0f * vp_scale_);
-    draw_bordered_panel(ui.reset_x_px, ui.reset_y_px, ui.reset_w_px, ui.reset_h_px,
-                        ColorRGBA4{0.08f, 0.12f, 0.22f, ui.reset_pressed ? 0.82f : 0.52f},
-                        ColorRGBA4{0.76f, 0.86f, 0.98f, ui.reset_pressed ? 0.95f : 0.62f},
-                        border_px);
+    // Bottom-right minimalist rounded RESET button (consistent translucent style with MENU)
+    const float border_px = std::clamp(1.35f * vp_scale_, 1.0f, 2.5f);
+    const float reset_radius = std::clamp(ui.reset_h_px * 0.30f, 8.0f, 18.0f);
+    const float shadow_blur = std::clamp(6.0f * vp_scale_, 4.0f, 14.0f);
+    const float shadow_off_y = std::clamp(2.0f * vp_scale_, 1.5f, 5.0f);
+    draw_rounded_panel(ui.reset_x_px, ui.reset_y_px, ui.reset_w_px, ui.reset_h_px,
+                       ColorRGBA4{0.08f, 0.12f, 0.22f, ui.reset_pressed ? 0.82f : 0.52f},
+                       ColorRGBA4{0.76f, 0.86f, 0.98f, ui.reset_pressed ? 0.80f : 0.48f},
+                       border_px, reset_radius, shadow_blur, 0.0f, shadow_off_y, 0.28f);
     const BitmapFont* f = pick_font(font_28_);
     const float line_h = f ? static_cast<float>(f->data().line_height) : 46.0f;
     const float text_scale = (ui.reset_h_px * 0.44f) / std::max(line_h, 1.0f);

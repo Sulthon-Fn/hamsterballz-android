@@ -105,6 +105,15 @@ struct BallShadowParams {
                                                        const RaceBackdropConfig& backdrop,
                                                        hb::core::ColorRGB world_ambient);
 
+/**
+ * Evaluates effective face lighting luminance (matches kWorldFragmentShaderSrc ambient +
+ * directional + side-face contrast model) for deterministic top-vs-side contrast checks.
+ */
+[[nodiscard]] float evaluate_face_lighting_luma(const RaceLightingConfig& lt,
+                                                const hb::math::Vec3& normal,
+                                                const hb::math::Vec3& light_dir,
+                                                float mat_ambient = 0.45f);
+
 /** Classifies Blinn-Phong specular, Fresnel rim, and emissive boost per MeshGeom surface. */
 [[nodiscard]] SurfaceMaterialParams classify_surface_material(const hb::core::MeshGeom& geom,
                                                               bool is_neon_race);

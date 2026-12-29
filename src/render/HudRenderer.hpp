@@ -76,7 +76,21 @@ private:
                              float h,
                              const ColorRGBA4& fill,
                              const ColorRGBA4& border,
-                             float border_px = 2.0f);
+                             float border_px = 2.0f,
+                             float corner_radius = -1.0f,
+                             float shadow_alpha = 0.28f);
+    void draw_rounded_panel(float x,
+                            float y,
+                            float w,
+                            float h,
+                            const ColorRGBA4& fill,
+                            const ColorRGBA4& border,
+                            float border_px,
+                            float corner_radius,
+                            float shadow_blur,
+                            float shadow_off_x,
+                            float shadow_off_y,
+                            float shadow_alpha);
     void draw_textured_rect(GLuint tex_id,
                             float x,
                             float y,
@@ -137,6 +151,9 @@ private:
     GLint u_tex_ = -1;
     GLint u_mode_ = -1;
     GLint u_circle_params_ = -1;
+    GLint u_box_params_ = -1;
+    GLint u_border_color_ = -1;
+    GLint u_shadow_params_ = -1;
     GLuint vao_ = 0;
     GLuint vbo_ = 0;
     GLuint ebo_ = 0;

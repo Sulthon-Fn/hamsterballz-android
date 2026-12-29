@@ -39,11 +39,13 @@ hb::physics::CollisionTriangle make_tri(hb::math::Vec3 a, hb::math::Vec3 b, hb::
 }
 
 void test_gles3_shader_validation() {
-    const std::pair<const char*, const char*> shaders[4] = {
+    const std::pair<const char*, const char*> shaders[6] = {
         {"kWorldVertexShaderSrc",   hb::render::shaders::kWorldVertexShaderSrc},
         {"kWorldFragmentShaderSrc", hb::render::shaders::kWorldFragmentShaderSrc},
         {"kSkyVertexShaderSrc",     hb::render::shaders::kSkyVertexShaderSrc},
         {"kSkyFragmentShaderSrc",   hb::render::shaders::kSkyFragmentShaderSrc},
+        {"kHudVertexShaderSrc",     hb::render::shaders::kHudVertexShaderSrc},
+        {"kHudFragmentShaderSrc",   hb::render::shaders::kHudFragmentShaderSrc},
     };
     const char* forbidden_legacy[4] = {
         "gl_FragColor",
@@ -76,6 +78,23 @@ void test_gles3_shader_validation() {
     for (const char* u : required_uniforms) {
         expect_true(wf.find(u) != std::string_view::npos,
                     std::string("World fragment shader defines uniform ") + u);
+    }
+    expect_true(wf.find("dFdx") != std::string_view::npos && wf.find("dFdy") != std::string_view::npos,
+                "World fragment shader uses dFdx/dFdy micro-bevel softening");
+    expect_true(wf.find("vibranceMask") != std::string_view::npos,
+                "World fragment shader includes dark-preserving vibrance curve");
+
+    const std::string_view hf(hb::render::shaders::kHudFragmentShaderSrc);
+    const char* required_hud_tokens[] = {
+        "sdRoundedBox",
+        "uBoxParams",
+        "uBorderColor",
+        "uShadowParams",
+        "uMode == 2",
+    };
+    for (const char* tok : required_hud_tokens) {
+        expect_true(hf.find(tok) != std::string_view::npos,
+                    std::string("HUD fragment shader defines ") + tok);
     }
 }
 
@@ -253,6 +272,34 @@ void test_lighting_and_material_classification() {
     const std::string_view wf(hb::render::shaders::kWorldFragmentShaderSrc);
     expect_true(wf.find("vec3 lit = clamp(emissiveTerm + ambientTerm + diffuseAccum, 0.0, 1.0);") != std::string_view::npos,
                 "World fragment shader clamps lit term to [0, 1] to prevent pale blowout");
+
+    // Verify top vs lit-side vs shadowed-side face contrast separation on non-Neon races vs dark Neon Race
+    const hb::math::Vec3 key_l = hb::math::Vec3{0.45f, 0.78f, -0.43f}.normalized();
+    const hb::math::Vec3 n_top{0.0f, 1.0f, 0.0f};
+    const hb::math::Vec3 n_lit_side = hb::math::Vec3{key_l.x, 0.0f, key_l.z}.normalized();
+    const hb::math::Vec3 n_shadow_side = -n_lit_side;
+
+    const auto d3_bd = hb::render::resolve_race_backdrop("Level3", {0.3f, 0.7f, 0.4f});
+    const auto d3_lt = hb::render::resolve_race_lighting("Level3", d3_bd, {0.55f, 0.55f, 0.55f});
+    const float d3_top = hb::render::evaluate_face_lighting_luma(d3_lt, n_top, key_l);
+    const float d3_lit = hb::render::evaluate_face_lighting_luma(d3_lt, n_lit_side, key_l);
+    const float d3_shd = hb::render::evaluate_face_lighting_luma(d3_lt, n_shadow_side, key_l);
+    expect_true(d3_top > d3_lit && d3_lit > d3_shd,
+                "Dizzy Race preserves top > lit-side > shadowed-side ordering");
+    expect_true((d3_top - d3_shd) >= 0.28f && (d3_lit - d3_shd) >= 0.14f,
+                "Dizzy Race has strong architectural face contrast separation");
+
+    const float w1_top = hb::render::evaluate_face_lighting_luma(w1_lt, n_top, key_l);
+    const float w1_lit = hb::render::evaluate_face_lighting_luma(w1_lt, n_lit_side, key_l);
+    const float w1_shd = hb::render::evaluate_face_lighting_luma(w1_lt, n_shadow_side, key_l);
+    expect_true(w1_top > w1_lit && w1_lit > w1_shd && (w1_top - w1_shd) >= 0.28f,
+                "Warm-up Race maintains strong top-vs-side lighting contrast");
+
+    const float neon_top = hb::render::evaluate_face_lighting_luma(neon_lt, n_top, key_l);
+    const float neon_lit = hb::render::evaluate_face_lighting_luma(neon_lt, n_lit_side, key_l);
+    const float neon_shd = hb::render::evaluate_face_lighting_luma(neon_lt, n_shadow_side, key_l);
+    expect_true(neon_top <= 0.22f && neon_lit <= 0.22f && neon_shd <= 0.05f,
+                "Neon Race remains genuinely dark across top, lit-side, and shadowed-side faces");
 
     hb::core::MeshGeom glass_g;
     glass_g.name = "N:GLASS";
