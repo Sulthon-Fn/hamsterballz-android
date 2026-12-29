@@ -7354,12 +7354,12 @@ void test_race15_horizontal_gears_and_yellow_arrow_biggear() {
         EXPECT_TRUE(std::abs(abt.z) > 0.999f);
         EXPECT_TRUE(ebt.scale == 1.0f);
 
-        // Spin: gear -1.0 deg/tick (direction_sign = -1), BigGear +0.5 deg/tick (old 0.020 rad = 1.146 deg/tick)
+        // Spin: gear -1.0 deg/tick (direction_sign = -1), BigGear -0.5 deg/tick (direction_sign = -1)
         for (int t = 0; t < 50; ++t) {
             dw.step_kinematics_pre_physics();
         }
         EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle + 50.0f * hb::game::DynamicWorld::kGearAngularSpeed) < 1e-4f);
-        EXPECT_TRUE(std::abs(dw.entities()[2].anim_angle - 50.0f * hb::game::DynamicWorld::kBigGearAngularSpeed) < 1e-4f);
+        EXPECT_TRUE(std::abs(dw.entities()[2].anim_angle + 50.0f * hb::game::DynamicWorld::kBigGearAngularSpeed) < 1e-4f);
         EXPECT_TRUE(hb::game::DynamicWorld::kBigGearAngularSpeed < hb::game::DynamicWorld::kGearAngularSpeed);
         EXPECT_TRUE(hb::game::DynamicWorld::kBigGearAngularSpeed < 0.020f);
 
@@ -7500,7 +7500,7 @@ void test_race15_horizontal_gears_and_yellow_arrow_biggear() {
             const auto& e = dw.entities()[i];
             EXPECT_TRUE(e.scale == 1.0f);
             EXPECT_TRUE(std::abs(hb::game::DynamicWorld::gear_axle_world_dir(e).z) > 0.999f);
-            EXPECT_TRUE(std::abs(e.anim_angle - hb::game::DynamicWorld::kBigGearAngularSpeed) < 1e-6f);
+            EXPECT_TRUE(std::abs(e.anim_angle + hb::game::DynamicWorld::kBigGearAngularSpeed) < 1e-6f);
             min_z = std::min(min_z, e.position.z - 32.0f);
             max_z = std::max(max_z, e.position.z + 32.0f);
         }
@@ -7577,6 +7577,140 @@ void test_race15_horizontal_gears_and_yellow_arrow_biggear() {
 #endif
 }
 
+void test_race15_pipe_junction_no_gear_clipping_and_drop() {
+    const hb::math::Vec3 j_top{1230.4f, -1720.0f, -1827.3f};
+    const hb::math::Vec3 j_drop{0.0f, -500.0f, 0.0f};
+    constexpr float kProbeRadius = 60.0f;
+
+    // 1. CI-safe synthetic: DX LH yaw negation puts BIGGEAR08/09 parallel to diagonal wall,
+    //    keeping the 3-way spherical pipe junction interior completely clear.
+    {
+        hb::core::MeshWorld world;
+        hb::core::RefPoint bg8 = make_ref("BIGGEAR08", 1043.4f, -1721.8f, -1633.4f);
+        bg8.rotation = {0.0f, -45.0f, 0.0f};
+        hb::core::RefPoint bg9 = make_ref("BIGGEAR09", 1043.4f, -2250.1f, -1633.4f);
+        bg9.rotation = {0.0f, 135.0f, 0.0f};
+        world.ref_points.push_back(bg8);
+        world.ref_points.push_back(bg9);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "LevelImpossible");
+        EXPECT_TRUE(dw.size() == 2);
+
+        const hb::math::Vec3 a8 = hb::game::DynamicWorld::gear_axle_world_dir(dw.entities()[0]);
+        const hb::math::Vec3 a9 = hb::game::DynamicWorld::gear_axle_world_dir(dw.entities()[1]);
+        EXPECT_TRUE(a8.x > 0.69f && a8.z < -0.69f && std::abs(a8.y) < 1e-3f);   // (+0.707, 0, -0.707)
+        EXPECT_TRUE(a9.x < -0.69f && a9.z > 0.69f && std::abs(a9.y) < 1e-3f);   // (-0.707, 0, +0.707)
+        EXPECT_TRUE(a8.dot(a9) < -0.999f);
+
+        // Register synthetic disc box collider matching LevelImpossible-BigGear bounds [-32,32]x[-293,293]x[-293,293]
+        auto disc_cw = std::make_shared<hb::physics::CollisionWorld>();
+        std::vector<hb::physics::CollisionTriangle> tris;
+        auto push_quad = [&](hb::math::Vec3 p0, hb::math::Vec3 p1, hb::math::Vec3 p2, hb::math::Vec3 p3) {
+            hb::physics::CollisionTriangle t1;
+            t1.v0 = p0;
+            t1.v1 = p1;
+            t1.v2 = p2;
+            hb::physics::CollisionTriangle t2;
+            t2.v0 = p0;
+            t2.v1 = p2;
+            t2.v2 = p3;
+            tris.push_back(t1);
+            tris.push_back(t2);
+        };
+        push_quad({-32.0f, -293.0f, -293.0f}, {-32.0f, 293.0f, -293.0f}, {-32.0f, 293.0f, 293.0f}, {-32.0f, -293.0f, 293.0f});
+        push_quad({32.0f, -293.0f, 293.0f}, {32.0f, 293.0f, 293.0f}, {32.0f, 293.0f, -293.0f}, {32.0f, -293.0f, -293.0f});
+        disc_cw->build_from_triangles(std::move(tris));
+        dw.register_prefab_collider("Levels/LevelImpossible-BigGear.MESHWORLD", disc_cw);
+
+        std::vector<hb::physics::DynamicColliderInstance> dcs;
+        dw.collect_colliders(dcs);
+        hb::physics::CollisionWorld empty_cw;
+        const auto sweep = empty_cw.sweep_sphere_with_dynamics(j_top, j_drop, kProbeRadius, dcs, 0.0f);
+        EXPECT_TRUE(!sweep.hit);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (fs::exists(levels_dir / "LevelImpossible.MESHWORLD") &&
+        fs::exists(levels_dir / "LevelImpossible-BigGear.MESHWORLD")) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(
+            (levels_dir / "LevelImpossible.MESHWORLD").string());
+        EXPECT_TRUE(loaded.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(loaded.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(loaded.world, "LevelImpossible");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        const hb::game::DynamicEntity* bg8 = nullptr;
+        const hb::game::DynamicEntity* bg9 = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.name == "BIGGEAR08") bg8 = &e;
+            if (e.name == "BIGGEAR09") bg9 = &e;
+        }
+        EXPECT_TRUE(bg8 != nullptr && bg9 != nullptr);
+        if (bg8 != nullptr && bg9 != nullptr) {
+            const hb::math::Vec3 a8 = hb::game::DynamicWorld::gear_axle_world_dir(*bg8);
+            const hb::math::Vec3 a9 = hb::game::DynamicWorld::gear_axle_world_dir(*bg9);
+            EXPECT_TRUE(a8.x > 0.69f && a8.z < -0.69f && std::abs(a8.y) < 1e-2f);
+            EXPECT_TRUE(a9.x < -0.69f && a9.z > 0.69f && std::abs(a9.y) < 1e-2f);
+        }
+
+        // 2. Across rotation phases t=0,90,180,270, NO Gear/BigGear intersects the downward pipe interior
+        hb::physics::CollisionWorld empty_cw;
+        for (int phase = 0; phase < 4; ++phase) {
+            std::vector<hb::physics::DynamicColliderInstance> dcs;
+            dw.collect_colliders(dcs);
+            const auto sweep = empty_cw.sweep_sphere_with_dynamics(j_top, j_drop, kProbeRadius, dcs, 0.0f);
+            EXPECT_TRUE(!sweep.hit);
+            for (int k = 0; k < 90; ++k) {
+                dw.step_kinematics_pre_physics();
+            }
+        }
+
+        // 3. Full physics drop from BOTH left (G44) and right (G91) incoming pipes with live rotating gears
+        struct PipeEntry {
+            hb::math::Vec3 pos;
+            hb::math::Vec3 vel;
+        };
+        const PipeEntry entries[] = {
+            {{780.0f, -1240.0f, -1740.0f}, {2.0f, -1.0f, -0.5f}},
+            {{1175.0f, -1260.0f, -1350.0f}, {0.5f, -1.0f, -2.0f}},
+        };
+        for (const auto& entry : entries) {
+            dw.reset();
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, entry.pos);
+            b.velocity = entry.vel;
+            float min_y = b.position.y;
+            bool hit_popout = false;
+            bool hit_dyn = false;
+            for (int t = 0; t < 400; ++t) {
+                dw.step_kinematics_pre_physics();
+                std::vector<hb::physics::DynamicColliderInstance> dcs;
+                dw.collect_colliders(dcs);
+                std::vector<hb::physics::PhysicsEvent> pevs;
+                hb::physics::BallPhysics::step_fixed(b, cw, &pevs, dcs);
+                min_y = std::min(min_y, b.position.y);
+                for (const auto& ev : pevs) {
+                    if (ev.detail == "DYNAMIC_SURFACE") hit_dyn = true;
+                    if (ev.trigger == hb::physics::TriggerKind::PopOut) hit_popout = true;
+                }
+                if (b.needs_respawn) {
+                    break;
+                }
+            }
+            EXPECT_TRUE(min_y < -2300.0f);
+            EXPECT_TRUE(hit_popout);
+            EXPECT_TRUE(!hit_dyn);
+            EXPECT_TRUE(!b.needs_respawn);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -7622,6 +7756,7 @@ int main() {
     test_race13_sky_cp_h_chaser_ball();
     test_race14_mousetraps_and_cpc_tipper_palette();
     test_race15_horizontal_gears_and_yellow_arrow_biggear();
+    test_race15_pipe_junction_no_gear_clipping_and_drop();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

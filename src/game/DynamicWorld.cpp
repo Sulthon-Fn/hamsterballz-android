@@ -113,13 +113,15 @@ hb::math::Quat base_rotation_quat(const hb::math::Vec3& rot_rad) {
         .normalized();
 }
 
-// Gear / BigGear (LevelImpossible) base orientation: Rz(rot.x) * Ry(rot.y) * Rx(rot.z).
+// Gear / BigGear (LevelImpossible) base orientation: Rz(rot.x) * Ry(-rot.y) * Rx(rot.z).
 // Local +X is the gear axle (prefab discs lie in the YZ plane), so rot.x = +-90 deg lays
-// the spiral discs flat (axle = world +-Y) while BIGGEAR-TOUCH (-105.7, 90, 0) stays Z-axial.
+// the spiral discs flat (axle = world +-Y), BIGGEAR-TOUCH (-105.7, 90, 0) stays Z-axial,
+// and negating rot.y converts DX LH yaw to RH (fixing BIGGEAR08/09 at 45/135 deg so they
+// sit parallel to the diagonal wall instead of clipping the spherical pipe junction).
 hb::math::Quat entity_base_rotation_quat(const DynamicEntity& e) {
     if (e.kind == DynamicEntityKind::Gear || e.kind == DynamicEntityKind::BigGear) {
         return (hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, e.base_rot_rad.x) *
-                hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, e.base_rot_rad.y) *
+                hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, -e.base_rot_rad.y) *
                 hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, e.base_rot_rad.z))
             .normalized();
     }
@@ -1789,6 +1791,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.scale = 1.0f;
             e.radius = 293.0f;
             e.param_speed = kBigGearAngularSpeed;
+            // Match Gear_Update (0x0043E600) decrement; preserves BIGGEAR-TOUCH world spin after Ry(-rot.y).
+            e.direction_sign = -1.0f;
         } else if (starts_with(match_name, "GEAR")) {
             e.kind = DynamicEntityKind::Gear;
             e.primary_asset = "Levels/LevelImpossible-Gear.MESHWORLD";
