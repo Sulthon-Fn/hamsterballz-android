@@ -113,6 +113,19 @@ hb::math::Quat base_rotation_quat(const hb::math::Vec3& rot_rad) {
         .normalized();
 }
 
+// Gear / BigGear (LevelImpossible) base orientation: Rz(rot.x) * Ry(rot.y) * Rx(rot.z).
+// Local +X is the gear axle (prefab discs lie in the YZ plane), so rot.x = +-90 deg lays
+// the spiral discs flat (axle = world +-Y) while BIGGEAR-TOUCH (-105.7, 90, 0) stays Z-axial.
+hb::math::Quat entity_base_rotation_quat(const DynamicEntity& e) {
+    if (e.kind == DynamicEntityKind::Gear || e.kind == DynamicEntityKind::BigGear) {
+        return (hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, e.base_rot_rad.x) *
+                hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, e.base_rot_rad.y) *
+                hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, e.base_rot_rad.z))
+            .normalized();
+    }
+    return base_rotation_quat(e.base_rot_rad);
+}
+
 hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float angle2) {
     switch (e.kind) {
         case DynamicEntityKind::Wobbly:
@@ -170,7 +183,7 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
 }
 
 hb::math::Quat compute_entity_world_rot(const DynamicEntity& e, float angle1, float angle2) {
-    return (base_rotation_quat(e.base_rot_rad) * anim_rotation_quat(e, angle1, angle2)).normalized();
+    return (entity_base_rotation_quat(e) * anim_rotation_quat(e, angle1, angle2)).normalized();
 }
 
 bool is_walkable_meshworld_kind(DynamicEntityKind kind) noexcept {
@@ -1107,6 +1120,10 @@ hb::math::Vec3 DynamicWorld::fan_forward_dir(const DynamicEntity& e) {
     return fan_facing_quat(e).rotate({-1.0f, 0.0f, 0.0f}).normalized({-1.0f, 0.0f, 0.0f});
 }
 
+hb::math::Vec3 DynamicWorld::gear_axle_world_dir(const DynamicEntity& e) {
+    return entity_base_rotation_quat(e).rotate({1.0f, 0.0f, 0.0f}).normalized({1.0f, 0.0f, 0.0f});
+}
+
 hb::math::Vec3 DynamicWorld::bonk_head_world_pos(const DynamicEntity& e) {
     // Level5-Bonk.MESHWORLD mallet head center (matches IMPACT refpoint (0, -82.99, -254.32) and head AABB).
     return e.position + e.world_rot.rotate({0.0f, -40.0f, -254.32f});
@@ -1767,12 +1784,19 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "BIGGEAR")) {
             e.kind = DynamicEntityKind::BigGear;
             e.primary_asset = "Levels/LevelImpossible-BigGear.MESHWORLD";
-            e.scale = 0.5f;  // Per factory_objects_comprehensive.md (0x3F000000 = 0.5f)
-            e.radius = 110.0f;
+            // CreateMechanicalObjects (0x417FE0): obj+0x10F4 = 0.5f is the spin rate (deg/tick), NOT mesh scale.
+            // Prefab is 64 units wide: BIGGEAR-TOUCH triplets are spaced 64 apart and tile the yellow-arrow gap.
+            e.scale = 1.0f;
+            e.radius = 293.0f;
+            e.param_speed = kBigGearAngularSpeed;
         } else if (starts_with(match_name, "GEAR")) {
             e.kind = DynamicEntityKind::Gear;
             e.primary_asset = "Levels/LevelImpossible-Gear.MESHWORLD";
-            e.radius = 85.0f;
+            e.radius = 146.5f;
+            e.param_speed = kGearAngularSpeed;
+            // Match Gear_Update (0x0043E600): decrement angle so flanking left gears spin CW
+            // and right gears spin CCW from the Race 15 top-down LH camera view.
+            e.direction_sign = -1.0f;
         } else if (starts_with(match_name, "ROTATOR")) {
             e.kind = DynamicEntityKind::Rotator;
             e.primary_asset = "Levels/LevelImpossible-Rotator.MESHWORLD";
@@ -2261,8 +2285,10 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         }
         case DynamicEntityKind::Gear:
+            e.anim_angle += kGearAngularSpeed * e.direction_sign;
+            break;
         case DynamicEntityKind::BigGear:
-            e.anim_angle += 0.020f * e.direction_sign;
+            e.anim_angle += kBigGearAngularSpeed * e.direction_sign;
             break;
         case DynamicEntityKind::Rotator:
             e.anim_angle += 0.024f * e.direction_sign;
@@ -4098,7 +4124,10 @@ void DynamicWorld::collect_render_items(float interp_alpha,
         const hb::math::Vec3 pos = hb::math::Vec3::lerp(e.prev_position, e.position, t);
         const float angle = lerp_angle(e.prev_anim_angle, e.anim_angle, t);
         const float angle2 = lerp_angle(e.prev_anim_angle_secondary, e.anim_angle_secondary, t);
-        const hb::math::Mat4 base_m = hb::math::Mat4::translate(pos) * base_rotation_matrix(e.base_rot_rad);
+        const hb::math::Mat4 base_m = hb::math::Mat4::translate(pos) *
+                                      ((e.kind == DynamicEntityKind::Gear || e.kind == DynamicEntityKind::BigGear)
+                                           ? hb::math::Mat4::from_quat(entity_base_rotation_quat(e))
+                                           : base_rotation_matrix(e.base_rot_rad));
 
         if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
             out_items.push_back(DynamicRenderItem{

@@ -326,6 +326,9 @@ public:
     static constexpr float kFollowBallDirectChaseDist = 240.0f;  // switch from BALLPATH lookahead to direct player pursuit
     static constexpr float kFollowBallMinKnockback = 3.2f;       // strong elastic billiard knockback on player hit
     static constexpr float kFollowBallFallDespawnDepth = 600.0f; // mark fallen once deep below spawn Y
+    // Race 15 (LevelImpossible): Gear_ctor/CreateMechanicalObjects spin rates (deg/tick @ 100 Hz)
+    static constexpr float kGearAngularSpeed = 1.0f * hb::math::kDegToRad;     // GEAR: 1.0 deg/tick
+    static constexpr float kBigGearAngularSpeed = 0.5f * hb::math::kDegToRad;  // BIGGEAR (+0x10F4 = 0.5): 0.5 deg/tick
 
     void clear();
 
@@ -425,6 +428,8 @@ public:
     /** Shared orientation helpers (single source of truth for rendering, physics, and tests). */
     [[nodiscard]] static hb::math::Quat fan_facing_quat(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 fan_forward_dir(const DynamicEntity& e);
+    /** World-space gear axle (local +X after base rotation Rz*Ry*Rx) for Gear / BigGear entities. */
+    [[nodiscard]] static hb::math::Vec3 gear_axle_world_dir(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 bonk_head_world_pos(const DynamicEntity& e);
     [[nodiscard]] static hb::math::Vec3 speed_cylinder_boost_dir(const DynamicEntity& e);
     [[nodiscard]] static float eval_mace_angle(float phase) noexcept;

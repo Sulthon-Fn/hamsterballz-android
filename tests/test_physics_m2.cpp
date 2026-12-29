@@ -840,7 +840,20 @@ void test_allrace_medium_fall_slow_and_fatal_fall() {
     constexpr float kR = hb::physics::BallState::kNormalRadius;
     std::vector<hb::physics::PhysicsEvent> events;
 
-    // 1. Low fall (100u < 180u): no slow, no shatter
+    // 0. Gamerule constants: fatal fall height reduced by exactly 25% (360 -> 270); medium = 0.5 * fatal
+    expect_true(std::abs(hb::physics::BallState::kFatalFallHeight - 0.75f * 360.0f) < 1e-4f &&
+                    std::abs(hb::physics::BallState::kFatalFallHeight - 270.0f) < 1e-4f,
+                "kFatalFallHeight == 0.75 * old 360 == 270");
+    expect_true(std::abs(hb::physics::BallState::kMediumFallHeight -
+                         0.5f * hb::physics::BallState::kFatalFallHeight) < 1e-4f &&
+                    std::abs(hb::physics::BallState::kMediumFallHeight - 135.0f) < 1e-4f,
+                "kMediumFallHeight == 0.5 * new fatal == 135");
+    expect_true(std::abs(hb::physics::BallState::kFatalImpactNormalSpeed -
+                         std::sqrt(0.75f) * 12.0f) < 0.02f &&
+                    std::abs(hb::physics::BallState::kFatalImpactSpeedMinFallRadii - 0.75f * 8.0f) < 1e-4f,
+                "Impact-speed shatter fallback synced: v = sqrt(0.75)*12, min fall = 0.75*8 radii");
+
+    // 1. Low fall (100u < 135u): no slow, no shatter
     {
         hb::physics::BallState ball;
         hb::physics::BallPhysics::reset(ball, {0.0f, kR + 100.0f, 0.0f});
@@ -898,7 +911,7 @@ void test_allrace_medium_fall_slow_and_fatal_fall() {
                     "trigger_shatter clears active slow debuff immediately");
     }
 
-    // 3. Fatal fall (400u >= 360u): triggers instant shatter with 100-tick hold
+    // 3. Fatal fall (400u >= 270u): triggers instant shatter with 100-tick hold
     {
         hb::physics::BallState ball;
         hb::physics::BallPhysics::reset(ball, {0.0f, kR + 400.0f, 0.0f});
@@ -908,7 +921,43 @@ void test_allrace_medium_fall_slow_and_fatal_fall() {
             if (ball.needs_respawn) break;
         }
         expect_true(ball.needs_respawn && ball.death_pending && ball.shatter_hold_ticks == 100,
-                    "Fatal fall (400u >= 360u) triggers instant shatter with 100-tick hold");
+                    "Fatal fall (400u >= 270u) triggers instant shatter with 100-tick hold");
+    }
+
+    // 3b. New 25%-lower threshold: 250u (formerly medium-adjacent, still < 270) = slow only, NO shatter;
+    //     272u (>= 0.75 * old 360 = 270, previously survivable) now shatters.
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, kR + 250.0f, 0.0f});
+        events.clear();
+        for (int t = 0; t < 180; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            if (ball.on_ground || ball.needs_respawn) break;
+        }
+        expect_true(ball.on_ground && !ball.needs_respawn && ball.slow_timer == 50,
+                    "Fall of 250u (< 270u fatal, >= 135u medium) is a 40% slow, not a shatter");
+    }
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, kR + 272.0f, 0.0f});
+        events.clear();
+        for (int t = 0; t < 180; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            if (ball.needs_respawn) break;
+        }
+        expect_true(ball.needs_respawn && ball.death_pending && ball.shatter_hold_ticks == 100,
+                    "Fall of 272u (>= 0.75 * old fatal 360) now shatters instantly");
+    }
+    // 3c. Medium window starts at the new 135u: 150u fall (previously safe/no slow) now slows
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, kR + 150.0f, 0.0f});
+        for (int t = 0; t < 180; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (ball.on_ground) break;
+        }
+        expect_true(ball.on_ground && !ball.needs_respawn && ball.slow_timer == 50,
+                    "Fall of 150u (>= new medium 135u) triggers the 0.5s 40% slow");
     }
 
     // 4. Gravity-plane-aware fall height (PlaneZ: gravity is +Z, up is -Z)
@@ -945,6 +994,99 @@ void test_allrace_medium_fall_slow_and_fatal_fall() {
     }
 }
 
+void test_race12_glass_half_slipperiness() {
+    std::cout << "\n=== Test: Race 12 N:GLASS slipperiness reduced by 50% ===\n";
+    using hb::physics::BallState;
+    constexpr float kOldTraction = 0.20f;
+    constexpr float kOldIceDamp = 0.9978f;
+
+    // Formula checks: traction & rolling-damping both moved exactly 50% toward normal floor values
+    expect_true(std::abs(BallState::kIceInputTraction - (kOldTraction + 0.5f * (1.0f - kOldTraction))) < 1e-5f,
+                "Glass input traction == 0.20 + 0.5*(1.00-0.20) == 0.60");
+    expect_true(std::abs(BallState::kIceRollingDamping -
+                         (kOldIceDamp + 0.5f * (BallState::kGroundRollingDamping - kOldIceDamp))) < 1e-5f,
+                "Glass rolling damping == old + 0.5*(normal - old) == 0.9934");
+    expect_true(BallState::kIceInputTraction < 1.0f &&
+                    BallState::kIceRollingDamping > BallState::kGroundRollingDamping,
+                "Glass is still slipperier than the normal floor (direction not inverted)");
+
+    auto make_world = [](const char* name) {
+        hb::core::MeshWorld mw;
+        hb::core::MeshGeom g;
+        g.name = name;
+        const uint32_t base = 0;
+        auto push_v = [&](float x, float y, float z) {
+            hb::core::MeshVertex v{};
+            v.x = x; v.y = y; v.z = z;
+            mw.vertices.push_back(v);
+        };
+        push_v(-5000.0f, 0.0f, -5000.0f);
+        push_v(-5000.0f, 0.0f, 5000.0f);
+        push_v(5000.0f, 0.0f, 5000.0f);
+        push_v(5000.0f, 0.0f, -5000.0f);
+        g.indices = {base, base + 1, base + 2, base, base + 2, base + 3};
+        mw.geoms.push_back(std::move(g));
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+        return cw;
+    };
+    const auto normal_cw = make_world("FLOOR");
+    const auto glass_cw = make_world("N:GLASS");
+
+    // Input force on ice is exactly 0.60x of normal (was 0.20x)
+    {
+        hb::physics::BallState bn;
+        hb::physics::BallState bg;
+        hb::physics::BallPhysics::reset(bn, {0.0f, 26.5f, 0.0f});
+        hb::physics::BallPhysics::reset(bg, {0.0f, 26.5f, 0.0f});
+        bg.on_ice = true;
+        hb::physics::BallPhysics::apply_force_v2(bn, {1.0f, 0.0f, 0.0f}, 0.12f);
+        hb::physics::BallPhysics::apply_force_v2(bg, {1.0f, 0.0f, 0.0f}, 0.12f);
+        expect_true(std::abs(bg.force_accum.x / bn.force_accum.x - 0.60f) < 1e-4f,
+                    "apply_force_v2 on glass yields 0.60x of normal-floor force (was 0.20x)");
+    }
+
+    // Behavioural: acceleration/steering on glass between old (0.20x) and normal (1.0x); still slicker
+    {
+        hb::physics::BallState bn;
+        hb::physics::BallState bg;
+        hb::physics::BallPhysics::reset(bn, {0.0f, 26.5f, 0.0f});
+        hb::physics::BallPhysics::reset(bg, {0.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 10; ++t) {
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        expect_true(bg.on_ice && bg.ice_timer > 0, "N:GLASS contact still sets on_ice");
+        for (int t = 0; t < 60; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(bn, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::apply_force_v2(bg, {1.0f, 0.0f, 0.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        expect_true(bg.velocity.x < bn.velocity.x && bg.velocity.x > bn.velocity.x * 0.45f,
+                    "Glass acceleration is slower than normal but stronger than old 0.20x model (glass=" +
+                        std::to_string(bg.velocity.x) + ", normal=" + std::to_string(bn.velocity.x) + ")");
+    }
+    // Coasting glide: still longer than normal, but shorter than the analytic old-damping glide
+    {
+        hb::physics::BallState bn;
+        hb::physics::BallState bg;
+        hb::physics::BallPhysics::reset(bn, {0.0f, 26.05f, 0.0f});
+        hb::physics::BallPhysics::reset(bg, {0.0f, 26.05f, 0.0f});
+        bn.velocity = {3.5f, 0.0f, 0.0f};
+        bg.velocity = {3.5f, 0.0f, 0.0f};
+        for (int t = 0; t < 250; ++t) {
+            hb::physics::BallPhysics::step_fixed(bn, normal_cw);
+            hb::physics::BallPhysics::step_fixed(bg, glass_cw);
+        }
+        const float old_glide = 3.5f * (1.0f - std::pow(kOldIceDamp, 250.0f)) / (1.0f - kOldIceDamp);
+        expect_true(bg.position.x > bn.position.x * 1.2f && bg.position.x < old_glide,
+                    "Glass coasting glide > 1.2x normal floor yet shorter than old glide (glass=" +
+                        std::to_string(bg.position.x) + ", normal=" + std::to_string(bn.position.x) +
+                        ", old=" + std::to_string(old_glide) + ")");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -963,6 +1105,7 @@ int main(int argc, char** argv) {
     test_synthetic_arena_simulation();
     test_dynamic_gravity_shift();
     test_allrace_medium_fall_slow_and_fatal_fall();
+    test_race12_glass_half_slipperiness();
 
     if (synthetic_only) {
         std::cout << "\n[SKIP] --synthetic-only specified; skipping external LevelCascade test.\n";

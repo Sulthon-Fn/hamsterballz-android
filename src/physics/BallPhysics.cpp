@@ -163,7 +163,7 @@ void BallPhysics::apply_force_v2(BallState& ball,
         mult *= 0.0f;   // _DAT_004CF378: zero force in tube / respawn sequence
     }
     if (ball.on_ice) {
-        mult *= 0.20f;  // _DAT_004CF374: slippery ice traction
+        mult *= BallState::kIceInputTraction;  // slippery ice/glass traction (halved slip vs RE 0.20)
     }
     if (ball.is_shrunk) {
         mult *= 0.75f;  // _DAT_004CF36C: shrunk force reduction
@@ -1291,7 +1291,8 @@ void BallPhysics::step_fixed(BallState& ball,
     // --- Phase 8: Fall-height landing slow / fatal shatter state machine ---
     if (hit_ground && !ball.is_shrunk && ball.dizzy_immunity_timer == 0 && !ball.needs_respawn) {
         if (impact_fall_distance >= BallState::kFatalFallHeight ||
-            (max_impact_normal_speed > 12.0f && impact_fall_distance > ball.radius * 8.0f)) {
+            (max_impact_normal_speed > BallState::kFatalImpactNormalSpeed &&
+             impact_fall_distance > ball.radius * BallState::kFatalImpactSpeedMinFallRadii)) {
             trigger_shatter(ball, "Fatal fall impact", out_events);
         } else if (impact_fall_distance >= BallState::kMediumFallHeight) {
             apply_temporary_slow(ball,

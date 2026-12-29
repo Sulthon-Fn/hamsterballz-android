@@ -1678,8 +1678,8 @@ void test_batch3_ramp_climbing_and_slippery_glass() {
             hb::physics::BallPhysics::apply_force_v2(bg, {1.0f, 0.0f, 0.0f}, 0.12f);
             hb::physics::BallPhysics::step_fixed(bg, glass_cw);
         }
-        expect_true(bg.velocity.x < bn.velocity.x * 0.45f,
-                    "N:GLASS 1.0s acceleration is much lower than normal floor (glass=" +
+        expect_true(bg.velocity.x < bn.velocity.x * 0.85f && bg.velocity.x > bn.velocity.x * 0.45f,
+                    "N:GLASS 1.0s acceleration is lower than normal floor but ~50% less slippery (glass=" +
                         std::to_string(bg.velocity.x) + ", normal=" + std::to_string(bn.velocity.x) + ")");
     }
 
@@ -1694,8 +1694,8 @@ void test_batch3_ramp_climbing_and_slippery_glass() {
             hb::physics::BallPhysics::step_fixed(bn, normal_cw);
             hb::physics::BallPhysics::step_fixed(bg, glass_cw);
         }
-        expect_true(bg.position.x > bn.position.x * 2.0f,
-                    "N:GLASS coasting distance > 2x normal floor (glass=" +
+        expect_true(bg.position.x > bn.position.x * 1.2f,
+                    "N:GLASS coasting distance > 1.2x normal floor (glass=" +
                         std::to_string(bg.position.x) + ", normal=" + std::to_string(bn.position.x) + ")");
 
         hb::physics::BallPhysics::reset(bn, {0.0f, 26.05f, 0.0f});
@@ -1708,7 +1708,7 @@ void test_batch3_ramp_climbing_and_slippery_glass() {
             hb::physics::BallPhysics::apply_force_v2(bg, {0.0f, 0.0f, 1.0f}, 0.12f);
             hb::physics::BallPhysics::step_fixed(bg, glass_cw);
         }
-        expect_true(std::abs(bg.position.z) < std::abs(bn.position.z) * 0.45f,
+        expect_true(std::abs(bg.position.z) < std::abs(bn.position.z) * 0.85f,
                     "N:GLASS lateral turn deflection is lower than normal floor (glass=" +
                         std::to_string(bg.position.z) + ", normal=" + std::to_string(bn.position.z) + ")");
     }

@@ -1,3 +1,4 @@
+#include "camera/FollowCamera.hpp"
 #include "core/MeshWorldLoader.hpp"
 #include "game/DynamicWorld.hpp"
 #include "game/RaceController.hpp"
@@ -7302,6 +7303,280 @@ void test_race14_mousetraps_and_cpc_tipper_palette() {
 #endif
 }
 
+void test_race15_horizontal_gears_and_yellow_arrow_biggear() {
+    constexpr float kHalfPi = hb::math::kPi * 0.5f;
+    auto project_ndc = [](const hb::math::Mat4& vp, const hb::math::Vec3& p) -> hb::math::Vec3 {
+        const float x = vp.m[0] * p.x + vp.m[4] * p.y + vp.m[8] * p.z + vp.m[12];
+        const float y = vp.m[1] * p.x + vp.m[5] * p.y + vp.m[9] * p.z + vp.m[13];
+        const float z = vp.m[2] * p.x + vp.m[6] * p.y + vp.m[10] * p.z + vp.m[14];
+        const float w = vp.m[3] * p.x + vp.m[7] * p.y + vp.m[11] * p.z + vp.m[15];
+        return {x / w, y / w, z / w};
+    };
+    auto screen_spin_cross2d = [&](const hb::math::Mat4& vp, const hb::game::DynamicEntity& e) -> float {
+        const hb::math::Vec3 axle = hb::game::DynamicWorld::gear_axle_world_dir(e);
+        const float delta = e.param_speed * e.direction_sign;
+        const hb::math::Vec3 r0{100.0f, 0.0f, 0.0f};
+        const hb::math::Vec3 r1 = hb::math::Quat::from_axis_angle(axle, delta).rotate(r0);
+        const hb::math::Vec3 c = project_ndc(vp, e.position);
+        const hb::math::Vec3 s0 = project_ndc(vp, e.position + r0);
+        const hb::math::Vec3 s1 = project_ndc(vp, e.position + r1);
+        // In screen NDC (+X right, +Y up): < 0 is CW, > 0 is CCW.
+        return (s0.x - c.x) * (s1.y - c.y) - (s0.y - c.y) * (s1.x - c.x);
+    };
+
+    // 1. CI-safe synthetic: +-90 deg gears lie flat, left=CW / right=CCW on screen; BIGGEAR-TOUCH stays Z-axial
+    {
+        hb::core::MeshWorld world;
+        hb::core::RefPoint g8 = make_ref("GEAR08", 628.0f, -1142.0f, -1018.7f);
+        g8.rotation = {-90.0f, -180.0f, 0.0f};
+        hb::core::RefPoint g9 = make_ref("GEAR09", 378.3f, -1142.0f, -1237.9f);
+        g9.rotation = {90.0f, 180.0f, 0.0f};
+        hb::core::RefPoint bt = make_ref("BIGGEAR-TOUCH", 1893.9f, -2451.1f, -1530.1f);
+        bt.rotation = {-105.7f, 90.0f, 0.0f};
+        world.ref_points.push_back(g8);
+        world.ref_points.push_back(g9);
+        world.ref_points.push_back(bt);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(world, "LevelImpossible");
+        EXPECT_TRUE(dw.size() == 3);
+        const auto& e8 = dw.entities()[0];
+        const auto& e9 = dw.entities()[1];
+        const auto& ebt = dw.entities()[2];
+        EXPECT_TRUE(e8.kind == hb::game::DynamicEntityKind::Gear);
+        EXPECT_TRUE(ebt.kind == hb::game::DynamicEntityKind::BigGear);
+
+        const hb::math::Vec3 a8 = hb::game::DynamicWorld::gear_axle_world_dir(e8);
+        const hb::math::Vec3 a9 = hb::game::DynamicWorld::gear_axle_world_dir(e9);
+        const hb::math::Vec3 abt = hb::game::DynamicWorld::gear_axle_world_dir(ebt);
+        EXPECT_TRUE(std::abs(a8.y) > 0.999f && std::abs(a9.y) > 0.999f);  // face normal vertical => lying flat
+        EXPECT_TRUE(a8.dot(a9) < -0.999f);                                 // mirrored pair counter-rotates
+        EXPECT_TRUE(std::abs(abt.z) > 0.999f);
+        EXPECT_TRUE(ebt.scale == 1.0f);
+
+        // Spin: gear -1.0 deg/tick (direction_sign = -1), BigGear +0.5 deg/tick (old 0.020 rad = 1.146 deg/tick)
+        for (int t = 0; t < 50; ++t) {
+            dw.step_kinematics_pre_physics();
+        }
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle + 50.0f * hb::game::DynamicWorld::kGearAngularSpeed) < 1e-4f);
+        EXPECT_TRUE(std::abs(dw.entities()[2].anim_angle - 50.0f * hb::game::DynamicWorld::kBigGearAngularSpeed) < 1e-4f);
+        EXPECT_TRUE(hb::game::DynamicWorld::kBigGearAngularSpeed < hb::game::DynamicWorld::kGearAngularSpeed);
+        EXPECT_TRUE(hb::game::DynamicWorld::kBigGearAngularSpeed < 0.020f);
+
+        // Verify top-down LH camera screen spin: Left (GEAR09) = CW, Right (GEAR08) = CCW
+        hb::camera::FollowCamera cam;
+        cam.set_orbit(hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad);
+        cam.snap_to((e8.position + e9.position) * 0.5f);
+        const auto vp = cam.view_proj_matrix(16.0f / 9.0f);
+        const float omega_left = a9.y * e9.param_speed * e9.direction_sign;
+        const float omega_right = a8.y * e8.param_speed * e8.direction_sign;
+        EXPECT_TRUE(omega_left * omega_right < 0.0f);
+        EXPECT_TRUE(project_ndc(vp, e9.position).x < 0.0f && screen_spin_cross2d(vp, e9) < 0.0f);  // Left = CW
+        EXPECT_TRUE(project_ndc(vp, e8.position).x > 0.0f && screen_spin_cross2d(vp, e8) > 0.0f);  // Right = CCW
+
+        // Axle stays on world Y while spinning; disc plane stays horizontal (local Y/Z map into XZ plane)
+        const hb::math::Vec3 ax = dw.entities()[0].world_rot.rotate({1.0f, 0.0f, 0.0f});
+        const hb::math::Vec3 ly = dw.entities()[0].world_rot.rotate({0.0f, 1.0f, 0.0f});
+        const hb::math::Vec3 lz = dw.entities()[0].world_rot.rotate({0.0f, 0.0f, 1.0f});
+        EXPECT_TRUE(std::abs(ax.y) > 0.999f && std::abs(ly.y) < 0.01f && std::abs(lz.y) < 0.01f);
+
+        // Rendered matrix uses the same orientation: local +X (axle) -> world +-Y
+        std::vector<hb::game::DynamicRenderItem> items;
+        dw.collect_render_items(1.0f, items);
+        EXPECT_TRUE(items.size() == 3);
+        const float axle_y = std::abs(items[0].model_matrix.at(0, 1));  // at(col,row): column 0 = image of local X, row 1 = y
+        EXPECT_TRUE(axle_y > 0.999f);
+        (void)kHalfPi;
+
+        dw.reset();
+        EXPECT_TRUE(std::abs(dw.entities()[0].anim_angle) < 1e-6f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    namespace fs = std::filesystem;
+    const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+    if (fs::exists(levels_dir / "LevelImpossible.MESHWORLD") &&
+        fs::exists(levels_dir / "LevelImpossible-BigGear.MESHWORLD")) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(
+            (levels_dir / "LevelImpossible.MESHWORLD").string());
+        EXPECT_TRUE(loaded.ok);
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(loaded.world);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(loaded.world, "LevelImpossible");
+        dw.load_prefab_colliders(levels_dir.string());
+
+        // 2. Every rot.x = +-90 deg Gear lies flat (11 instances incl. GEAR08/GEAR09 flanking the narrow bridge)
+        //    and Looper hollow drum stays CCW (direction_sign == -1.0f).
+        size_t flat_count = 0;
+        const hb::game::DynamicEntity* gear08 = nullptr;
+        const hb::game::DynamicEntity* gear09 = nullptr;
+        const hb::game::DynamicEntity* looper = nullptr;
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Looper) {
+                looper = &e;
+            }
+            if (e.kind != hb::game::DynamicEntityKind::Gear &&
+                e.kind != hb::game::DynamicEntityKind::BigGear) {
+                continue;
+            }
+            if (std::abs(std::abs(e.base_rot_rad.x) - kHalfPi) < 1e-3f) {
+                ++flat_count;
+                EXPECT_TRUE(std::abs(hb::game::DynamicWorld::gear_axle_world_dir(e).y) > 0.999f);
+            }
+            if (e.name == "GEAR08") gear08 = &e;
+            if (e.name == "GEAR09") gear09 = &e;
+        }
+        EXPECT_TRUE(flat_count == 11);
+        EXPECT_TRUE(looper != nullptr && looper->direction_sign == -1.0f);
+        EXPECT_TRUE(gear08 != nullptr && gear09 != nullptr);
+        if (gear08 != nullptr && gear09 != nullptr) {
+            const hb::math::Vec3 a8 = hb::game::DynamicWorld::gear_axle_world_dir(*gear08);
+            const hb::math::Vec3 a9 = hb::game::DynamicWorld::gear_axle_world_dir(*gear09);
+            EXPECT_TRUE(a8.dot(a9) < -0.999f);
+            EXPECT_TRUE(gear08->position.y < -1100.0f && gear09->position.y < -1100.0f);
+
+            // Screen-space verification: Left (GEAR09) = CW, Right (GEAR08) = CCW
+            const hb::math::Vec3 mid = (gear08->position + gear09->position) * 0.5f;
+            hb::camera::FollowCamera cam;
+            cam.configure_for_world(loaded.world, "LevelImpossible.MESHWORLD");
+            cam.snap_to(mid);
+            const auto vp = cam.view_proj_matrix(16.0f / 9.0f);
+            EXPECT_TRUE(project_ndc(vp, gear09->position).x < 0.0f && screen_spin_cross2d(vp, *gear09) < 0.0f);
+            EXPECT_TRUE(project_ndc(vp, gear08->position).x > 0.0f && screen_spin_cross2d(vp, *gear08) > 0.0f);
+
+            // Inner rim tangential velocities on both gears align positively with bridge travel direction
+            const hb::math::Vec3 bridge_dir{0.660f, 0.0f, -0.752f};
+            for (const hb::game::DynamicEntity* g : {gear08, gear09}) {
+                const hb::math::Vec3 axle = hb::game::DynamicWorld::gear_axle_world_dir(*g);
+                const hb::math::Vec3 r_in = hb::math::Vec3{mid.x - g->position.x, 0.0f, mid.z - g->position.z};
+                const hb::math::Vec3 v_in = (axle * (g->param_speed * g->direction_sign)).cross(r_in);
+                EXPECT_TRUE(v_in.dot(bridge_dir) > 0.0f);
+            }
+
+            // Narrow bridge crossing simulation between GEAR08 and GEAR09 at normal approach speed
+            hb::physics::BallState bridge_ball;
+            hb::physics::BallPhysics::reset(
+                bridge_ball,
+                {mid.x - bridge_dir.x * 160.0f, -1163.7f + hb::physics::BallState::kNormalRadius + 0.5f,
+                 mid.z - bridge_dir.z * 160.0f});
+            bridge_ball.velocity = bridge_dir * 4.5f;
+            bool reached_end = false;
+            bool bridge_finite = true;
+            for (int t = 0; t < 250; ++t) {
+                dw.step_kinematics_pre_physics();
+                std::vector<hb::physics::DynamicColliderInstance> dcs;
+                dw.collect_colliders(dcs);
+                hb::physics::BallPhysics::apply_force_v2(bridge_ball, bridge_dir, 0.12f);
+                hb::physics::BallPhysics::step_fixed(bridge_ball, cw, nullptr, dcs);
+                int32_t bonus = 0;
+                dw.step_interactions_post_physics(bridge_ball, cw, bonus, nullptr);
+                bridge_finite = bridge_finite && std::isfinite(bridge_ball.position.x) &&
+                                std::isfinite(bridge_ball.position.y) && std::isfinite(bridge_ball.position.z);
+                if (bridge_ball.needs_respawn) {
+                    break;
+                }
+                if ((bridge_ball.position - mid).dot(bridge_dir) >= 180.0f) {
+                    reached_end = true;
+                    break;
+                }
+            }
+            EXPECT_TRUE(bridge_finite && reached_end && !bridge_ball.needs_respawn);
+            dw.reset();
+        }
+
+        // 3. BIGGEAR-TOUCH triplet at the yellow arrow: full scale, Z-axial, slow spin, tiles the gap
+        std::vector<size_t> touch_idx;
+        for (size_t i = 0; i < dw.entities().size(); ++i) {
+            if (dw.entities()[i].name == "BIGGEAR-TOUCH") {
+                touch_idx.push_back(i);
+            }
+        }
+        EXPECT_TRUE(touch_idx.size() == 3);
+        dw.step_kinematics_pre_physics();
+        float min_z = 1e9f;
+        float max_z = -1e9f;
+        for (size_t i : touch_idx) {
+            const auto& e = dw.entities()[i];
+            EXPECT_TRUE(e.scale == 1.0f);
+            EXPECT_TRUE(std::abs(hb::game::DynamicWorld::gear_axle_world_dir(e).z) > 0.999f);
+            EXPECT_TRUE(std::abs(e.anim_angle - hb::game::DynamicWorld::kBigGearAngularSpeed) < 1e-6f);
+            min_z = std::min(min_z, e.position.z - 32.0f);
+            max_z = std::max(max_z, e.position.z + 32.0f);
+        }
+        // 3 x 64-wide gears spaced ~64 apart => contiguous ~190-unit wide deck across the gap
+        EXPECT_TRUE(max_z - min_z > 185.0f && max_z - min_z < 200.0f);
+
+        // 4. Ball drives +Z from the yellow-arrow platform edge across the 3-wheel BIGGEAR-TOUCH deck:
+        //    it must be carried (not instantly flung / sunk) and traverse the whole 190-unit span.
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {1890.0f, -2215.2f + hb::physics::BallState::kNormalRadius + 0.5f, -1982.0f});
+        float max_speed_on_deck = 0.0f;
+        bool finite_ok = true;
+        bool crossed = false;
+        bool respawned_before_cross = false;
+        for (int t = 0; t < 400; ++t) {
+            dw.step_kinematics_pre_physics();
+            std::vector<hb::physics::DynamicColliderInstance> dcs;
+            dw.collect_colliders(dcs);
+            hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, 1.0f}, 0.12f);
+            hb::physics::BallPhysics::step_fixed(ball, cw, nullptr, dcs);
+            int32_t bonus = 0;
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            finite_ok = finite_ok && std::isfinite(ball.position.x) && std::isfinite(ball.position.y) &&
+                        std::isfinite(ball.position.z) && std::isfinite(ball.velocity.length());
+            if (ball.position.z > -1626.0f) {
+                max_speed_on_deck = std::max(max_speed_on_deck, ball.velocity.length());
+            }
+            if (ball.needs_respawn) {
+                respawned_before_cross = !crossed;
+                break;
+            }
+            if (ball.position.z > -1440.0f) {
+                crossed = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(finite_ok);
+        EXPECT_TRUE(crossed && !respawned_before_cross);
+        EXPECT_TRUE(max_speed_on_deck < 8.0f);
+    }
+
+    // 5. No SAFESPOT / START in Race 1-15 (except gravity-plane Level6) spawns high enough to shatter
+    //    or even medium-slow on landing under the new 270u / 135u thresholds.
+    for (const auto& entry : fs::directory_iterator(levels_dir)) {
+        const std::string fn = entry.path().filename().string();
+        if (fn.rfind("Level", 0) != 0 || fn.find('-') != std::string::npos ||
+            fn == "Level6.MESHWORLD" || fn.find(".MESHWORLD") == std::string::npos) {
+            continue;
+        }
+        const auto lv = hb::core::MeshWorldLoader::load_from_file(entry.path().string());
+        if (!lv.ok) {
+            continue;
+        }
+        hb::physics::CollisionWorld lcw;
+        lcw.build_from_meshworld(lv.world);
+        for (const auto& rp : lv.world.ref_points) {
+            std::string u = rp.name;
+            std::transform(u.begin(), u.end(), u.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (u.rfind("SAFESPOT", 0) != 0 && u.rfind("SAFEPOS", 0) != 0 && u.rfind("START", 0) != 0) {
+                continue;
+            }
+            if (u.find("DEBUG") != std::string::npos) {
+                continue;  // developer-only START-DEBUG markers (not real spawns)
+            }
+            const auto hit = lcw.raycast({rp.position.x, rp.position.y + 40.0f, rp.position.z},
+                                         {0.0f, -1.0f, 0.0f}, 600.0f);
+            if (hit.has_value()) {
+                const float drop = rp.position.y - hit->point.y;
+                EXPECT_TRUE(drop < hb::physics::BallState::kMediumFallHeight);
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -7346,6 +7621,7 @@ int main() {
     test_race11_wobbly3_l_seam_and_crossing();
     test_race13_sky_cp_h_chaser_ball();
     test_race14_mousetraps_and_cpc_tipper_palette();
+    test_race15_horizontal_gears_and_yellow_arrow_biggear();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
