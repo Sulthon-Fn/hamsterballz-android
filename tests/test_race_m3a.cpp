@@ -2513,8 +2513,35 @@ void test_allrace_shatter_1s_camera_hold() {
     }
     expect_true(saw_respawn && !ball.needs_respawn &&
                     std::abs(ball.position.x - (-200.0f)) < 1.0f &&
-                    std::abs(cam.target().x - (-200.0f)) < 1.0f,
-                "At tick 100 (1.00s), ball respawns at SAFESPOT and camera follows again");
+                    std::abs(cam.target().x - (-200.0f)) < 1.0f &&
+                    ball.orbit_stars_active() &&
+                    static_cast<int>(ball.compute_orbiting_stars(1.0f).size()) ==
+                        hb::physics::BallState::kOrbitStarCount,
+                "At tick 100 (1.00s), ball respawns at SAFESPOT, camera follows again, and 6 orbiting stars start");
+
+    // Verify HUD banner after death_pending landing shatter is clean "OUT!" (no internal debug strings)
+    {
+        hb::game::RaceController rc2;
+        hb::physics::BallState b2;
+        rc2.start_race(def, {0.0f, 120.0f, 0.0f}, b2, true);
+        b2.velocity = {3.5f, -3.0f, 0.0f};
+        b2.death_pending = true;
+        bool shattered = false;
+        for (int t = 0; t < 80; ++t) {
+            rc2.step_fixed(b2, world, {}, 0.0f, nullptr);
+            if (b2.needs_respawn) {
+                shattered = true;
+                break;
+            }
+        }
+        const auto hud = rc2.hud_snapshot(b2);
+        const bool has_debug = (hud.banner_text.find("DEATH_PENDING") != std::string::npos ||
+                                hud.banner_text.find("STOPPED") != std::string::npos ||
+                                hud.banner_text.find("death_pending") != std::string::npos);
+        expect_true(shattered && !has_debug && hud.banner_text == "OUT!",
+                    "RaceController HUD banner after death_pending landing is clean 'OUT!' (banner='" +
+                        hud.banner_text + "')");
+    }
 }
 
 }  // namespace

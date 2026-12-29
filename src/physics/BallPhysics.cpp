@@ -170,6 +170,59 @@ float BallState::shatter_fx_alpha() const noexcept {
         static_cast<float>(shatter_fx_ticks) / static_cast<float>(kShatterHoldTicks), 0.0f, 1.0f);
 }
 
+std::vector<OrbitingStarPose> BallState::compute_orbiting_stars(float interp_alpha) const {
+    if (!orbit_stars_active()) {
+        return {};
+    }
+
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    const float angle = prev_star_orbit_angle + (star_orbit_angle - prev_star_orbit_angle) * t;
+    const float time = prev_star_orbit_time + (star_orbit_time - prev_star_orbit_time) * t;
+
+    const int32_t rem = std::max({star_orbit_ticks, show_stars ? stun_timer : 0, impact_count});
+    const int32_t dur = std::max(star_orbit_duration, std::max(rem, 1));
+    const int32_t elapsed = std::max(0, dur - rem);
+
+    const float t_in = std::clamp(
+        (static_cast<float>(elapsed) + t) / static_cast<float>(kStarScaleInTicks), 0.0f, 1.0f);
+    const float ease_in = 1.0f - (1.0f - t_in) * (1.0f - t_in);
+
+    const float t_out = std::clamp(
+        (static_cast<float>(rem) - (1.0f - t)) / static_cast<float>(kStarScaleOutTicks), 0.0f, 1.0f);
+    const float ease_out = t_out * t_out * (3.0f - 2.0f * t_out);
+
+    const float env = std::clamp(ease_in * ease_out, 0.0f, 1.0f);
+
+    const hb::math::Vec3 up = up_dir();
+    const hb::math::Quat q_up = quat_align_y_to_up(up);
+    const hb::math::Vec3 right = q_up.rotate({1.0f, 0.0f, 0.0f}).normalized({1.0f, 0.0f, 0.0f});
+    const hb::math::Vec3 fwd = q_up.rotate({0.0f, 0.0f, 1.0f}).normalized({0.0f, 0.0f, 1.0f});
+
+    const hb::math::Vec3 center = interpolated_position(t);
+    const float orbit_radius = radius * 1.18f * (0.65f + 0.35f * ease_in);
+    const float base_height = radius * 1.12f;
+    const float bob_amp = radius * 0.12f;
+    const float star_scale = mesh_scale() * env;
+
+    std::vector<OrbitingStarPose> out;
+    out.reserve(static_cast<size_t>(kOrbitStarCount));
+    const float step = (2.0f * hb::math::kPi) / static_cast<float>(kOrbitStarCount);
+    for (int i = 0; i < kOrbitStarCount; ++i) {
+        const float fi = static_cast<float>(i);
+        const float theta = angle + fi * step;
+        const float bob = std::sin(time * 7.5f + fi * 1.0471975f) * bob_amp;
+        OrbitingStarPose pose;
+        pose.world_pos = center +
+                         (right * std::cos(theta) + fwd * std::sin(theta)) * orbit_radius +
+                         up * (base_height + bob);
+        pose.self_spin_rad = time * 4.2f + fi * 0.785398f;
+        pose.scale = star_scale;
+        pose.alpha = env;
+        out.push_back(pose);
+    }
+    return out;
+}
+
 hb::math::Vec3 BallState::hamster_forward_world(float /*interp_alpha*/) const {
     const hb::math::Mat4 rot =
         hb::math::Mat4::from_quat(quat_align_y_to_up(up_dir())) *
@@ -296,6 +349,14 @@ void BallPhysics::trigger_shatter(BallState& ball,
     ball.slow_timer = 0;
     ball.slow_factor = 1.0f;
     ball.slow_recovery_ticks = BallState::kSawSlowRecoveryTicks;
+    ball.show_stars = false;
+    ball.stun_timer = 0;
+    ball.star_orbit_ticks = 0;
+    ball.star_orbit_duration = 0;
+    ball.star_orbit_angle = 0.0f;
+    ball.prev_star_orbit_angle = 0.0f;
+    ball.star_orbit_time = 0.0f;
+    ball.prev_star_orbit_time = 0.0f;
     ball.shatter_hold_ticks = BallState::kShatterHoldTicks;
     ball.shatter_fx_ticks = BallState::kShatterHoldTicks;
     ball.shatter_origin = ball.position;
@@ -435,6 +496,12 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.show_stars = true;
     ball.alpha = 0.0f;
     ball.stun_timer = 150;
+    ball.star_orbit_ticks = BallState::kRespawnStarsTotalTicks;
+    ball.star_orbit_duration = BallState::kRespawnStarsTotalTicks;
+    ball.star_orbit_angle = 0.0f;
+    ball.prev_star_orbit_angle = 0.0f;
+    ball.star_orbit_time = 0.0f;
+    ball.prev_star_orbit_time = 0.0f;
 
     // Snap camera immediately on respawn
     ball.display_pos = *spot;
@@ -879,6 +946,10 @@ void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3
     if (ball.impact_count > 0 || ball.show_stars) {
         ball.dizzy_halo_angle = wrap_angle_pi(ball.dizzy_halo_angle + 0.14f);
     }
+    if (ball.orbit_stars_active()) {
+        ball.star_orbit_angle += 0.068f;  // ~6.8 rad/s (~1.08 rev/s) @ 100 Hz
+        ball.star_orbit_time += BallState::kFixedDt;
+    }
 
     const hb::math::Vec3 dp_horiz = displacement - up * displacement.dot(up);
     const float horiz_dist = dp_horiz.length();
@@ -1001,6 +1072,8 @@ void BallPhysics::step_fixed(BallState& ball,
     ball.prev_hamster_bank = ball.hamster_bank;
     ball.prev_hamster_bob = ball.hamster_bob;
     ball.prev_landing_squash = ball.landing_squash;
+    ball.prev_star_orbit_angle = ball.star_orbit_angle;
+    ball.prev_star_orbit_time = ball.star_orbit_time;
     constexpr float dt = BallState::kFixedDt;
     const hb::math::Vec3 g_dir = ball.gravity_dir();
     const hb::math::Vec3 up = -g_dir;
@@ -1064,6 +1137,12 @@ void BallPhysics::step_fixed(BallState& ball,
         --ball.stun_timer;
         if (ball.stun_timer == 0) {
             ball.show_stars = false;
+        }
+    }
+    if (ball.star_orbit_ticks > 0) {
+        --ball.star_orbit_ticks;
+        if (ball.star_orbit_ticks == 0 && !ball.show_stars && ball.impact_count == 0) {
+            ball.star_orbit_duration = 0;
         }
     }
     if (ball.shatter_fx_ticks > 0) {
@@ -1413,12 +1492,14 @@ void BallPhysics::step_fixed(BallState& ball,
         if (impact_fall_distance >= BallState::kFatalFallHeight ||
             (max_impact_normal_speed > BallState::kFatalImpactNormalSpeed &&
              impact_fall_distance > ball.radius * BallState::kFatalImpactSpeedMinFallRadii)) {
-            trigger_shatter(ball, "Fatal fall impact", out_events);
+            trigger_shatter(ball, "OUT!", out_events);
         } else if (impact_fall_distance >= BallState::kMediumFallHeight) {
             apply_temporary_slow(ball,
                                  BallState::kMediumFallSlowTicks,
                                  BallState::kMediumFallSlowFactor,
                                  0);
+            ball.star_orbit_ticks = std::max(ball.star_orbit_ticks, BallState::kMediumFallStarsTicks);
+            ball.star_orbit_duration = std::max(ball.star_orbit_duration, BallState::kMediumFallStarsTicks);
             const hb::math::Vec3 v_up = up * ball.velocity.dot(up);
             const hb::math::Vec3 v_horiz = ball.velocity - v_up;
             const float h_speed = v_horiz.length();
@@ -1439,7 +1520,7 @@ void BallPhysics::step_fixed(BallState& ball,
         }
     }
 
-    // Fall-off detection: gravity-plane aware out-of-bounds or stopped after death_pending
+    // Fall-off detection: gravity-plane aware out-of-bounds or immediate shatter on death_pending impact
     if (!world.solid_triangles().empty()) {
         const auto& bounds = world.world_bounds();
         bool fell_out = false;
@@ -1456,15 +1537,14 @@ void BallPhysics::step_fixed(BallState& ball,
         }
         if (fell_out) {
             ball.death_pending = true;
-            trigger_shatter(ball, "Fell below world bounds", out_events);
+            trigger_shatter(ball, "OUT!", out_events);
         }
     }
 
     if (ball.death_pending && !ball.needs_respawn) {
         ++ball.death_pending_ticks;
-        const float primary_delta = std::abs(displacement.dot(g_dir));
-        if ((hit_ground && primary_delta < 0.05f) || ball.death_pending_ticks >= 120) {
-            trigger_shatter(ball, "Stopped after death_pending fall", out_events);
+        if (hit_ground || ball.death_pending_ticks >= 120) {
+            trigger_shatter(ball, "OUT!", out_events);
         }
     }
 
@@ -1511,6 +1591,9 @@ void BallPhysics::step_fixed(BallState& ball,
 
     // --- Phase 9: Evaluate E: and N: trigger volumes ---
     process_triggers(ball, world, out_events, dynamic_colliders);
+    if (ball.death_pending && !ball.needs_respawn && hit_ground) {
+        trigger_shatter(ball, "OUT!", out_events);
+    }
 
     // --- Phase 10: Visual rolling quaternion, hamster yaw/trot/pitch, & camera target ---
     update_visual_transforms(ball, displacement);

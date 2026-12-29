@@ -105,6 +105,9 @@ public:
     [[nodiscard]] bool upload_meshworld_as_model(const hb::core::MeshWorld& world,
                                                  GpuMeshModel& out_gpu,
                                                  std::string& error_out);
+    /** Creates a beveled 3D 5-pointed emissive golden star mesh for respawn/dizzy orbiting FX. */
+    [[nodiscard]] bool create_star_mesh_model(GpuMeshModel& out_gpu,
+                                              std::string& error_out);
     void destroy_mesh_model(GpuMeshModel& gpu);
 
     void render(const CameraView& camera,

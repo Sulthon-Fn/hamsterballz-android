@@ -48,6 +48,14 @@ struct PhysicsEvent {
     float impact_speed = 0.0f;
 };
 
+/** Per-star world pose for the orbiting golden halo (respawn & brief medium-fall dizzy). */
+struct OrbitingStarPose {
+    hb::math::Vec3 world_pos{0.0f, 0.0f, 0.0f};
+    float self_spin_rad = 0.0f;
+    float scale = 0.0f;
+    float alpha = 0.0f;
+};
+
 /**
  * Complete runtime state of a Hamsterball player/AI ball.
  * Follows verified SPEC_M2.md constants (100 Hz fixed tick, units-per-tick velocity).
@@ -71,6 +79,11 @@ struct BallState {
     static constexpr int32_t kSawSlowDurationTicks = 120;   // 1.20 s temporary slow @ 100 Hz (0.90s full + 0.30s smooth recovery)
     static constexpr int32_t kSawSlowRecoveryTicks = 30;    // 0.30 s smooth blend back to 1.0x
     static constexpr int32_t kShatterHoldTicks = 100;       // 1.00 s shatter camera hold before respawn @ 100 Hz
+    static constexpr int kOrbitStarCount = 6;               // golden 5-pointed stars orbiting hamster
+    static constexpr int32_t kRespawnStarsTotalTicks = 150; // 1.50 s respawn star halo @ 100 Hz
+    static constexpr int32_t kMediumFallStarsTicks = 50;    // 0.50 s brief stars on medium fall slow
+    static constexpr int32_t kStarScaleInTicks = 15;        // 0.15 s scale-in ramp
+    static constexpr int32_t kStarScaleOutTicks = 22;       // 0.22 s scale-out/fade-out ramp
     static constexpr float kFatalFallHeight = 270.0f;       // fatal fall shatter threshold (0.75x of old 360.0)
     static constexpr float kMediumFallHeight = kFatalFallHeight * 0.5f;  // 135.0f: 40% slow debuff threshold
     static constexpr float kFatalImpactNormalSpeed = 10.4f;       // sqrt(0.75) * old 12.0 impact-speed shatter threshold
@@ -201,16 +214,28 @@ struct BallState {
     float prev_landing_squash = 0.0f;
     float landing_squash_vel = 0.0f;
 
-    // M3B-2 visual FX states (dizzy halo, shatter break halves, victory hop)
+    // M3B-2 visual FX states (dizzy halo, orbiting stars, shatter break halves, victory hop)
     int32_t shatter_hold_ticks = 0;     // 100 ticks = 1.0s camera hold before respawn
     int32_t shatter_fx_ticks = 0;       // 100 ticks = 1.0s shatter halves FX
     hb::math::Vec3 shatter_origin{0.0f, 0.0f, 0.0f};
     float dizzy_halo_angle = 0.0f;
     float victory_anim_time = 0.0f;
+    int32_t star_orbit_ticks = 0;       // active countdown for orbiting star halo
+    int32_t star_orbit_duration = 0;    // total duration of current star cycle (for scale-in ramp)
+    float star_orbit_angle = 0.0f;      // continuous orbit angle around up_dir()
+    float prev_star_orbit_angle = 0.0f;
+    float star_orbit_time = 0.0f;       // continuous clock for vertical bob & self-spin
+    float prev_star_orbit_time = 0.0f;
 
     uint64_t tick_count = 0;
 
     [[nodiscard]] bool is_shattered() const noexcept { return needs_respawn; }
+    [[nodiscard]] bool orbit_stars_active() const noexcept {
+        return !needs_respawn && (show_stars || star_orbit_ticks > 0 || impact_count > 0);
+    }
+
+    /** Computes world-space poses for the golden orbiting star halo (empty when inactive). */
+    [[nodiscard]] std::vector<OrbitingStarPose> compute_orbiting_stars(float interp_alpha = 1.0f) const;
 
     [[nodiscard]] hb::math::Vec3 gravity_dir() const;
     [[nodiscard]] hb::math::Vec3 up_dir() const { return -gravity_dir(); }

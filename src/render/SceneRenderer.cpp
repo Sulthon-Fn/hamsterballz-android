@@ -587,6 +587,91 @@ bool SceneRenderer::upload_mesh_model(const hb::core::MeshModel& model,
     return !out_gpu.sub_objects.empty();
 }
 
+bool SceneRenderer::create_star_mesh_model(GpuMeshModel& out_gpu,
+                                           std::string& error_out) {
+    auto build_star_layer = [](const char* name,
+                               float r_outer,
+                               float r_inner,
+                               float z_rim,
+                               float z_front,
+                               float z_back,
+                               const hb::core::Material& mat) -> hb::core::MeshSubObject {
+        hb::core::MeshSubObject obj;
+        obj.name = name;
+        obj.material = mat;
+        constexpr int kPoints = 10;
+        std::array<hb::math::Vec3, kPoints> ring{};
+        for (int k = 0; k < kPoints; ++k) {
+            const float angle = hb::math::kPi * 0.5f +
+                                static_cast<float>(k) * (2.0f * hb::math::kPi / static_cast<float>(kPoints));
+            const float r = (k % 2 == 0) ? r_outer : r_inner;
+            ring[static_cast<size_t>(k)] = {std::cos(angle) * r, std::sin(angle) * r, z_rim};
+        }
+        const hb::math::Vec3 apex_front{0.0f, 0.0f, z_front};
+        const hb::math::Vec3 apex_back{0.0f, 0.0f, z_back};
+
+        auto push_tri = [&](const hb::math::Vec3& a,
+                            const hb::math::Vec3& b,
+                            const hb::math::Vec3& c) {
+            const hb::math::Vec3 e1 = b - a;
+            const hb::math::Vec3 e2 = c - a;
+            const hb::math::Vec3 n = e1.cross(e2).normalized({0.0f, 0.0f, -1.0f});
+            const uint32_t base = static_cast<uint32_t>(obj.vertices.size());
+            const hb::math::Vec3 pts[3] = {a, b, c};
+            for (const auto& p : pts) {
+                hb::core::MeshVertex v{};
+                v.x = p.x;
+                v.y = p.y;
+                v.z = p.z;
+                v.nx = n.x;
+                v.ny = n.y;
+                v.nz = n.z;
+                v.u = 0.5f;
+                v.v = 0.5f;
+                obj.vertices.push_back(v);
+            }
+            obj.indices.push_back(base);
+            obj.indices.push_back(base + 1U);
+            obj.indices.push_back(base + 2U);
+            ++obj.triangle_count;
+        };
+
+        for (int k = 0; k < kPoints; ++k) {
+            const auto& p0 = ring[static_cast<size_t>(k)];
+            const auto& p1 = ring[static_cast<size_t>((k + 1) % kPoints)];
+            // Front face (facing -Z in LH view space, CW winding from -Z):
+            push_tri(apex_front, p0, p1);
+            // Back face (facing +Z in LH view space, CW winding from +Z):
+            push_tri(apex_back, p1, p0);
+        }
+        return obj;
+    };
+
+    hb::core::MeshModel star_model;
+
+    hb::core::Material gold_mat{};
+    gold_mat.has_texture = false;
+    gold_mat.ambient = {0.95f, 0.80f, 0.10f, 1.0f};
+    gold_mat.diffuse = {1.00f, 0.90f, 0.18f, 1.0f};
+    gold_mat.specular = {1.00f, 0.98f, 0.75f, 1.0f};
+    gold_mat.emissive = {1.00f, 0.85f, 0.12f, 1.0f};
+    gold_mat.power = 32.0f;
+
+    hb::core::Material rim_mat{};
+    rim_mat.has_texture = false;
+    rim_mat.ambient = {0.50f, 0.25f, 0.02f, 1.0f};
+    rim_mat.diffuse = {0.62f, 0.34f, 0.03f, 1.0f};
+    rim_mat.specular = {0.65f, 0.40f, 0.08f, 1.0f};
+    rim_mat.emissive = {0.45f, 0.22f, 0.02f, 1.0f};
+    rim_mat.power = 16.0f;
+
+    star_model.objects.push_back(
+        build_star_layer("StarGoldCore", 11.5f, 4.8f, 0.0f, -3.0f, 3.0f, gold_mat));
+    star_model.objects.push_back(
+        build_star_layer("StarAmberRim", 13.0f, 5.6f, 0.55f, -0.35f, 2.6f, rim_mat));
+    return upload_mesh_model(star_model, out_gpu, error_out);
+}
+
 bool SceneRenderer::upload_meshworld_as_model(const hb::core::MeshWorld& world,
                                               GpuMeshModel& out_gpu,
                                               std::string& error_out) {
@@ -968,7 +1053,7 @@ void SceneRenderer::render(const CameraView& camera,
         gl_.DepthMask(GL_FALSE);
         for (const auto& inst : instances) {
             if (inst.translucent_glass || inst.alpha_multiplier < 0.99f) {
-                if (settings.backface_culling) {
+                if (settings.backface_culling && inst.translucent_glass) {
                     gl_.Enable(GL_CULL_FACE);
                     gl_.FrontFace(front_face);
                     gl_.CullFace(GL_FRONT);  // Inner back half of transparent sphere
@@ -976,6 +1061,11 @@ void SceneRenderer::render(const CameraView& camera,
                     gl_.CullFace(GL_BACK);   // Outer front half of transparent sphere
                     draw_mesh_instance(inst, fill_shader_mode);
                 } else {
+                    if (settings.backface_culling) {
+                        gl_.Enable(GL_CULL_FACE);
+                        gl_.FrontFace(front_face);
+                        gl_.CullFace(GL_BACK);
+                    }
                     draw_mesh_instance(inst, fill_shader_mode);
                 }
             }

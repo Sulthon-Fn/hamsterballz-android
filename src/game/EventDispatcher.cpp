@@ -24,16 +24,20 @@ void EventDispatcher::translate(const std::vector<hb::physics::PhysicsEvent>& ph
                 });
                 break;
 
-            case hb::physics::PhysicsEvent::Type::Shattered:
+            case hb::physics::PhysicsEvent::Type::Shattered: {
+                const bool keep_custom =
+                    (pe.detail == "SNAPPED!" || pe.detail == "SMASHED!" || pe.detail == "OUT!");
+                const std::string hud_msg = keep_custom ? pe.detail : "OUT!";
                 out_events.push_back(GameEvent{
                     GameEvent::Kind::Shatter,
-                    pe.detail,
+                    hud_msg,
                     0,
                     pe.position,
                     1.0f,
                     ball.is_shrunk ? "BallBreakSmall" : "BallBreak",
                 });
                 break;
+            }
 
             case hb::physics::PhysicsEvent::Type::Respawned:
                 out_events.push_back(GameEvent{GameEvent::Kind::Respawn, "RESPAWN", 0, pe.position, 1.0f, ""});

@@ -1,5 +1,6 @@
 #include "camera/FollowCamera.hpp"
 #include "core/MeshWorldLoader.hpp"
+#include "game/EventDispatcher.hpp"
 #include "input/InputMapper.hpp"
 #include "physics/BallPhysics.hpp"
 #include "physics/CollisionWorld.hpp"
@@ -1087,6 +1088,227 @@ void test_race12_glass_half_slipperiness() {
     }
 }
 
+void test_instant_death_pending_and_respawn_stars() {
+    std::cout << "\n=== Test: Instant Fatal-Fall / death_pending Shatter & Respawn Orbiting Stars ===\n";
+
+    std::vector<std::string> names = {"FLOOR"};
+    auto make_tri_local = [](const hb::math::Vec3& a, const hb::math::Vec3& b, const hb::math::Vec3& c) {
+        hb::physics::CollisionTriangle t{};
+        t.v0 = a;
+        t.v1 = b;
+        t.v2 = c;
+        t.normal = (b - a).cross(c - a).normalized({0.0f, 1.0f, 0.0f});
+        t.geom_index = 0;
+        t.trigger = hb::physics::TriggerKind::None;
+        t.is_trigger_only = false;
+        return t;
+    };
+    std::vector<hb::physics::CollisionTriangle> tris = {
+        make_tri_local({-500.0f, 0.0f, -500.0f}, {-500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, 500.0f}),
+        make_tri_local({-500.0f, 0.0f, -500.0f}, {500.0f, 0.0f, 500.0f}, {500.0f, 0.0f, -500.0f}),
+    };
+    std::vector<hb::physics::Safespot> spots = {{"SAFESPOT", {0.0f, 0.0f, 0.0f}}};
+    hb::physics::CollisionWorld world;
+    world.build_from_triangles(tris, spots, names);
+
+    // 1. Fatal fall (320u >= 270u) shatters on the EXACT first floor contact tick (0 delay)
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 320.0f, 0.0f});
+        int contact_tick = -1;
+        int shatter_tick = -1;
+        std::vector<hb::physics::PhysicsEvent> events;
+        for (int t = 1; t <= 200; ++t) {
+            events.clear();
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            for (const auto& ev : events) {
+                if (ev.type == hb::physics::PhysicsEvent::Type::FloorContact && contact_tick < 0) {
+                    contact_tick = t;
+                }
+                if (ev.type == hb::physics::PhysicsEvent::Type::Shattered && shatter_tick < 0) {
+                    shatter_tick = t;
+                }
+            }
+            if (ball.needs_respawn) {
+                break;
+            }
+        }
+        expect_true(contact_tick > 0 && shatter_tick == contact_tick &&
+                        ball.needs_respawn && ball.shatter_hold_ticks == 100,
+                    "Fatal fall shatters on exact first floor contact tick (0 ms delay)");
+    }
+
+    // 2. death_pending with horizontal & bounce velocity shatters on exact first floor contact tick
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 80.0f, 0.0f});
+        ball.velocity = {4.0f, -2.5f, 0.0f};
+        ball.death_pending = true;
+        int contact_tick = -1;
+        int shatter_tick = -1;
+        std::vector<hb::physics::PhysicsEvent> events;
+        std::vector<hb::game::GameEvent> gev;
+        for (int t = 1; t <= 120; ++t) {
+            events.clear();
+            hb::physics::BallPhysics::step_fixed(ball, world, &events);
+            for (const auto& ev : events) {
+                if (ev.type == hb::physics::PhysicsEvent::Type::FloorContact && contact_tick < 0) {
+                    contact_tick = t;
+                }
+                if (ev.type == hb::physics::PhysicsEvent::Type::Shattered && shatter_tick < 0) {
+                    shatter_tick = t;
+                    hb::game::EventDispatcher::translate(events, ball, gev);
+                }
+            }
+            if (ball.needs_respawn) {
+                break;
+            }
+        }
+        bool clean_out = false;
+        for (const auto& ge : gev) {
+            if (ge.kind == hb::game::GameEvent::Kind::Shatter && ge.message == "OUT!") {
+                clean_out = true;
+            }
+        }
+        expect_true(contact_tick > 0 && shatter_tick == contact_tick && clean_out,
+                    "death_pending ball shatters on exact first floor impact with clean 'OUT!' banner (no STOPPED wait)");
+    }
+
+    // 3. Void fall past dead_border_y shatters immediately with clean 'OUT!'
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, world.dead_border_y() - 5.0f, 0.0f});
+        std::vector<hb::physics::PhysicsEvent> events;
+        hb::physics::BallPhysics::step_fixed(ball, world, &events);
+        std::vector<hb::game::GameEvent> gev;
+        hb::game::EventDispatcher::translate(events, ball, gev);
+        bool clean_out = false;
+        for (const auto& ge : gev) {
+            if (ge.kind == hb::game::GameEvent::Kind::Shatter && ge.message == "OUT!") {
+                clean_out = true;
+            }
+        }
+        expect_true(ball.needs_respawn && ball.shatter_hold_ticks == 100 && clean_out,
+                    "Crossing dead_border_y shatters immediately with 'OUT!' and 100-tick hold");
+    }
+
+    // 4. Respawn Orbiting Stars: 6 stars, monotonic angle, smooth scale-in/out, finite poses, clean clear
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.0f, 0.0f});
+        ball.needs_respawn = true;
+        expect_true(hb::physics::BallPhysics::respawn_at_safespot(ball, world),
+                    "respawn_at_safespot succeeds for orbiting stars test");
+        expect_true(ball.orbit_stars_active(), "Orbiting stars activate immediately on respawn");
+        const auto s0 = ball.compute_orbiting_stars(1.0f);
+        expect_true(static_cast<int>(s0.size()) == hb::physics::BallState::kOrbitStarCount,
+                    "Respawn spawns exactly 6 orbiting stars");
+
+        bool all_finite = true;
+        bool angle_monotonic = true;
+        float prev_angle = ball.star_orbit_angle;
+        float mid_scale = 0.0f;
+        float end_scale = 1.0f;
+        for (int t = 1; t <= hb::physics::BallState::kRespawnStarsTotalTicks; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (t < hb::physics::BallState::kRespawnStarsTotalTicks) {
+                if (ball.star_orbit_angle <= prev_angle) {
+                    angle_monotonic = false;
+                }
+                prev_angle = ball.star_orbit_angle;
+                const auto st = ball.compute_orbiting_stars(1.0f);
+                for (const auto& sp : st) {
+                    if (!std::isfinite(sp.world_pos.x) || !std::isfinite(sp.world_pos.y) ||
+                        !std::isfinite(sp.world_pos.z) || !std::isfinite(sp.self_spin_rad) ||
+                        !std::isfinite(sp.scale) || !std::isfinite(sp.alpha)) {
+                        all_finite = false;
+                    }
+                }
+                if (t == 75 && !st.empty()) {
+                    mid_scale = st[0].scale;
+                }
+                if (t == hb::physics::BallState::kRespawnStarsTotalTicks - 1 && !st.empty()) {
+                    end_scale = st[0].scale;
+                }
+            }
+        }
+        expect_true(all_finite && angle_monotonic,
+                    "Orbiting star poses stay finite and orbit angle increases every tick");
+        expect_true(mid_scale > ball.mesh_scale() * 0.95f && s0[0].scale < mid_scale && end_scale < mid_scale,
+                    "Orbiting stars scale-in smoothly, peak mid-respawn, and scale-out before clearing");
+        expect_true(!ball.orbit_stars_active() && ball.compute_orbiting_stars(1.0f).empty(),
+                    "Orbiting stars deactivate cleanly after 150 ticks");
+
+        // Reset clears stars immediately
+        (void)hb::physics::BallPhysics::respawn_at_safespot(ball, world);
+        expect_true(ball.orbit_stars_active(), "Stars active again after second respawn");
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.0f, 0.0f});
+        expect_true(!ball.orbit_stars_active() && ball.compute_orbiting_stars(1.0f).empty(),
+                    "BallPhysics::reset clears orbiting stars immediately");
+    }
+
+    // 5. Shrunk ball (Race 9) and non-Y gravity planes (TiltedX / PlaneZ)
+    {
+        hb::physics::BallState normal_b;
+        hb::physics::BallState shrunk_b;
+        hb::physics::BallPhysics::reset(normal_b, {0.0f, 26.0f, 0.0f});
+        hb::physics::BallPhysics::reset(shrunk_b, {0.0f, 13.0f, 0.0f});
+        hb::physics::BallPhysics::shrink(shrunk_b);
+        normal_b.star_orbit_ticks = 100;
+        normal_b.star_orbit_duration = 150;
+        shrunk_b.star_orbit_ticks = 100;
+        shrunk_b.star_orbit_duration = 150;
+        const auto sn = normal_b.compute_orbiting_stars(1.0f);
+        const auto ss = shrunk_b.compute_orbiting_stars(1.0f);
+        const float rn = std::hypot(sn[0].world_pos.x, sn[0].world_pos.z);
+        const float rs = std::hypot(ss[0].world_pos.x, ss[0].world_pos.z);
+        expect_true(std::abs((rs / rn) - 0.5f) < 0.02f && std::abs((ss[0].scale / sn[0].scale) - 0.5f) < 0.02f,
+                    "Orbiting stars scale orbit radius & star size proportionally for shrunk Race 9 ball");
+
+        auto check_plane = [&](hb::physics::GravityPlane plane) {
+            hb::physics::BallState b;
+            hb::physics::BallPhysics::reset(b, {10.0f, 20.0f, 30.0f});
+            b.gravity_plane = plane;
+            b.star_orbit_ticks = 75;
+            b.star_orbit_duration = 150;
+            const auto up = b.up_dir();
+            const auto st = b.compute_orbiting_stars(1.0f);
+            bool ok = (st.size() == static_cast<size_t>(hb::physics::BallState::kOrbitStarCount));
+            for (const auto& sp : st) {
+                const float h = (sp.world_pos - b.position).dot(up);
+                if (h < b.radius * 0.90f || h > b.radius * 1.40f) {
+                    ok = false;
+                }
+            }
+            return ok;
+        };
+        expect_true(check_plane(hb::physics::GravityPlane::TiltedX) &&
+                        check_plane(hb::physics::GravityPlane::PlaneZ),
+                    "Orbiting stars align around active up_dir() on TiltedX and PlaneZ gravity planes");
+    }
+
+    // 6. Medium-fall slow landing activates brief 0.50s orbiting stars and clears cleanly
+    {
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 220.0f, 0.0f});
+        for (int t = 0; t < 120; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+            if (ball.on_ground && ball.slow_timer > 0) {
+                break;
+            }
+        }
+        expect_true(!ball.needs_respawn && ball.slow_timer == 50 &&
+                        ball.star_orbit_ticks == hb::physics::BallState::kMediumFallStarsTicks &&
+                        ball.orbit_stars_active(),
+                    "Medium fall (220u) activates brief 0.50s orbiting stars without shattering");
+        for (int t = 0; t < hb::physics::BallState::kMediumFallStarsTicks; ++t) {
+            hb::physics::BallPhysics::step_fixed(ball, world);
+        }
+        expect_true(!ball.orbit_stars_active(),
+                    "Medium-fall orbiting stars clear cleanly after 50 ticks (0.50s)");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1106,6 +1328,7 @@ int main(int argc, char** argv) {
     test_dynamic_gravity_shift();
     test_allrace_medium_fall_slow_and_fatal_fall();
     test_race12_glass_half_slipperiness();
+    test_instant_death_pending_and_respawn_stars();
 
     if (synthetic_only) {
         std::cout << "\n[SKIP] --synthetic-only specified; skipping external LevelCascade test.\n";

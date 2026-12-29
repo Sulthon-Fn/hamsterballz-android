@@ -464,6 +464,7 @@ int main(int argc, char** argv) {
     hb::render::GpuMeshModel gpu_hamster_neutral;
     hb::render::GpuMeshModel gpu_hamster_trot[3];
     hb::render::GpuMeshModel gpu_dizzy_halo;
+    hb::render::GpuMeshModel gpu_respawn_star;
 
     auto load_gpu_mesh = [&](const std::string& name, hb::render::GpuMeshModel& dst) {
         if (opts.meshes_dir.empty()) {
@@ -492,6 +493,12 @@ int main(int argc, char** argv) {
     load_gpu_mesh("Hamster-Trot2.MESH", gpu_hamster_trot[1]);
     load_gpu_mesh("Hamster-Trot3.MESH", gpu_hamster_trot[2]);
     load_gpu_mesh("Dizzy.MESH", gpu_dizzy_halo);
+    {
+        std::string star_err;
+        if (!renderer.create_star_mesh_model(gpu_respawn_star, star_err)) {
+            log_warn("Could not create respawn star mesh: " + star_err);
+        }
+    }
 
     // On-demand GPU cache for dynamic entity .MESH and prefab .MESHWORLD assets
     std::unordered_map<std::string, hb::render::GpuMeshModel> dynamic_model_cache;
@@ -591,6 +598,7 @@ int main(int argc, char** argv) {
             renderer.destroy_mesh_model(t);
         }
         renderer.destroy_mesh_model(gpu_dizzy_halo);
+        renderer.destroy_mesh_model(gpu_respawn_star);
     };
 
     // 6. Core gameplay state + level loading helper
@@ -714,7 +722,7 @@ int main(int argc, char** argv) {
     }
 
     std::vector<hb::game::DynamicRenderItem> scratch_dynamic_items;
-    auto build_ball_instances = [&](float interp_alpha) {
+    auto build_ball_instances = [&](float interp_alpha, const hb::math::Vec3& camera_pos) {
         std::vector<hb::render::MeshInstance> instances;
 
         // Dynamic world entities (AI 8-balls, fans, traps, bonuses, gears, etc.)
@@ -776,7 +784,7 @@ int main(int argc, char** argv) {
                 true,
             });
         }
-        if (!ball.needs_respawn && (ball.impact_count > 0 || ball.show_stars) && gpu_dizzy_halo.valid()) {
+        if (!ball.needs_respawn && ball.impact_count > 0 && gpu_dizzy_halo.valid()) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_dizzy_halo,
                 ball.dizzy_halo_model_matrix(interp_alpha),
@@ -784,6 +792,48 @@ int main(int argc, char** argv) {
                 true,
                 false,
             });
+        }
+        if (ball.orbit_stars_active() && gpu_respawn_star.valid()) {
+            const auto stars = ball.compute_orbiting_stars(interp_alpha);
+            const hb::math::Vec3 up_world = ball.up_dir();
+            for (const auto& star : stars) {
+                if (star.scale <= 1e-4f || star.alpha <= 1e-3f) {
+                    continue;
+                }
+                const hb::math::Vec3 b_fwd = (star.world_pos - camera_pos).normalized({0.0f, 0.0f, 1.0f});
+                const hb::math::Vec3 up_ref = (std::abs(b_fwd.dot(up_world)) > 0.97f)
+                    ? hb::math::Vec3{0.0f, 0.0f, 1.0f}
+                    : up_world;
+                const hb::math::Vec3 b_right = up_ref.cross(b_fwd).normalized({1.0f, 0.0f, 0.0f});
+                const hb::math::Vec3 b_up = b_fwd.cross(b_right).normalized({0.0f, 1.0f, 0.0f});
+                const float cs = std::cos(star.self_spin_rad);
+                const float sn = std::sin(star.self_spin_rad);
+                const hb::math::Vec3 x_axis = (b_right * cs + b_up * sn) * star.scale;
+                const hb::math::Vec3 y_axis = (b_up * cs - b_right * sn) * star.scale;
+                const hb::math::Vec3 z_axis = b_fwd * star.scale;
+
+                hb::math::Mat4 star_mat = hb::math::Mat4::identity();
+                star_mat.at(0, 0) = x_axis.x;
+                star_mat.at(0, 1) = x_axis.y;
+                star_mat.at(0, 2) = x_axis.z;
+                star_mat.at(1, 0) = y_axis.x;
+                star_mat.at(1, 1) = y_axis.y;
+                star_mat.at(1, 2) = y_axis.z;
+                star_mat.at(2, 0) = z_axis.x;
+                star_mat.at(2, 1) = z_axis.y;
+                star_mat.at(2, 2) = z_axis.z;
+                star_mat.at(3, 0) = star.world_pos.x;
+                star_mat.at(3, 1) = star.world_pos.y;
+                star_mat.at(3, 2) = star.world_pos.z;
+
+                instances.push_back(hb::render::MeshInstance{
+                    &gpu_respawn_star,
+                    star_mat,
+                    star.alpha,
+                    false,
+                    true,
+                });
+            }
         }
         if (ball.shatter_fx_ticks > 0) {
             const float sh_alpha = 0.72f * ball.shatter_fx_alpha();
@@ -903,7 +953,7 @@ int main(int argc, char** argv) {
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
-        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f), render_settings, &blob_shadow);
+        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f, cam_view.camera_pos), render_settings, &blob_shadow);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, opts.width, opts.height);
         } else {
@@ -1494,7 +1544,7 @@ int main(int argc, char** argv) {
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
-        renderer.render(cam_view, win_w, win_h, build_ball_instances(interp), render_settings, &blob_shadow);
+        renderer.render(cam_view, win_w, win_h, build_ball_instances(interp, cam_view.camera_pos), render_settings, &blob_shadow);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, win_w, win_h);
         } else {
