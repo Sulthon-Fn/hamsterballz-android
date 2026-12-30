@@ -531,6 +531,9 @@ TriggerKind CollisionWorld::classify_trigger_name(const std::string& name,
         if (starts_with(upper, "E:ACTIVATESAW2")) {
             return TriggerKind::ActivateSaw2;
         }
+        if (starts_with(upper, "E:ALERTSAW1")) {
+            return TriggerKind::AlertSaw1;
+        }
         if (starts_with(upper, "E:ALERTSAW2")) {
             return TriggerKind::AlertSaw2;
         }

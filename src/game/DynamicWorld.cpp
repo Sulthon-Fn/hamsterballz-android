@@ -922,6 +922,22 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_world_rot = e.world_rot;
                 e.cooldown_ticks = 0;
                 break;
+            case DynamicEntityKind::Sawblade:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.flag_up = false;
+                e.path_t = 0.0f;
+                e.path_dir = 1.0f;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.aux_start = e.home_pos;
+                e.velocity = {};
+                e.anim_angle = 0.0f;
+                e.prev_anim_angle = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, 0.0f);
+                e.prev_world_rot = e.world_rot;
+                break;
             case DynamicEntityKind::PopCylinder:
                 e.position = e.home_pos;
                 e.prev_position = e.home_pos;
@@ -1233,6 +1249,29 @@ hb::math::Vec3 DynamicWorld::mace_head_world_pos(const DynamicEntity& e) {
     return e.position + e.world_rot.rotate({98.1f, 18.0f, 0.0f}) * e.scale;
 }
 
+bool DynamicWorld::sawblade_disc_hits_sphere(const DynamicEntity& e,
+                                             const hb::math::Vec3& center,
+                                             float sphere_radius) {
+    const hb::math::Quat base_q = base_rotation_quat(e.base_rot_rad);
+    const hb::math::Quat inv_base_q{base_q.w, -base_q.x, -base_q.y, -base_q.z};
+    const hb::math::Vec3 lp = inv_base_q.rotate(center - e.position);
+    const float r_disc = kSawbladeDiscRadius * e.scale;
+    const float half_t = kSawbladeDiscHalfThickness * e.scale;
+    const float cx = std::clamp(lp.x, -half_t, half_t);
+    const float yz_len = std::hypot(lp.y, lp.z);
+    float cy = lp.y;
+    float cz = lp.z;
+    if (yz_len > r_disc && yz_len > 1e-5f) {
+        const float sc = r_disc / yz_len;
+        cy *= sc;
+        cz *= sc;
+    }
+    const float dx = lp.x - cx;
+    const float dy = lp.y - cy;
+    const float dz = lp.z - cz;
+    return (dx * dx + dy * dy + dz * dz) <= (sphere_radius * sphere_radius);
+}
+
 void DynamicWorld::clamp_vec_finite(hb::math::Vec3& v, float max_len) {
     if (!is_finite_vec(v)) {
         v = {};
@@ -1361,14 +1400,15 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         e.home_pos = hb::math::Vec3(rp.position);
         e.position = e.home_pos;
         e.prev_position = e.home_pos;
+        auto finite_or_zero = [](float v) { return std::isfinite(v) ? v : 0.0f; };
         e.base_rot_rad = {
-            rp.rotation.x * hb::math::kDegToRad,
-            rp.rotation.y * hb::math::kDegToRad,
-            rp.rotation.z * hb::math::kDegToRad,
+            finite_or_zero(rp.rotation.x) * hb::math::kDegToRad,
+            finite_or_zero(rp.rotation.y) * hb::math::kDegToRad,
+            finite_or_zero(rp.rotation.z) * hb::math::kDegToRad,
         };
         e.phase = static_cast<float>(entity_idx) * 0.65f;
 
-        if (!is_finite_vec(e.home_pos) || !is_finite_vec(e.base_rot_rad)) {
+        if (!is_finite_vec(e.home_pos)) {
             continue;
         }
 
@@ -1630,7 +1670,19 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         } else if (starts_with(match_name, "SAWBLADE")) {
             e.kind = DynamicEntityKind::Sawblade;
             e.primary_asset = "Meshes/Sawblade.MESH";
-            e.radius = 72.0f;
+            e.radius = kSawbladeDiscRadius;
+            e.bridge_pair_id = static_cast<uint8_t>(parse_trailing_digit(match_name, "SAWBLADE", 1));
+            e.aux_dir = {0.0f, 0.0f, -1.0f};
+            e.aux_start = e.home_pos;
+            e.base_rot_rad = {0.0f, 0.0f, 0.0f};
+            e.param_chase = kSawbladeDefaultPatrolDist;
+            e.param_home = kSawbladeDefaultPatrolDist;
+            e.sub_state = 0;
+            e.state_ticks = 0;
+            e.path_t = 0.0f;
+            e.initial_path_t = 0.0f;
+            e.path_dir = 1.0f;
+            e.flag_up = false;
         } else if (starts_with(match_name, "SAW") || starts_with(match_name, "HANDSAW")) {
             e.kind = DynamicEntityKind::Handsaw;
             e.primary_asset = "Levels/Level8-Saw.MESHWORLD";
@@ -2000,6 +2052,39 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         initial_entities_.push_back(std::move(e));
     }
 
+    // Align Race 8 circular sawblades (SAWBLADE1 at CP C, SAWBLADE2 at CP D) along their
+    // SAW1-BREAK / SAW2-BREAK cut axes and BRIDGE1 / BRIDGE2 seams.
+    for (auto& e : initial_entities_) {
+        if (e.kind != DynamicEntityKind::Sawblade) {
+            continue;
+        }
+        const uint8_t pid = e.bridge_pair_id;
+        const auto break_opt = find_ref_by_upper(
+            pid == 2 ? "SAW2-BREAK" : "SAW1-BREAK");
+        if (break_opt.has_value()) {
+            hb::math::Vec3 cut_xz{break_opt->x - e.home_pos.x, 0.0f, break_opt->z - e.home_pos.z};
+            if (cut_xz.length_sq() > 1e-4f) {
+                cut_xz = cut_xz.normalized();
+                // Snap nearly cardinal cut axes exactly so the disc runs dead-center along the bridge seam.
+                if (std::abs(cut_xz.x) > 0.985f) {
+                    cut_xz = {cut_xz.x >= 0.0f ? 1.0f : -1.0f, 0.0f, 0.0f};
+                } else if (std::abs(cut_xz.z) > 0.985f) {
+                    cut_xz = {0.0f, 0.0f, cut_xz.z >= 0.0f ? 1.0f : -1.0f};
+                }
+                e.aux_dir = cut_xz;
+                e.base_rot_rad = {0.0f, std::atan2(e.aux_dir.x, -e.aux_dir.z), 0.0f};
+                e.param_chase = (pid == 2) ? 325.0f : 330.0f;
+                e.param_home = (pid == 2) ? 880.0f : 890.0f;
+                e.aux_pos = e.home_pos + e.aux_dir * e.param_home;
+                e.aux_start = e.home_pos;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+            }
+        }
+    }
+
     // Attach optional HAMMERSAFESMACK target and HAMMERAREA1..4 corridor bounds to Bonk hammers (Level5/Level10).
     const auto smack_opt = find_ref_by_upper("HAMMERSAFESMACK");
     const auto ha1 = find_ref_by_upper("HAMMERAREA1");
@@ -2230,9 +2315,61 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::Windmill:
             e.anim_angle += e.param_speed * e.direction_sign;
             break;
-        case DynamicEntityKind::Sawblade:
-            e.anim_angle += 0.22f * e.direction_sign;
+        case DynamicEntityKind::Sawblade: {
+            if (e.sub_state == 0) {
+                e.anim_angle += kSawbladeIdleSpinSpeed * e.direction_sign;
+                if (e.state_ticks > 0) {
+                    --e.state_ticks;
+                } else {
+                    e.path_t += kSawbladePatrolRate * e.path_dir;
+                    if (e.path_t >= 1.0f) {
+                        e.path_t = 1.0f;
+                        e.path_dir = -1.0f;
+                        e.state_ticks = kSawbladeEndDwellTicks;
+                    } else if (e.path_t <= 0.0f) {
+                        e.path_t = 0.0f;
+                        e.path_dir = 1.0f;
+                        e.state_ticks = kSawbladeEndDwellTicks;
+                    }
+                }
+                const float u = smootherstep(e.path_t);
+                e.position = e.home_pos + e.aux_dir * (e.param_chase * u);
+            } else if (e.sub_state == 1) {
+                // High-speed continuous bridge-slice surge from aux_start -> home_pos + aux_dir * param_home (zero snap).
+                e.anim_angle += kSawbladeChargeSpinSpeed * e.direction_sign;
+                e.path_t = std::min(1.0f, e.path_t + kSawbladeChargeRate);
+                const float u = smootherstep(e.path_t);
+                const hb::math::Vec3 target_end = e.home_pos + e.aux_dir * e.param_home;
+                e.position = hb::math::Vec3::lerp(e.aux_start, target_end, u);
+                if (e.path_t >= 1.0f) {
+                    e.position = target_end;
+                    e.sub_state = 2;
+                    e.path_t = 1.0f;
+                    e.path_dir = -1.0f;
+                    e.state_ticks = kSawbladeEndDwellTicks;
+                }
+            } else {
+                // Post-slice full-corridor continuous sweep across platform and surviving bridge half.
+                e.anim_angle += kSawbladeIdleSpinSpeed * e.direction_sign;
+                if (e.state_ticks > 0) {
+                    --e.state_ticks;
+                } else {
+                    e.path_t += (kSawbladePatrolRate * 0.65f) * e.path_dir;
+                    if (e.path_t >= 1.0f) {
+                        e.path_t = 1.0f;
+                        e.path_dir = -1.0f;
+                        e.state_ticks = kSawbladeEndDwellTicks;
+                    } else if (e.path_t <= 0.0f) {
+                        e.path_t = 0.0f;
+                        e.path_dir = 1.0f;
+                        e.state_ticks = kSawbladeEndDwellTicks;
+                    }
+                }
+                const float u = smootherstep(e.path_t);
+                e.position = e.home_pos + e.aux_dir * (e.param_home * u);
+            }
             break;
+        }
         case DynamicEntityKind::Handsaw: {
             const float stroke =
                 kHandsawStrokeCenterOffsetY + std::sin(e.phase * kHandsawStrokeFreq) * kHandsawStrokeAmp;
@@ -2902,6 +3039,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
     bool hit_safeswitch_a_trigger = false;
     bool hit_activate_saw1 = false;
     bool hit_activate_saw2 = false;
+    bool hit_alert_saw1 = false;
     bool hit_alert_saw2 = false;
     bool hit_trappop = false;
     if (ball_interactable && !ball.is_stunned) {
@@ -2917,10 +3055,26 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 hit_activate_saw1 = true;
             } else if (ov.kind == hb::physics::TriggerKind::ActivateSaw2) {
                 hit_activate_saw2 = true;
+            } else if (ov.kind == hb::physics::TriggerKind::AlertSaw1) {
+                hit_alert_saw1 = true;
             } else if (ov.kind == hb::physics::TriggerKind::AlertSaw2) {
                 hit_alert_saw2 = true;
             } else if (ov.kind == hb::physics::TriggerKind::TrapPop) {
                 hit_trappop = true;
+            }
+        }
+
+        // Emit one-shot SawStartup alert cue when approaching Race 8 CP (C) / CP (D) sawblade zones.
+        if (hit_alert_saw1 || hit_alert_saw2) {
+            for (auto& se : entities_) {
+                if (!se.active || se.kind != DynamicEntityKind::Sawblade || se.flag_up) {
+                    continue;
+                }
+                if ((hit_alert_saw1 && se.bridge_pair_id == 1) ||
+                    (hit_alert_saw2 && se.bridge_pair_id == 2)) {
+                    se.flag_up = true;
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, se.position, "SawStartup");
+                }
             }
         }
 
@@ -2958,6 +3112,18 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 for (size_t idx : pair_idx) {
                     entities_[idx].sub_state = 1;
                     entities_[idx].state_ticks = 0;
+                }
+                for (auto& se : entities_) {
+                    if (se.active && se.kind == DynamicEntityKind::Sawblade &&
+                        se.bridge_pair_id == pid && se.sub_state == 0) {
+                        se.aux_start = se.position;
+                        se.sub_state = 1;
+                        se.path_t = 0.0f;
+                        se.path_dir = 1.0f;
+                        se.state_ticks = 0;
+                        se.flag_up = true;
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, se.position, "sawspeedy");
+                    }
                 }
                 push_event(out_events, GameEvent::Kind::BumperHit, "", 0, mid, "SawStartup");
             }
@@ -4170,9 +4336,20 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
+            case DynamicEntityKind::Sawblade:
+                if (e.cooldown_ticks == 0 && !ball.needs_respawn &&
+                    sawblade_disc_hits_sphere(e, ball.position, ball.radius)) {
+                    e.cooldown_ticks = 30;
+                    trigger_visual_recoil(e);
+                    const bool was_shrunk = ball.is_shrunk;
+                    hb::physics::BallPhysics::trigger_shatter(ball, "SLICED!", nullptr);
+                    push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "SawCut");
+                    push_event(out_events, GameEvent::Kind::Shatter, "SLICED!", 0, ball.position,
+                               was_shrunk ? "BallBreakSmall" : "BallBreak");
+                }
+                break;
             case DynamicEntityKind::Chomper:
             case DynamicEntityKind::Windmill:
-            case DynamicEntityKind::Sawblade:
             case DynamicEntityKind::Pendulum:
             case DynamicEntityKind::BlockDawg:
                 if (e.cooldown_ticks == 0 && dist <= (ball.radius + e.radius * 0.65f)) {

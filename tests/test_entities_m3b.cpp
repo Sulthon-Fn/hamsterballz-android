@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -8015,6 +8016,193 @@ void test_subframe_interpolation_and_fluid_obstacle_motion() {
 #endif
 }
 
+void test_race8_sawblade_sweep_orientation_and_shatter() {
+    auto mat_pos = [](const hb::math::Mat4& m) -> hb::math::Vec3 {
+        return {m.at(3, 0), m.at(3, 1), m.at(3, 2)};
+    };
+    auto mat_all_finite = [](const hb::math::Mat4& m) -> bool {
+        for (float v : m.m) {
+            if (!std::isfinite(v)) return false;
+        }
+        return true;
+    };
+
+    // 1. CI-safe synthetic: SAWBLADE1 (CP C, -Z) & SAWBLADE2 (CP D, rot.z=NaN, +X)
+    {
+        hb::core::MeshWorld mw;
+        hb::core::RefPoint s1 = make_ref("SAWBLADE1", 3898.0f, -1765.0f, -1764.5f, 90.0f, 90.0f, 0.0f);
+        hb::core::RefPoint s2 = make_ref("SAWBLADE2", 3724.5f, -1765.0f, -2899.0f, -180.0f, 0.0f,
+                                         std::numeric_limits<float>::quiet_NaN());
+        mw.ref_points.push_back(s1);
+        mw.ref_points.push_back(s2);
+        mw.ref_points.push_back(make_ref("SAW1-BREAK", 3863.0f, -1857.0f, -2445.0f));
+        mw.ref_points.push_back(make_ref("SAW2-BREAK", 4383.0f, -1833.0f, -2898.5f));
+        mw.ref_points.push_back(make_ref("BRIDGE1(NEG)", 3853.15f, -1851.05f, -2129.96f));
+        mw.ref_points.push_back(make_ref("BRIDGE1(POS)", 3943.40f, -1851.05f, -2129.96f));
+        hb::core::RefPoint b2p = make_ref("BRIDGE2(POS)", 4078.77f, -1851.05f, -2851.96f);
+        hb::core::RefPoint b2n = make_ref("BRIDGE2(NEG)", 4078.77f, -1851.05f, -2942.21f);
+        b2p.rotation = {0.0f, 90.0f, 0.0f};
+        b2n.rotation = {0.0f, 90.0f, 0.0f};
+        mw.ref_points.push_back(b2p);
+        mw.ref_points.push_back(b2n);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level5");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Sawblade) == 2);
+
+        const auto& sb1 = dw.entities()[0];
+        const auto& sb2 = dw.entities()[1];
+        EXPECT_TRUE(sb1.bridge_pair_id == 1 && sb2.bridge_pair_id == 2);
+        // Orientation: SAWBLADE1 slices along -Z (axle +X), SAWBLADE2 slices along +X (axle -Z)
+        EXPECT_TRUE(sb1.aux_dir.z < -0.99f && std::abs(sb1.aux_dir.x) < 1e-4f);
+        EXPECT_TRUE(sb2.aux_dir.x > 0.99f && std::abs(sb2.aux_dir.z) < 1e-4f);
+        const hb::math::Vec3 ax1 = sb1.world_rot.rotate({1.0f, 0.0f, 0.0f});
+        const hb::math::Vec3 ax2 = sb2.world_rot.rotate({1.0f, 0.0f, 0.0f});
+        EXPECT_TRUE(std::abs(ax1.x) > 0.99f && std::abs(ax2.z) > 0.99f);
+
+        // Patrol sweep: both sawblades translate smoothly back-and-forth with continuous spin & dwell
+        float min_z1 = sb1.position.z, max_z1 = sb1.position.z;
+        float min_x2 = sb2.position.x, max_x2 = sb2.position.x;
+        float prev_a1 = sb1.anim_angle, prev_a2 = sb2.anim_angle;
+        int dwell1 = 0;
+        for (int t = 0; t < 400; ++t) {
+            dw.step_idle();
+            min_z1 = std::min(min_z1, sb1.position.z);
+            max_z1 = std::max(max_z1, sb1.position.z);
+            min_x2 = std::min(min_x2, sb2.position.x);
+            max_x2 = std::max(max_x2, sb2.position.x);
+            EXPECT_TRUE((sb1.position - sb1.prev_position).length() < 10.0f);
+            EXPECT_TRUE((sb2.position - sb2.prev_position).length() < 10.0f);
+            EXPECT_TRUE(sb1.anim_angle - prev_a1 > 0.15f);
+            EXPECT_TRUE(sb2.anim_angle - prev_a2 > 0.15f);
+            prev_a1 = sb1.anim_angle;
+            prev_a2 = sb2.anim_angle;
+            if ((sb1.position - sb1.prev_position).length() < 1e-4f) {
+                ++dwell1;
+            }
+        }
+        EXPECT_TRUE((max_z1 - min_z1) > 300.0f);
+        EXPECT_TRUE((max_x2 - min_x2) > 300.0f);
+        EXPECT_TRUE(dwell1 >= hb::game::DynamicWorld::kSawbladeEndDwellTicks);
+
+        // Sub-frame interpolation check at alpha = 0.0, 0.5, 1.0
+        std::vector<hb::game::DynamicRenderItem> i0, i5, i1;
+        dw.collect_render_items(0.0f, i0);
+        dw.collect_render_items(0.5f, i5);
+        dw.collect_render_items(1.0f, i1);
+        for (size_t k = 0; k < 2; ++k) {
+            EXPECT_TRUE(mat_all_finite(i0[k].model_matrix) &&
+                        mat_all_finite(i5[k].model_matrix) &&
+                        mat_all_finite(i1[k].model_matrix));
+            const hb::math::Vec3 p0 = mat_pos(i0[k].model_matrix);
+            const hb::math::Vec3 pm = mat_pos(i5[k].model_matrix);
+            const hb::math::Vec3 p1 = mat_pos(i1[k].model_matrix);
+            EXPECT_TRUE((pm - (p0 + p1) * 0.5f).length() < 1.5f);
+        }
+
+        // Thin oriented disc hitbox: lateral miss (>50u sideways) vs direct hit triggers shatter + SawCut
+        hb::physics::CollisionWorld empty_cw;
+        hb::physics::BallState ball;
+        int32_t bonus = 0;
+        std::vector<hb::game::GameEvent> evs;
+        hb::physics::BallPhysics::reset(ball, sb1.position + hb::math::Vec3{60.0f, -68.0f, 0.0f});
+        dw.step_interactions_post_physics(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(!ball.needs_respawn && !ball.death_pending);
+
+        hb::physics::BallPhysics::reset(ball, sb1.position + hb::math::Vec3{0.0f, -68.0f, 0.0f});
+        evs.clear();
+        dw.step_interactions_post_physics(ball, empty_cw, bonus, &evs);
+        bool saw_cut = false, saw_shatter = false;
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "SawCut") saw_cut = true;
+            if (ev.kind == hb::game::GameEvent::Kind::Shatter) saw_shatter = true;
+        }
+        EXPECT_TRUE(saw_cut && saw_shatter && ball.needs_respawn && ball.death_pending &&
+                    ball.shatter_hold_ticks == hb::physics::BallState::kShatterHoldTicks);
+
+        // Trigger BRIDGE1 -> SAWBLADE1 surges smoothly across entire bridge with ZERO discontinuity
+        hb::physics::BallPhysics::reset(ball, {3898.3f, -1807.0f, -2146.0f});
+        evs.clear();
+        dw.step_interactions_post_physics(ball, empty_cw, bonus, &evs);
+        EXPECT_TRUE(sb1.sub_state == 1);
+        bool saw_speedy = false;
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "sawspeedy") saw_speedy = true;
+        }
+        EXPECT_TRUE(saw_speedy);
+        for (int t = 0; t < 150; ++t) {
+            dw.step_kinematics_pre_physics();
+            EXPECT_TRUE((sb1.position - sb1.prev_position).length() < 25.0f);
+        }
+        EXPECT_TRUE(sb1.sub_state == 2);
+        EXPECT_TRUE((sb1.home_pos.z - sb1.position.z) > 650.0f);
+
+        // Reset restores both sawblades cleanly with prev == curr
+        dw.reset_ball_interactions();
+        EXPECT_TRUE(sb1.sub_state == 0 && (sb1.position - sb1.home_pos).length() < 1e-4f &&
+                    (sb1.prev_position - sb1.position).length() < 1e-4f);
+        EXPECT_TRUE(sb2.sub_state == 0 && (sb2.position - sb2.home_pos).length() < 1e-4f &&
+                    (sb2.prev_position - sb2.position).length() < 1e-4f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level5.MESHWORLD (Race 8: EXPERT RACE) verification
+    {
+        namespace fs = std::filesystem;
+        const fs::path l5_path = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels" / "Level5.MESHWORLD";
+        if (fs::exists(l5_path)) {
+            const auto loaded = hb::core::MeshWorldLoader::load_from_file(l5_path.string());
+            EXPECT_TRUE(loaded.ok);
+            hb::physics::CollisionWorld cw;
+            cw.build_from_meshworld(loaded.world);
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(loaded.world, "Level5");
+            dw.load_prefab_colliders((fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels").string());
+
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Sawblade) == 2);
+            const hb::game::DynamicEntity* sb1 = nullptr;
+            const hb::game::DynamicEntity* sb2 = nullptr;
+            for (const auto& e : dw.entities()) {
+                if (e.kind == hb::game::DynamicEntityKind::Sawblade) {
+                    if (e.bridge_pair_id == 1) sb1 = &e;
+                    if (e.bridge_pair_id == 2) sb2 = &e;
+                }
+            }
+            EXPECT_TRUE(sb1 != nullptr && sb2 != nullptr);
+            if (sb1 && sb2) {
+                float min_z1 = sb1->position.z, max_z1 = sb1->position.z;
+                float min_x2 = sb2->position.x, max_x2 = sb2->position.x;
+                hb::physics::BallState sc_ball, sd_ball;
+                hb::physics::BallPhysics::reset(sc_ball, {4032.6f, -1833.0f + 26.5f, -2083.8f});
+                hb::physics::BallPhysics::reset(sd_ball, {4034.9f, -1833.0f + 26.5f, -2715.3f});
+                int32_t bonus = 0;
+                for (int t = 0; t < 350; ++t) {
+                    dw.step_kinematics_pre_physics();
+                    min_z1 = std::min(min_z1, sb1->position.z);
+                    max_z1 = std::max(max_z1, sb1->position.z);
+                    min_x2 = std::min(min_x2, sb2->position.x);
+                    max_x2 = std::max(max_x2, sb2->position.x);
+                    EXPECT_TRUE(!hb::game::DynamicWorld::sawblade_disc_hits_sphere(*sb1, sc_ball.position, sc_ball.radius));
+                    EXPECT_TRUE(!hb::game::DynamicWorld::sawblade_disc_hits_sphere(*sb2, sd_ball.position, sd_ball.radius));
+                    dw.step_interactions_post_physics(sc_ball, cw, bonus, nullptr);
+                    dw.step_interactions_post_physics(sd_ball, cw, bonus, nullptr);
+                }
+                // Both sawblades sweep cleanly across their warning platforms
+                EXPECT_TRUE((max_z1 - min_z1) > 300.0f);
+                EXPECT_TRUE((max_x2 - min_x2) > 300.0f);
+                EXPECT_TRUE(!sc_ball.needs_respawn && !sd_ball.needs_respawn);
+
+                // Direct contact with moving SAWBLADE2 shatters ball cleanly
+                hb::physics::BallState hit_ball;
+                hb::physics::BallPhysics::reset(hit_ball, sb2->position + hb::math::Vec3{0.0f, -68.0f, 0.0f});
+                dw.step_interactions_post_physics(hit_ball, cw, bonus, nullptr);
+                EXPECT_TRUE(hit_ball.needs_respawn && hit_ball.death_pending);
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -8062,6 +8250,7 @@ int main() {
     test_race15_horizontal_gears_and_yellow_arrow_biggear();
     test_race15_pipe_junction_no_gear_clipping_and_drop();
     test_subframe_interpolation_and_fluid_obstacle_motion();
+    test_race8_sawblade_sweep_orientation_and_shatter();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

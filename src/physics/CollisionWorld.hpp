@@ -47,6 +47,7 @@ enum class TriggerKind : uint8_t {
     HammerChase,   // E:HAMMERCHASE (Expert/Master Race hammer ambush reveal trigger)
     ActivateSaw1,  // E:ACTIVATESAW1 (Expert Race CP C split-drop bridge 1 trigger)
     ActivateSaw2,  // E:ACTIVATESAW2 (Expert Race CP D split-drop bridge 2 trigger)
+    AlertSaw1,     // E:ALERTSAW1 (Expert Race CP C sawblade alert trigger)
     AlertSaw2,     // E:ALERTSAW2 (Toob Race Fallout circular cutout 4s opening trigger)
     TrapPop,       // E:TRAPPOP (Sky Race CP H trapdoor pop + FollowBall chaser spawn)
     Branch,        // E:BRANCH(X) (Toob Race pipe branch teleport)

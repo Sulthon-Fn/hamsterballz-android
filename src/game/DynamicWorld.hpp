@@ -255,7 +255,16 @@ public:
     static constexpr int32_t kBonkPeakHoldTicks = 25;          // 0.25 s peak telegraph (XZ locked)
     static constexpr int32_t kBonkSlamTicks = 14;              // 0.14 s fast slam (XZ locked)
     static constexpr int32_t kBonkImpactHoldTicks = 45;        // 0.45 s floor impact hold (XZ locked)
-    static constexpr int32_t kSplitBridgeDelayTicks = 100;     // 1.00 s delay @ 100 Hz before splitting/dropping
+    // Race 8 (Level5 / Expert): circular sweeping sawblades (SAWBLADE1 at CP C, SAWBLADE2 at CP D)
+    static constexpr float kSawbladeDiscRadius = 104.0f;           // Sawblade.MESH outer tooth radius (~105u)
+    static constexpr float kSawbladeDiscHalfThickness = 5.0f;      // thin disc collision half-thickness
+    static constexpr float kSawbladeIdleSpinSpeed = 0.22f;         // rad/tick @ 100 Hz continuous blade spin
+    static constexpr float kSawbladeChargeSpinSpeed = 0.36f;       // rad/tick @ 100 Hz high-speed bridge slice spin
+    static constexpr float kSawbladeDefaultPatrolDist = 320.0f;    // default patrol sweep distance across platform
+    static constexpr float kSawbladePatrolRate = 0.0062f;          // path_t/tick (~1.6s per smoothed sweep pass)
+    static constexpr float kSawbladeChargeRate = 0.0115f;          // path_t/tick (~0.87s surge across bridge)
+    static constexpr int32_t kSawbladeEndDwellTicks = 25;          // 0.25s smooth ease pause at turning points
+    static constexpr int32_t kSplitBridgeDelayTicks = 100;         // 1.00 s delay @ 100 Hz before splitting/dropping
     static constexpr float kSplitBridgeDropGravity = 0.18f;    // units/tick^2 downward fall acceleration
     static constexpr float kSplitBridgeMaxDropDepth = 2500.0f; // hide fallen half after dropping far below track
     // Race 14 (Level10 / Master): CP (A) one-shot breakable bridge (BBRIDGE1 & BBRIDGE2)
@@ -446,6 +455,10 @@ public:
                                                   float phase,
                                                   float min_z = -700.0f,
                                                   float max_z = 0.0f) noexcept;
+    /** Real-time oriented disc vs sphere contact test matching Sawblade.MESH render pose. */
+    [[nodiscard]] static bool sawblade_disc_hits_sphere(const DynamicEntity& e,
+                                                        const hb::math::Vec3& center,
+                                                        float sphere_radius);
 
 private:
     void step_kinematic_only(DynamicEntity& e);
