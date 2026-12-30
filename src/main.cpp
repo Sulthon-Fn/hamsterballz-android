@@ -1529,8 +1529,16 @@ int main(int argc, char** argv) {
                 }
             }
         } else {
-            // Subtle slow orbit preview behind Level Select menu
-            dynamic_world.step_idle();
+            // Subtle slow orbit preview behind Level Select menu (fixed 100 Hz step for smooth sub-frame interp)
+            const float clamped_dt = std::clamp(frame_dt, 0.0f, 0.25f);
+            physics_accum += clamped_dt;
+            int steps = 0;
+            while (physics_accum >= hb::physics::BallState::kFixedDt &&
+                   steps < hb::physics::BallState::kMaxSubstepsPerFrame) {
+                dynamic_world.step_idle();
+                physics_accum -= hb::physics::BallState::kFixedDt;
+                ++steps;
+            }
             follow_cam.set_orbit(follow_cam.orbit_angle() + frame_dt * 0.12f, follow_cam.orbit_distance());
             follow_cam.update(ball.display_pos, frame_dt);
         }

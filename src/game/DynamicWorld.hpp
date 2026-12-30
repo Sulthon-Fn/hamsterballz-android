@@ -111,6 +111,10 @@ struct DynamicEntity {
 
     float radius = 35.0f;
     float scale = 1.0f;
+    float prev_scale = 1.0f;
+    int32_t visual_recoil_ticks = 0;
+    float prev_visual_scale_mult = 1.0f;
+    float visual_scale_mult = 1.0f;
     float phase = 0.0f;
     float prev_phase = 0.0f;
     float initial_phase = 0.0f;
@@ -257,6 +261,8 @@ public:
     // Race 14 (Level10 / Master): CP (A) one-shot breakable bridge (BBRIDGE1 & BBRIDGE2)
     static constexpr int32_t kBreakBridgeDurTicks = 50;        // 500 ms one-shot collapse @ 100 Hz
     static constexpr float kBreakBridgeDropDepth = 420.0f;     // full downward drop distance over 500 ms
+    static constexpr int32_t kBlockDawgEndDwellTicks = 20;     // 0.20s smooth pause at path ends
+    static constexpr int32_t kVisualRecoilDurTicks = 16;       // 0.16s elastic bumper recoil FX
     // AllRace lethal snapping MouseTrap (Race 3 Intermediate x3, Race 14 Master x2)
     static constexpr int32_t kMouseTrapSnapTicks = 6;          // 60 ms ultra-fast wire bar snap @ 100 Hz
     static constexpr int32_t kMouseTrapHoldTicks = 200;        // 2.00 s hold closed before re-arming

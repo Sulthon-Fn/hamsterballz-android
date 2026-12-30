@@ -33,8 +33,31 @@ bool contains(std::string_view s, std::string_view needle) {
     return s.find(needle) != std::string_view::npos;
 }
 
-float lerp_angle(float a, float b, float t) {
-    return a + (b - a) * t;
+float smoothstep(float u) noexcept {
+    const float c = std::clamp(u, 0.0f, 1.0f);
+    return c * c * (3.0f - 2.0f * c);
+}
+
+float smootherstep(float u) noexcept {
+    const float c = std::clamp(u, 0.0f, 1.0f);
+    return c * c * c * (c * (c * 6.0f - 15.0f) + 10.0f);
+}
+
+void trigger_visual_recoil(DynamicEntity& e) noexcept {
+    e.visual_recoil_ticks = DynamicWorld::kVisualRecoilDurTicks;
+}
+
+void advance_visual_recoil(DynamicEntity& e) noexcept {
+    e.prev_visual_scale_mult = e.visual_scale_mult;
+    if (e.visual_recoil_ticks > 0) {
+        --e.visual_recoil_ticks;
+        const float u = 1.0f - static_cast<float>(e.visual_recoil_ticks) /
+                                   static_cast<float>(DynamicWorld::kVisualRecoilDurTicks);
+        e.visual_scale_mult =
+            1.0f + 0.11f * std::sin(hb::math::kPi * 2.5f * u) * std::exp(-3.5f * u);
+    } else {
+        e.visual_scale_mult = 1.0f;
+    }
 }
 
 bool is_finite_vec(const hb::math::Vec3& v) noexcept {
@@ -175,6 +198,7 @@ hb::math::Quat anim_rotation_quat(const DynamicEntity& e, float angle1, float an
         case DynamicEntityKind::Rotator:
         case DynamicEntityKind::Secret:
         case DynamicEntityKind::SecretUnlock:
+        case DynamicEntityKind::GlassBonus:
         case DynamicEntityKind::Gluebie:
         case DynamicEntityKind::Trode:
         case DynamicEntityKind::Handsaw:
@@ -343,12 +367,12 @@ float compute_handsaw_spline_length(const std::vector<hb::math::Vec3>& pts, bool
     return total;
 }
 
-void sample_handsaw_spline(const std::vector<hb::math::Vec3>& pts,
-                           bool closed,
-                           float path_t,
-                           hb::math::Vec3& out_pos,
-                           hb::math::Vec3& out_tan,
-                           float& out_total_len) {
+void sample_smooth_spline(const std::vector<hb::math::Vec3>& pts,
+                          bool closed,
+                          float path_t,
+                          hb::math::Vec3& out_pos,
+                          hb::math::Vec3& out_tan,
+                          float& out_total_len) {
     out_total_len = compute_handsaw_spline_length(pts, closed);
     if (pts.empty()) {
         out_pos = {};
@@ -372,17 +396,39 @@ void sample_handsaw_spline(const std::vector<hb::math::Vec3>& pts,
     }
 
     const float target_s = t_clamped * out_total_len;
-    const size_t seg_count = closed ? pts.size() : (pts.size() - 1);
+    const size_t n = pts.size();
+    const size_t seg_count = closed ? n : (n - 1);
     float accum = 0.0f;
     for (size_t i = 0; i < seg_count; ++i) {
-        const hb::math::Vec3& a = pts[i];
-        const hb::math::Vec3& b = pts[(i + 1) % pts.size()];
-        const hb::math::Vec3 d = b - a;
+        const hb::math::Vec3& p1 = pts[i];
+        const hb::math::Vec3& p2 = pts[(i + 1) % n];
+        const hb::math::Vec3 d = p2 - p1;
         const float seg_len = d.length();
         if (seg_len > 1e-5f && (accum + seg_len >= target_s || i + 1 == seg_count)) {
             const float u = std::clamp((target_s - accum) / seg_len, 0.0f, 1.0f);
-            out_pos = hb::math::Vec3::lerp(a, b, u);
-            hb::math::Vec3 tan_xz{d.x, 0.0f, d.z};
+            const hb::math::Vec3 p0 = closed
+                ? pts[(i + n - 1) % n]
+                : (i > 0 ? pts[i - 1] : (p1 + (p1 - p2)));
+            const hb::math::Vec3 p3 = closed
+                ? pts[(i + 2) % n]
+                : (i + 2 < n ? pts[i + 2] : (p2 + (p2 - p1)));
+
+            const float u2 = u * u;
+            const float u3 = u2 * u;
+            // Standard Catmull-Rom position (exact p1 at u=0, p2 at u=1, constant Y when flat)
+            out_pos = 0.5f * ((2.0f * p1) +
+                              (-p0 + p2) * u +
+                              (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * u2 +
+                              (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * u3);
+            // Analytical Catmull-Rom tangent dP/du for smooth continuous yaw tracking
+            const hb::math::Vec3 deriv =
+                0.5f * ((-p0 + p2) +
+                        2.0f * (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * u +
+                        3.0f * (-p0 + 3.0f * p1 - 3.0f * p2 + p3) * u2);
+            hb::math::Vec3 tan_xz{deriv.x, 0.0f, deriv.z};
+            if (tan_xz.length_sq() <= 1e-6f) {
+                tan_xz = {d.x, 0.0f, d.z};
+            }
             out_tan = (tan_xz.length_sq() > 1e-6f)
                 ? tan_xz.normalized()
                 : hb::math::Vec3{0.0f, 0.0f, -1.0f};
@@ -709,6 +755,10 @@ void DynamicWorld::reset() {
 
 void DynamicWorld::reset_ball_interactions() {
     for (auto& e : entities_) {
+        e.prev_scale = e.scale;
+        e.visual_recoil_ticks = 0;
+        e.prev_visual_scale_mult = 1.0f;
+        e.visual_scale_mult = 1.0f;
         switch (e.kind) {
             case DynamicEntityKind::Catapult:
                 e.sub_state = 0;
@@ -825,7 +875,7 @@ void DynamicWorld::reset_ball_interactions() {
                     hb::math::Vec3 sp{};
                     hb::math::Vec3 tan{};
                     float total_len = 0.0f;
-                    sample_handsaw_spline(e.path_points, e.flag_up, e.path_t, sp, tan, total_len);
+                    sample_smooth_spline(e.path_points, e.flag_up, e.path_t, sp, tan, total_len);
                     e.position = {sp.x, sp.y + e.param_home + stroke, sp.z};
                 } else {
                     const hb::math::Vec3 blade_axis = base_rotation_quat(e.base_rot_rad).rotate({0.0f, 1.0f, 0.0f});
@@ -897,6 +947,18 @@ void DynamicWorld::reset_ball_interactions() {
                 e.cooldown_ticks = 0;
                 e.anim_angle = 0.0f;
                 e.prev_anim_angle = 0.0f;
+                e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
+                break;
+            case DynamicEntityKind::BlockDawg:
+                e.path_t = e.initial_path_t;
+                e.path_dir = 1.0f;
+                e.state_ticks = 0;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
+                e.prev_world_rot = e.world_rot;
                 break;
             case DynamicEntityKind::SpeedCylinder:
                 e.sub_state = 0;
@@ -1143,21 +1205,26 @@ float DynamicWorld::eval_mace_angle(float phase) noexcept {
     constexpr float t_slam = t_top + kMaceTopHoldSec;            // 1.70 s
     constexpr float t_bot = t_slam + kMaceSlamDurSec;            // 1.92 s
     if (t_mod < t_top) {
-        // Slow wind-up raise with smooth ease
+        // Quintic slow wind-up raise with smooth anticipation
         const float u = std::clamp(t_mod / kMaceRaiseDurSec, 0.0f, 1.0f);
-        const float s = u * u * (3.0f - 2.0f * u);
-        return kMaceRaisedAngleRad * s;
+        return kMaceRaisedAngleRad * smootherstep(u);
     }
     if (t_mod < t_slam) {
-        // Brief pause at peak before heavy drop
-        return kMaceRaisedAngleRad;
+        // Weighted apex hover overhang before heavy drop
+        const float u = std::clamp((t_mod - t_top) / kMaceTopHoldSec, 0.0f, 1.0f);
+        return kMaceRaisedAngleRad + 0.03f * std::sin(hb::math::kPi * u);
     }
     if (t_mod < t_bot) {
-        // Fast accelerating slam down to track surface
+        // Gravity-weighted accelerating slam down to track surface
         const float u = std::clamp((t_mod - t_slam) / kMaceSlamDurSec, 0.0f, 1.0f);
-        return kMaceRaisedAngleRad * (1.0f - u * u);
+        return kMaceRaisedAngleRad * (1.0f - u * u * (0.25f + 0.75f * u));
     }
-    // Brief rest on floor before next slow raise
+    // Brief damped impact settle bounce before resting flat at 0.0
+    const float elapsed_bot = t_mod - t_bot;
+    if (elapsed_bot < 0.18f) {
+        const float b = elapsed_bot / 0.18f;
+        return 0.09f * std::sin(hb::math::kPi * b) * std::exp(-3.0f * b);
+    }
     return 0.0f;
 }
 
@@ -1603,7 +1670,7 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                 hb::math::Vec3 sp{};
                 hb::math::Vec3 tan{};
                 float out_len = 0.0f;
-                sample_handsaw_spline(e.path_points, e.flag_up, e.path_t, sp, tan, out_len);
+                sample_smooth_spline(e.path_points, e.flag_up, e.path_t, sp, tan, out_len);
                 const float yaw = std::atan2(-tan.x, -tan.z);
                 e.initial_anim_angle = yaw;
                 e.anim_angle = yaw;
@@ -1666,6 +1733,35 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                                      : "Levels/Level8-BlockDawg1.MESHWORLD";
             e.path_points = find_spline_points(world, is_two ? "DAWGPATH2" : "DAWGPATH1");
             e.radius = 52.0f;
+            e.initial_path_t = 0.0f;
+            e.path_t = 0.0f;
+            e.path_dir = 1.0f;
+            e.state_ticks = 0;
+            if (e.path_points.size() >= 2) {
+                size_t closest_idx = 0;
+                float best_d2 = 1e30f;
+                for (size_t pi = 0; pi < e.path_points.size(); ++pi) {
+                    const float d2 = (e.path_points[pi] - e.home_pos).length_sq();
+                    if (d2 < best_d2) {
+                        best_d2 = d2;
+                        closest_idx = pi;
+                    }
+                }
+                const float total_len = compute_handsaw_spline_length(e.path_points, false);
+                float accum = 0.0f;
+                for (size_t pi = 0; pi < closest_idx; ++pi) {
+                    accum += (e.path_points[pi + 1] - e.path_points[pi]).length();
+                }
+                e.initial_path_t = (total_len > 1e-4f) ? (accum / total_len) : 0.0f;
+                e.path_t = e.initial_path_t;
+                hb::math::Vec3 sp{};
+                hb::math::Vec3 tan{};
+                float out_len = 0.0f;
+                sample_smooth_spline(e.path_points, false, e.path_t, sp, tan, out_len);
+                e.home_pos = sp;
+                e.position = sp;
+                e.prev_position = sp;
+            }
         } else if (starts_with(match_name, "WOBBLY")) {
             e.kind = DynamicEntityKind::Wobbly;
             const int idx = std::clamp(parse_trailing_digit(match_name, "WOBBLY", 1), 1, 8);
@@ -1824,6 +1920,10 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             const bool is_mw = (asset_low.size() >= 10 &&
                                 asset_low.compare(asset_low.size() - 10, 10, ".meshworld") == 0);
             e.is_walkable_collider = is_mw && is_walkable_meshworld_kind(e.kind) && !e.is_border_only;
+            e.prev_scale = e.scale;
+            e.visual_recoil_ticks = 0;
+            e.prev_visual_scale_mult = 1.0f;
+            e.visual_scale_mult = 1.0f;
             e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
             e.prev_world_rot = e.world_rot;
             initial_entities_.push_back(std::move(e));
@@ -1834,6 +1934,10 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
                     (ce_asset_low.size() >= 10 &&
                      ce_asset_low.compare(ce_asset_low.size() - 10, 10, ".meshworld") == 0);
                 ce.is_walkable_collider = ce_is_mw && is_walkable_meshworld_kind(ce.kind);
+                ce.prev_scale = ce.scale;
+                ce.visual_recoil_ticks = 0;
+                ce.prev_visual_scale_mult = 1.0f;
+                ce.visual_scale_mult = 1.0f;
                 ce.world_rot = compute_entity_world_rot(ce, ce.anim_angle, ce.anim_angle_secondary);
                 ce.prev_world_rot = ce.world_rot;
                 initial_entities_.push_back(std::move(ce));
@@ -1975,6 +2079,8 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
 
 void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
     e.prev_position = e.position;
+    e.prev_scale = e.scale;
+    advance_visual_recoil(e);
     e.prev_anim_angle = e.anim_angle;
     e.prev_anim_angle_secondary = e.anim_angle_secondary;
     e.prev_world_rot = e.world_rot;
@@ -2032,7 +2138,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                         const float s = std::clamp(
                             static_cast<float>(e.state_ticks) / static_cast<float>(kLevel6LifterDescendTicks),
                             0.0f, 1.0f);
-                        const float u = s * s * (3.0f - 2.0f * s);
+                        const float u = smootherstep(s);
                         e.position.y = e.home_pos.y - travel * u;
                         if (e.state_ticks >= kLevel6LifterDescendTicks) {
                             e.position.y = e.home_pos.y - travel;
@@ -2054,7 +2160,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                         const float s = std::clamp(
                             static_cast<float>(e.state_ticks) / static_cast<float>(kLevel6LifterAscendTicks),
                             0.0f, 1.0f);
-                        const float u = s * s * (3.0f - 2.0f * s);
+                        const float u = smootherstep(s);
                         e.position.y = (e.home_pos.y - travel) + travel * u;
                         if (e.state_ticks >= kLevel6LifterAscendTicks) {
                             e.position.y = e.home_pos.y;
@@ -2086,12 +2192,12 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 u = 0.0f;
             } else if (t_mod < t_rise_end) {
                 const float s = (t_mod - t_rise_start) / kLifterRiseDurSec;
-                u = s * s * (3.0f - 2.0f * s);
+                u = smootherstep(s);
             } else if (t_mod < t_top_end) {
                 u = 1.0f;
             } else {
                 const float s = std::clamp((t_mod - t_top_end) / drop_dur, 0.0f, 1.0f);
-                u = e.lifter_fast_drop ? (1.0f - s) : (1.0f - (s * s * (3.0f - 2.0f * s)));
+                u = e.lifter_fast_drop ? (1.0f - s) : (1.0f - smootherstep(s));
                 if (u < 1e-3f) {
                     u = 0.0f;
                 }
@@ -2125,7 +2231,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle += e.param_speed * e.direction_sign;
             break;
         case DynamicEntityKind::Sawblade:
-            e.anim_angle += 0.18f * e.direction_sign;
+            e.anim_angle += 0.22f * e.direction_sign;
             break;
         case DynamicEntityKind::Handsaw: {
             const float stroke =
@@ -2133,7 +2239,14 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             if (e.path_points.size() >= 2) {
                 const float total_len = compute_handsaw_spline_length(e.path_points, e.flag_up);
                 if (total_len > 1e-4f) {
-                    const float step_t = e.param_speed / total_len;
+                    float speed_mult = 1.0f;
+                    if (!e.flag_up) {
+                        const float edge_dist = std::min(e.path_t, 1.0f - e.path_t);
+                        if (edge_dist < 0.12f) {
+                            speed_mult = 0.25f + 0.75f * smoothstep(edge_dist / 0.12f);
+                        }
+                    }
+                    const float step_t = (e.param_speed * speed_mult) / total_len;
                     if (e.flag_up) {
                         e.path_t = std::fmod(e.path_t + step_t, 1.0f);
                         if (e.path_t < 0.0f) {
@@ -2154,10 +2267,10 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 hb::math::Vec3 sp{};
                 hb::math::Vec3 tan{};
                 float out_len = 0.0f;
-                sample_handsaw_spline(e.path_points, e.flag_up, e.path_t, sp, tan, out_len);
+                sample_smooth_spline(e.path_points, e.flag_up, e.path_t, sp, tan, out_len);
                 e.position = {sp.x, sp.y + e.param_home + stroke, sp.z};
                 const float raw_yaw = std::atan2(-tan.x, -tan.z);
-                e.anim_angle = e.prev_anim_angle + wrap_angle_delta(raw_yaw - e.prev_anim_angle);
+                e.anim_angle = e.prev_anim_angle + wrap_angle_delta(raw_yaw - e.prev_anim_angle) * 0.30f;
             } else {
                 const hb::math::Vec3 blade_axis = base_rotation_quat(e.base_rot_rad).rotate({0.0f, 1.0f, 0.0f});
                 e.position = e.home_pos + blade_axis * stroke;
@@ -2182,8 +2295,8 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             if (e.sub_state == 0) {
                 const float u = std::clamp(
                     static_cast<float>(e.state_ticks) / static_cast<float>(kBonkRaiseTicks), 0.0f, 1.0f);
-                const float s = u * u * (3.0f - 2.0f * u);
-                e.anim_angle = -0.05f + 0.90f * u;
+                const float s = smootherstep(u);
+                e.anim_angle = -0.05f + 0.90f * s;
                 e.position.x = e.bonk_move_start.x + (e.bonk_move_target.x - e.bonk_move_start.x) * s;
                 e.position.z = e.bonk_move_start.z + (e.bonk_move_target.z - e.bonk_move_start.z) * s;
                 e.position.y = e.home_pos.y;
@@ -2194,7 +2307,9 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                     e.state_ticks = 0;
                 }
             } else if (e.sub_state == 1) {
-                e.anim_angle = 0.85f;
+                const float u = std::clamp(
+                    static_cast<float>(e.state_ticks) / static_cast<float>(kBonkPeakHoldTicks), 0.0f, 1.0f);
+                e.anim_angle = 0.85f + 0.035f * std::sin(hb::math::kPi * u);
                 if (e.state_ticks >= kBonkPeakHoldTicks) {
                     e.sub_state = 2;
                     e.state_ticks = 0;
@@ -2202,13 +2317,18 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             } else if (e.sub_state == 2) {
                 const float u = std::clamp(
                     static_cast<float>(e.state_ticks) / static_cast<float>(kBonkSlamTicks), 0.0f, 1.0f);
-                e.anim_angle = 0.85f - 0.90f * (u * u);
+                e.anim_angle = 0.85f - 0.90f * (u * u * (0.35f + 0.65f * u));
                 if (e.state_ticks >= kBonkSlamTicks) {
                     e.sub_state = 3;
                     e.state_ticks = 0;
                 }
             } else {
-                e.anim_angle = -0.05f;
+                if (e.state_ticks <= 18) {
+                    const float b = std::clamp(static_cast<float>(e.state_ticks) / 18.0f, 0.0f, 1.0f);
+                    e.anim_angle = -0.05f + 0.08f * std::sin(hb::math::kPi * b) * std::exp(-3.5f * b);
+                } else {
+                    e.anim_angle = -0.05f;
+                }
                 if (e.state_ticks >= kBonkImpactHoldTicks) {
                     e.sub_state = 0;
                     e.state_ticks = 0;
@@ -2241,7 +2361,13 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 }
             } else if (e.sub_state == 2) {
                 ++e.state_ticks;
-                e.anim_angle = hb::math::kPi;
+                if (e.state_ticks <= 22) {
+                    const float b = std::clamp(static_cast<float>(e.state_ticks) / 22.0f, 0.0f, 1.0f);
+                    e.anim_angle =
+                        hb::math::kPi - 0.14f * std::sin(hb::math::kPi * 2.0f * b) * std::exp(-3.5f * b);
+                } else {
+                    e.anim_angle = hb::math::kPi;
+                }
                 if (e.state_ticks >= kMouseTrapHoldTicks) {
                     e.sub_state = 3;
                     e.state_ticks = 0;
@@ -2251,7 +2377,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 const float u = std::clamp(
                     static_cast<float>(e.state_ticks) / static_cast<float>(kMouseTrapRearmTicks),
                     0.0f, 1.0f);
-                const float s = u * u * (3.0f - 2.0f * u);
+                const float s = smootherstep(u);
                 e.anim_angle = hb::math::kPi * (1.0f - s);
                 if (e.state_ticks >= kMouseTrapRearmTicks) {
                     e.sub_state = 0;
@@ -2276,9 +2402,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 ++e.pop_anim_ticks;
                 const float u = static_cast<float>(e.pop_anim_ticks) /
                                 static_cast<float>(kPopCylinderTransitionTicks);
-                const float s = (u < 0.5f)
-                                    ? (4.0f * u * u * u)
-                                    : (1.0f - 0.5f * std::pow(2.0f - 2.0f * u, 3.0f));
+                const float s = smootherstep(u);
                 e.position.y = e.pop_start_y + (e.pop_target_y - e.pop_start_y) * s;
                 if (e.pop_anim_ticks >= kPopCylinderTransitionTicks) {
                     e.position.y = e.pop_target_y;
@@ -2297,12 +2421,16 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
         case DynamicEntityKind::Rotator:
             e.anim_angle += 0.024f * e.direction_sign;
             break;
-        case DynamicEntityKind::Pendulum:
-            e.anim_angle = std::sin(e.phase * 1.9f) * 0.90f;
+        case DynamicEntityKind::Pendulum: {
+            const float s = std::sin(e.phase * 1.9f);
+            e.anim_angle = 0.90f * (s + 0.10f * s * (1.0f - s * s));
             break;
-        case DynamicEntityKind::Tipper:
-            e.anim_angle = std::sin(e.phase * 1.4f) * 0.35f;
+        }
+        case DynamicEntityKind::Tipper: {
+            const float s = std::sin(e.phase * 1.4f);
+            e.anim_angle = 0.35f * (s + 0.08f * s * (1.0f - s * s));
             break;
+        }
         case DynamicEntityKind::Bridge:
             if (e.is_spinner_bridge) {
                 // Race 8 split-drop bridge halves (BRIDGE1* & BRIDGE2*):
@@ -2439,8 +2567,15 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             const bool allow_x = (e.wobbly_max_tilt_x > e.wobbly_min_tilt_x + 1e-6f);
             const bool allow_z = (e.wobbly_max_tilt_z > e.wobbly_min_tilt_z + 1e-6f);
             if (allow_x) {
+                const float span_x = e.wobbly_max_tilt_x - e.wobbly_min_tilt_x;
+                const float margin_x = 0.10f * span_x;
                 e.ang_vel_primary += -kWobblySpringK * e.anim_angle;
-                e.ang_vel_primary *= kWobblyAngDamp;
+                float damp_x = kWobblyAngDamp;
+                if ((e.anim_angle > e.wobbly_max_tilt_x - margin_x && e.ang_vel_primary > 0.0f) ||
+                    (e.anim_angle < e.wobbly_min_tilt_x + margin_x && e.ang_vel_primary < 0.0f)) {
+                    damp_x *= 0.92f;
+                }
+                e.ang_vel_primary *= damp_x;
                 e.anim_angle += e.ang_vel_primary;
                 if (e.anim_angle > e.wobbly_max_tilt_x) {
                     e.anim_angle = e.wobbly_max_tilt_x;
@@ -2458,8 +2593,15 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 e.ang_vel_primary = 0.0f;
             }
             if (allow_z) {
+                const float span_z = e.wobbly_max_tilt_z - e.wobbly_min_tilt_z;
+                const float margin_z = 0.10f * span_z;
                 e.ang_vel_secondary += -kWobblySpringK * e.anim_angle_secondary;
-                e.ang_vel_secondary *= kWobblyAngDamp;
+                float damp_z = kWobblyAngDamp;
+                if ((e.anim_angle_secondary > e.wobbly_max_tilt_z - margin_z && e.ang_vel_secondary > 0.0f) ||
+                    (e.anim_angle_secondary < e.wobbly_min_tilt_z + margin_z && e.ang_vel_secondary < 0.0f)) {
+                    damp_z *= 0.92f;
+                }
+                e.ang_vel_secondary *= damp_z;
                 e.anim_angle_secondary += e.ang_vel_secondary;
                 if (e.anim_angle_secondary > e.wobbly_max_tilt_z) {
                     e.anim_angle_secondary = e.wobbly_max_tilt_z;
@@ -2485,21 +2627,29 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         case DynamicEntityKind::BlockDawg:
             if (e.path_points.size() >= 2) {
-                e.path_t += kDt * 0.35f * e.path_dir;
-                if (e.path_t >= 1.0f) {
-                    e.path_t = 1.0f;
-                    e.path_dir = -1.0f;
-                } else if (e.path_t <= 0.0f) {
-                    e.path_t = 0.0f;
-                    e.path_dir = 1.0f;
+                if (e.state_ticks > 0) {
+                    --e.state_ticks;
+                } else {
+                    e.path_t += kDt * 0.38f * e.path_dir;
+                    if (e.path_t >= 1.0f) {
+                        e.path_t = 1.0f;
+                        e.path_dir = -1.0f;
+                        e.state_ticks = kBlockDawgEndDwellTicks;
+                    } else if (e.path_t <= 0.0f) {
+                        e.path_t = 0.0f;
+                        e.path_dir = 1.0f;
+                        e.state_ticks = kBlockDawgEndDwellTicks;
+                    }
                 }
-                const size_t seg_count = e.path_points.size() - 1;
-                const float scaled = e.path_t * static_cast<float>(seg_count);
-                const size_t idx = std::min(static_cast<size_t>(scaled), seg_count - 1);
-                const float frac = scaled - static_cast<float>(idx);
-                e.position = hb::math::Vec3::lerp(e.path_points[idx], e.path_points[idx + 1], frac);
+                const float eased_t = smootherstep(e.path_t);
+                hb::math::Vec3 sp{};
+                hb::math::Vec3 tan{};
+                float out_len = 0.0f;
+                sample_smooth_spline(e.path_points, false, eased_t, sp, tan, out_len);
+                e.position = sp;
             } else {
-                e.position.x = e.home_pos.x + std::sin(e.phase * 1.5f) * 75.0f;
+                const float s = std::sin(e.phase * 1.5f);
+                e.position.x = e.home_pos.x + 75.0f * (s + 0.10f * s * (1.0f - s * s));
             }
             break;
         case DynamicEntityKind::Trode:
@@ -2509,10 +2659,18 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.position.y = e.home_pos.y + std::sin(e.phase * 2.8f) * 4.0f;
             break;
         case DynamicEntityKind::NeonPlatform: {
-            // Drop-ride elevator inside LevelDark yellow ring tubes (NeonPlatform_Activate / NeonRide).
+            // Drop-ride elevator inside LevelDark yellow ring tubes with smooth ease-in/cruise/ease-out.
             const float bottom_y = e.aux_pos.y;
             if (e.sub_state == 1) {
-                e.position.y -= kNeonPlatformDescentSpeed;
+                const float dist_start = std::max(0.0f, e.home_pos.y - e.position.y);
+                const float dist_end = std::max(0.0f, e.position.y - bottom_y);
+                const float ease_start = (dist_start < 35.0f)
+                    ? (0.35f + 0.65f * smoothstep(dist_start / 35.0f))
+                    : 1.0f;
+                const float ease_end = (dist_end < 45.0f)
+                    ? (0.35f + 0.65f * smoothstep(dist_end / 45.0f))
+                    : 1.0f;
+                e.position.y -= 3.95f * std::min(ease_start, ease_end);
                 if (e.position.y <= bottom_y) {
                     e.position.y = bottom_y;
                     e.sub_state = 2;
@@ -2522,7 +2680,15 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
                 // Hold flush at bottom until player rolls off (countdown managed in step_interactions_post_physics).
                 e.position.y = bottom_y;
             } else if (e.sub_state == 3) {
-                e.position.y += 2.6f;
+                const float dist_start = std::max(0.0f, e.position.y - bottom_y);
+                const float dist_end = std::max(0.0f, e.home_pos.y - e.position.y);
+                const float ease_start = (dist_start < 35.0f)
+                    ? (0.35f + 0.65f * smoothstep(dist_start / 35.0f))
+                    : 1.0f;
+                const float ease_end = (dist_end < 45.0f)
+                    ? (0.35f + 0.65f * smoothstep(dist_end / 45.0f))
+                    : 1.0f;
+                e.position.y += 2.85f * std::min(ease_start, ease_end);
                 if (e.position.y >= e.home_pos.y) {
                     e.position.y = e.home_pos.y;
                     e.sub_state = 0;
@@ -2559,9 +2725,11 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
     }
 
+    constexpr float kTwoPi = hb::math::kPi * 2.0f;
     if (e.anim_angle > hb::math::kPi * 200.0f || e.anim_angle < -hb::math::kPi * 200.0f) {
-        e.anim_angle = std::fmod(e.anim_angle, hb::math::kPi * 2.0f);
-        e.prev_anim_angle = e.anim_angle;
+        const float shift = std::trunc(e.anim_angle / kTwoPi) * kTwoPi;
+        e.anim_angle -= shift;
+        e.prev_anim_angle -= shift;
     }
     e.velocity = e.position - e.prev_position;
     clamp_vec_finite(e.position, 50000.0f);
@@ -2624,6 +2792,8 @@ void DynamicWorld::step_kinematics_pre_physics() {
         }
         if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
             e.prev_position = e.position;
+            e.prev_scale = e.scale;
+            advance_visual_recoil(e);
             e.prev_world_rot = e.roll_quat;
             if (e.cooldown_ticks > 0) {
                 --e.cooldown_ticks;
@@ -2972,6 +3142,10 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 fe.prev_world_rot = fe.roll_quat;
                 fe.position = {fe.home_pos.x, fe.home_pos.y + fe.radius, fe.home_pos.z};
                 fe.prev_position = fe.position;
+                fe.prev_scale = fe.scale;
+                fe.visual_recoil_ticks = 0;
+                fe.prev_visual_scale_mult = 1.0f;
+                fe.visual_scale_mult = 1.0f;
                 hb::math::Vec3 dir{0.0f, 0.0f, -1.0f};
                 if (fe.path_points.size() >= 2) {
                     dir = fe.path_points[1] - fe.position;
@@ -3132,6 +3306,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
 
                     if (e.cooldown_ticks == 0) {
                         e.cooldown_ticks = 20;
+                        trigger_visual_recoil(e);
                         push_event(out_events, GameEvent::Kind::BumperHit, "8-BALL BUMP!", 0, e.position, "Billiard");
                     }
                 }
@@ -3295,6 +3470,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
 
                     if (e.cooldown_ticks == 0) {
                         e.cooldown_ticks = 20;
+                        trigger_visual_recoil(e);
                         push_event(out_events, GameEvent::Kind::BumperHit, "8-BALL BUMP!", 0, e.position, "Billiard");
                     }
                 }
@@ -3374,6 +3550,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                             e.sub_state = 0;
                             e.state_ticks = 0;
                             e.cooldown_ticks = kSpeedCylinderPostLaunchLockoutTicks;
+                            trigger_visual_recoil(e);
                             push_event(out_events, GameEvent::Kind::SpeedPad, "SPEED BOOST!", 0, e.position, "SpeedCylinder");
                         }
                     }
@@ -3476,6 +3653,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                             ball.on_ground = false;
                             ball.no_control_timer = std::max(ball.no_control_timer, 25);
                             hb::physics::BallPhysics::grant_dizzy_immunity(ball, 240);
+                            trigger_visual_recoil(e);
                             push_event(out_events, GameEvent::Kind::JumpPad, "LAUNCH!", 0, cup_world, "Catapult");
                         }
                     }
@@ -3625,6 +3803,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     e.action_ticks = 60;
                     e.cooldown_ticks = 60;
                     ball.score += 250;
+                    trigger_visual_recoil(e);
                     push_event(out_events, GameEvent::Kind::ScoreAwarded, "DING! +250", 250, e.position, "Bell");
                 }
                 break;
@@ -3854,6 +4033,13 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         e.state_ticks = 0;
                         e.anim_angle = -0.05f;
                         e.prev_anim_angle = -0.05f;
+                        e.world_rot = compute_entity_world_rot(e, -0.05f, 0.0f);
+                        e.prev_world_rot = e.world_rot;
+                        e.prev_position = e.position;
+                        e.prev_scale = e.scale;
+                        e.visual_recoil_ticks = 0;
+                        e.prev_visual_scale_mult = 1.0f;
+                        e.visual_scale_mult = 1.0f;
                         e.bonk_move_start = e.home_pos;
                         e.bonk_move_target = desired_pivot;
                         e.bonk_needs_retarget = false;
@@ -3875,10 +4061,12 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 const hb::math::Vec3 head_pos = bonk_head_world_pos(e);
                 const float head_dist = (ball.position - head_pos).length();
                 if (e.sub_state == 3 && e.state_ticks == 1 && head_dist < 900.0f) {
+                    trigger_visual_recoil(e);
                     push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
                 }
                 if (e.cooldown_ticks == 0 && !ball.needs_respawn && head_dist <= (ball.radius + e.radius)) {
                     e.cooldown_ticks = 30;
+                    trigger_visual_recoil(e);
                     const bool was_shrunk = ball.is_shrunk;
                     hb::physics::BallPhysics::trigger_shatter(ball, "SMASHED!", nullptr);
                     push_event(out_events, GameEvent::Kind::BumperHit, "", 0, head_pos, "Thwomp");
@@ -3923,6 +4111,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 if (e.cooldown_ticks == 0 && head_dist <= (ball.radius + e.radius)) {
                     e.cooldown_ticks = 30;
+                    trigger_visual_recoil(e);
                     apply_radial_knockback(ball, head_pos, 5.2f, 2.6f, true);
                     push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, head_pos, "Thwomp");
                 }
@@ -3973,6 +4162,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         hb::physics::BallState::kSawSlowDurationTicks,
                         hb::physics::BallState::kSawSlowSpeedMult);
                     e.cooldown_ticks = kHandsawHitCooldownTicks;
+                    trigger_visual_recoil(e);
                     if (out_events != nullptr) {
                         out_events->push_back(GameEvent{
                             GameEvent::Kind::BumperHit, "", 0, e.position, 0.65f, "SawCut"});
@@ -3998,6 +4188,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         default: break;
                     }
                     apply_radial_knockback(ball, e.position, 4.2f, 2.2f, is_sharp);
+                    trigger_visual_recoil(e);
                     push_event(out_events, GameEvent::Kind::BumperHit, "BONK!", 0, e.position, std::move(sfx));
                 }
                 break;
@@ -4051,6 +4242,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         }
                         if (e.cooldown_ticks == 0) {
                             e.cooldown_ticks = 12;
+                            trigger_visual_recoil(e);
                             push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "Bumper");
                         }
                     }
@@ -4075,10 +4267,13 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
                 break;
             }
-            case DynamicEntityKind::Judge:
-                e.base_rot_rad.y = std::atan2(ball.position.x - e.position.x,
-                                              ball.position.z - e.position.z);
+            case DynamicEntityKind::Judge: {
+                const float target_yaw = std::atan2(ball.position.x - e.position.x,
+                                                    ball.position.z - e.position.z);
+                e.base_rot_rad.y += wrap_angle_delta(target_yaw - e.base_rot_rad.y) * 0.25f;
+                e.world_rot = compute_entity_world_rot(e, e.anim_angle, e.anim_angle_secondary);
                 break;
+            }
             default:
                 break;
         }
@@ -4126,19 +4321,23 @@ void DynamicWorld::collect_render_items(float interp_alpha,
         }
 
         const hb::math::Vec3 pos = hb::math::Vec3::lerp(e.prev_position, e.position, t);
-        const float angle = lerp_angle(e.prev_anim_angle, e.anim_angle, t);
-        const float angle2 = lerp_angle(e.prev_anim_angle_secondary, e.anim_angle_secondary, t);
+        const float interp_phase = e.prev_phase + (e.phase - e.prev_phase) * t;
+        const float s0 = e.prev_scale * e.prev_visual_scale_mult;
+        const float s1 = e.scale * e.visual_scale_mult;
+        const float interp_scale = s0 + (s1 - s0) * t;
+        const hb::math::Quat interp_rot = hb::math::Quat::slerp(e.prev_world_rot, e.world_rot, t);
         const hb::math::Mat4 base_m = hb::math::Mat4::translate(pos) *
                                       ((e.kind == DynamicEntityKind::Gear || e.kind == DynamicEntityKind::BigGear)
                                            ? hb::math::Mat4::from_quat(entity_base_rotation_quat(e))
                                            : base_rotation_matrix(e.base_rot_rad));
 
         if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
+            const hb::math::Quat ball_rot = hb::math::Quat::slerp(e.prev_world_rot, e.roll_quat, t);
             out_items.push_back(DynamicRenderItem{
                 e.primary_asset,
                 hb::math::Mat4::translate(pos) *
-                    hb::math::Mat4::from_quat(e.roll_quat) *
-                    hb::math::Mat4::scale(e.scale),
+                    hb::math::Mat4::from_quat(ball_rot) *
+                    hb::math::Mat4::scale(interp_scale),
                 1.0f,
                 false,
                 {1.0f, 1.0f, 1.0f},
@@ -4154,17 +4353,21 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             // Static fan housing oriented to match wind direction
             out_items.push_back(DynamicRenderItem{
                 e.primary_asset,
-                fan_m * hb::math::Mat4::scale(e.scale),
+                fan_m * hb::math::Mat4::scale(interp_scale),
                 1.0f,
                 false,
                 {1.0f, 1.0f, 1.0f},
                 false,
                 {},
             });
-            // Spinning fan blades (Fanblades.MESH always lies in YZ plane, spins around local X)
+            // Spinning fan blades (shortest-path quaternion slerp around local X)
+            const hb::math::Quat blade_rot = hb::math::Quat::slerp(
+                hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, e.prev_anim_angle),
+                hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, e.anim_angle),
+                t);
             out_items.push_back(DynamicRenderItem{
                 e.secondary_asset,
-                fan_m * hb::math::Mat4::rotate_x(angle) * hb::math::Mat4::scale(e.scale),
+                fan_m * hb::math::Mat4::from_quat(blade_rot) * hb::math::Mat4::scale(interp_scale),
                 1.0f,
                 false,
                 {1.0f, 1.0f, 1.0f},
@@ -4177,20 +4380,24 @@ void DynamicWorld::collect_render_items(float interp_alpha,
         if (e.kind == DynamicEntityKind::MouseTrap) {
             out_items.push_back(DynamicRenderItem{
                 "Levels/MouseTrap.MESHWORLD#base",
-                base_m * hb::math::Mat4::scale(e.scale),
+                base_m * hb::math::Mat4::scale(interp_scale),
                 1.0f,
                 false,
                 {1.0f, 1.0f, 1.0f},
                 false,
                 {},
             });
+            const hb::math::Quat bar_rot = hb::math::Quat::slerp(
+                hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, e.prev_anim_angle),
+                hb::math::Quat::from_axis_angle({1.0f, 0.0f, 0.0f}, e.anim_angle),
+                t);
             const hb::math::Mat4 bar_pivot =
                 hb::math::Mat4::translate({0.0f, 33.5f, 0.0f}) *
-                hb::math::Mat4::rotate_x(angle) *
+                hb::math::Mat4::from_quat(bar_rot) *
                 hb::math::Mat4::translate({0.0f, -33.5f, 0.0f});
             out_items.push_back(DynamicRenderItem{
                 "Levels/MouseTrap.MESHWORLD#bar",
-                base_m * bar_pivot * hb::math::Mat4::scale(e.scale),
+                base_m * bar_pivot * hb::math::Mat4::scale(interp_scale),
                 1.0f,
                 false,
                 {1.0f, 1.0f, 1.0f},
@@ -4204,7 +4411,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             const std::string& asset = e.consumed ? e.secondary_asset : e.primary_asset;
             out_items.push_back(DynamicRenderItem{
                 asset,
-                base_m * hb::math::Mat4::rotate_y(angle) * hb::math::Mat4::scale(e.scale),
+                hb::math::Mat4::translate(pos) *
+                    hb::math::Mat4::from_quat(interp_rot) *
+                    hb::math::Mat4::scale(interp_scale),
                 e.consumed ? 0.85f : 0.78f,
                 !e.consumed,
                 {1.0f, 1.0f, 1.0f},
@@ -4220,9 +4429,10 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                 render_pos.y += kNeonPlatformRenderBottomBias;
             }
             hb::math::Mat4 np_scale = hb::math::Mat4::identity();
-            const float r_scale = e.scale * kNeonPlatformRenderRadiusScale;
+            const float np_s = e.prev_scale + (e.scale - e.prev_scale) * t;
+            const float r_scale = np_s * kNeonPlatformRenderRadiusScale;
             np_scale.at(0, 0) = r_scale;
-            np_scale.at(1, 1) = e.scale;
+            np_scale.at(1, 1) = np_s;
             np_scale.at(2, 2) = r_scale;
             out_items.push_back(DynamicRenderItem{
                 e.primary_asset,
@@ -4236,19 +4446,28 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             continue;
         }
 
-        const hb::math::Mat4 anim_rot = hb::math::Mat4::from_quat(anim_rotation_quat(e, angle, angle2));
-
+        hb::math::Vec3 render_pos = pos;
         // Micro-offset overlapping gears visually along local spin axis to prevent Z-fighting
         // without altering physics positions.
-        hb::math::Mat4 z_offset_m = hb::math::Mat4::identity();
         if (e.kind == DynamicEntityKind::Gear || e.kind == DynamicEntityKind::BigGear) {
             const float axis_bias = static_cast<float>(static_cast<int>(current_idx % 7U) - 3) * 0.45f;
-            z_offset_m = hb::math::Mat4::translate({axis_bias, 0.0f, 0.0f});
+            render_pos += gear_axle_world_dir(e) * axis_bias;
+        } else if (e.kind == DynamicEntityKind::Handsaw) {
+            // Purely cosmetic high-frequency cut vibration (zero collision effect).
+            const float vib = std::sin(interp_phase * 95.0f) * 0.75f *
+                              std::abs(std::cos(interp_phase * kHandsawStrokeFreq));
+            render_pos += interp_rot.rotate({1.0f, 0.0f, 0.0f}) * vib;
+        } else if (e.kind == DynamicEntityKind::Sawblade) {
+            // Purely cosmetic subtle blade hum vibration (zero collision effect).
+            const float vib = std::sin(interp_phase * 110.0f) * 0.55f;
+            render_pos += interp_rot.rotate({1.0f, 0.0f, 0.0f}) * vib;
         }
 
         DynamicRenderItem render_item{
             e.primary_asset,
-            base_m * z_offset_m * anim_rot * hb::math::Mat4::scale(e.scale),
+            hb::math::Mat4::translate(render_pos) *
+                hb::math::Mat4::from_quat(interp_rot) *
+                hb::math::Mat4::scale(interp_scale),
             1.0f,
             false,
             {1.0f, 1.0f, 1.0f},

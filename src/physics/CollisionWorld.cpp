@@ -1324,18 +1324,8 @@ SweepHit CollisionWorld::sweep_sphere_with_dynamics(
         const float inv_scale = 1.0f / d.scale;
         const hb::math::Vec3 start_pos =
             d.prev_position + (d.curr_position - d.prev_position) * t0;
-        hb::math::Quat q1 = d.curr_rotation;
-        const float qdot = d.prev_rotation.w * q1.w + d.prev_rotation.x * q1.x +
-                           d.prev_rotation.y * q1.y + d.prev_rotation.z * q1.z;
-        if (qdot < 0.0f) {
-            q1 = {-q1.w, -q1.x, -q1.y, -q1.z};
-        }
-        const hb::math::Quat start_rot = hb::math::Quat{
-            d.prev_rotation.w + (q1.w - d.prev_rotation.w) * t0,
-            d.prev_rotation.x + (q1.x - d.prev_rotation.x) * t0,
-            d.prev_rotation.y + (q1.y - d.prev_rotation.y) * t0,
-            d.prev_rotation.z + (q1.z - d.prev_rotation.z) * t0,
-        }.normalized();
+        const hb::math::Quat start_rot =
+            hb::math::Quat::slerp(d.prev_rotation, d.curr_rotation, t0);
         const hb::math::Quat start_inv_r{start_rot.w, -start_rot.x,
                                          -start_rot.y, -start_rot.z};
         const hb::math::Quat curr_inv_r{d.curr_rotation.w, -d.curr_rotation.x,

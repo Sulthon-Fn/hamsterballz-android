@@ -174,6 +174,42 @@ struct Quat {
         };
     }
 
+    [[nodiscard]] constexpr float dot(const Quat& o) const {
+        return w * o.w + x * o.x + y * o.y + z * o.z;
+    }
+
+    /** Shortest-path spherical linear interpolation between unit quaternions. */
+    [[nodiscard]] static Quat slerp(const Quat& a_in, const Quat& b_in, float t_in) {
+        const float t = std::clamp(t_in, 0.0f, 1.0f);
+        const Quat a = a_in.normalized();
+        Quat b = b_in.normalized();
+        float d = a.dot(b);
+        if (d < 0.0f) {
+            b = {-b.w, -b.x, -b.y, -b.z};
+            d = -d;
+        }
+        d = std::clamp(d, 0.0f, 1.0f);
+        if (d > 0.9995f) {
+            return Quat{
+                a.w + (b.w - a.w) * t,
+                a.x + (b.x - a.x) * t,
+                a.y + (b.y - a.y) * t,
+                a.z + (b.z - a.z) * t,
+            }.normalized();
+        }
+        const float theta = std::acos(d);
+        const float sin_theta = std::sin(theta);
+        const float inv_sin = 1.0f / sin_theta;
+        const float wa = std::sin((1.0f - t) * theta) * inv_sin;
+        const float wb = std::sin(t * theta) * inv_sin;
+        return Quat{
+            a.w * wa + b.w * wb,
+            a.x * wa + b.x * wb,
+            a.y * wa + b.y * wb,
+            a.z * wa + b.z * wb,
+        }.normalized();
+    }
+
     [[nodiscard]] Vec3 rotate(const Vec3& v) const {
         const Vec3 u{x, y, z};
         const Vec3 t = 2.0f * u.cross(v);

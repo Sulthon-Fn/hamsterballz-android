@@ -7717,6 +7717,304 @@ void test_race15_pipe_junction_no_gear_clipping_and_drop() {
 #endif
 }
 
+void test_subframe_interpolation_and_fluid_obstacle_motion() {
+    auto mat_pos = [](const hb::math::Mat4& m) -> hb::math::Vec3 {
+        return {m.at(3, 0), m.at(3, 1), m.at(3, 2)};
+    };
+    auto mat_col_len = [](const hb::math::Mat4& m, size_t col) -> float {
+        const float x = m.at(col, 0);
+        const float y = m.at(col, 1);
+        const float z = m.at(col, 2);
+        return std::sqrt(x * x + y * y + z * z);
+    };
+    auto mat_all_finite = [](const hb::math::Mat4& m) -> bool {
+        for (float v : m.m) {
+            if (!std::isfinite(v)) return false;
+        }
+        return true;
+    };
+
+    // 1. Quat::slerp: endpoints, midpoint, antipodal shortest-path, and identical-quat NaN safety
+    {
+        const hb::math::Quat q0 = hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, 0.0f);
+        const hb::math::Quat q90 = hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, hb::math::kPi * 0.5f);
+        const hb::math::Quat q90_neg{-q90.w, -q90.x, -q90.y, -q90.z};
+        const hb::math::Quat q45 = hb::math::Quat::from_axis_angle({0.0f, 1.0f, 0.0f}, hb::math::kPi * 0.25f);
+
+        const hb::math::Quat s0 = hb::math::Quat::slerp(q0, q90, 0.0f);
+        const hb::math::Quat s1 = hb::math::Quat::slerp(q0, q90, 1.0f);
+        const hb::math::Quat smid = hb::math::Quat::slerp(q0, q90, 0.5f);
+        const hb::math::Quat santip = hb::math::Quat::slerp(q0, q90_neg, 0.5f);
+        const hb::math::Quat ssame = hb::math::Quat::slerp(q90, q90, 0.5f);
+
+        EXPECT_TRUE(std::abs(s0.dot(q0)) > 0.9999f);
+        EXPECT_TRUE(std::abs(s1.dot(q90)) > 0.9999f);
+        EXPECT_TRUE(std::abs(smid.dot(q45)) > 0.9999f);
+        // Antipodal negated quaternion MUST still take shortest 45-deg path, never spinning >180 deg
+        EXPECT_TRUE(std::abs(santip.dot(q45)) > 0.9999f);
+        EXPECT_TRUE(std::isfinite(ssame.w) && std::isfinite(ssame.x) &&
+                    std::isfinite(ssame.y) && std::isfinite(ssame.z));
+        EXPECT_TRUE(std::abs(ssame.dot(q90)) > 0.9999f);
+    }
+
+    // 2. Sub-frame interpolation across alpha = 0.0, 0.5, 1.0 (positions, slerp rotations, sub-parts, scales, wrap)
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("LIFTER", 0.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("NEONPLATFORM", 200.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("FAN", 400.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("MOUSETRAP", 600.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("GEAR", 800.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("TARBUBBLE", 1000.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("BELL", 1200.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("BLOCKDAWG1", 1400.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("BONK", 1600.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("WOBBLY1", 1800.0f, 0.0f, 0.0f));
+
+        hb::core::Spline dp;
+        dp.name = "DAWGPATH1";
+        dp.points = {
+            {1400.0f, 0.0f, 0.0f},
+            {1400.0f, 0.0f, -150.0f},
+            {1550.0f, 0.0f, -200.0f},
+        };
+        mw.splines.push_back(dp);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level8");
+        dw.set_bonk_ambush_trigger({1550.0f, -50.0f, -50.0f}, {1650.0f, 100.0f, 50.0f});
+
+        // Put Lifter inside its rise phase and NeonPlatform descending
+        for (int t = 0; t < 200; ++t) {
+            dw.step_idle();
+        }
+        for (auto& e : dw.entities_mut()) {
+            if (e.kind == hb::game::DynamicEntityKind::NeonPlatform) {
+                e.sub_state = 1;
+                e.aux_pos.y = -380.0f;
+            } else if (e.kind == hb::game::DynamicEntityKind::MouseTrap) {
+                e.sub_state = 1;
+                e.state_ticks = 2;
+            } else if (e.kind == hb::game::DynamicEntityKind::Wobbly) {
+                e.ang_vel_primary = 0.015f;
+            }
+        }
+        // Trigger Bell cosmetic recoil FX (purely visual)
+        hb::physics::CollisionWorld empty_cw;
+        hb::physics::BallState bell_ball;
+        hb::physics::BallPhysics::reset(bell_ball, {1200.0f, 0.0f, 0.0f});
+        int32_t bonus = 0;
+        dw.step_fixed(bell_ball, empty_cw, bonus, nullptr);
+
+        // Step once more so prev != curr across all active moving obstacles
+        dw.step_idle();
+
+        std::vector<hb::game::DynamicRenderItem> i0, i5, i1;
+        dw.collect_render_items(0.0f, i0);
+        dw.collect_render_items(0.5f, i5);
+        dw.collect_render_items(1.0f, i1);
+        EXPECT_TRUE(i0.size() == i5.size() && i5.size() == i1.size());
+
+        auto find_item = [](const std::vector<hb::game::DynamicRenderItem>& list,
+                            const std::string& asset) -> const hb::game::DynamicRenderItem* {
+            for (const auto& it : list) {
+                if (it.asset_path == asset) return &it;
+            }
+            return nullptr;
+        };
+
+        // Check Lifter, NeonPlatform, BlockDawg translation midpoint
+        for (const char* asset : {"Levels/LevelUp-Lifter.MESHWORLD",
+                                  "Levels/LevelDark-NeonPlatform.MESHWORLD",
+                                  "Levels/Level8-BlockDawg1.MESHWORLD"}) {
+            const auto* a = find_item(i0, asset);
+            const auto* m = find_item(i5, asset);
+            const auto* b = find_item(i1, asset);
+            EXPECT_TRUE(a != nullptr && m != nullptr && b != nullptr);
+            if (a && m && b) {
+                const hb::math::Vec3 p0 = mat_pos(a->model_matrix);
+                const hb::math::Vec3 pm = mat_pos(m->model_matrix);
+                const hb::math::Vec3 p1 = mat_pos(b->model_matrix);
+                EXPECT_TRUE((p1 - p0).length() > 0.05f);
+                const hb::math::Vec3 expected_mid = (p0 + p1) * 0.5f;
+                EXPECT_TRUE((pm - expected_mid).length() < 1e-3f);
+            }
+        }
+
+        // Check Fan blades & MouseTrap bar sub-part slerp interpolation (midpoint strictly between 0 and 1)
+        for (const char* sub : {"Meshes/Fanblades.MESH", "Levels/MouseTrap.MESHWORLD#bar"}) {
+            const auto* a = find_item(i0, sub);
+            const auto* m = find_item(i5, sub);
+            const auto* b = find_item(i1, sub);
+            EXPECT_TRUE(a != nullptr && m != nullptr && b != nullptr);
+            if (a && m && b) {
+                const hb::math::Vec3 u0{a->model_matrix.at(1, 0), a->model_matrix.at(1, 1), a->model_matrix.at(1, 2)};
+                const hb::math::Vec3 um{m->model_matrix.at(1, 0), m->model_matrix.at(1, 1), m->model_matrix.at(1, 2)};
+                const hb::math::Vec3 u1{b->model_matrix.at(1, 0), b->model_matrix.at(1, 1), b->model_matrix.at(1, 2)};
+                EXPECT_TRUE(u0.dot(u1) < 0.9999f);
+                EXPECT_TRUE(std::abs(um.dot(u0) - um.dot(u1)) < 1e-3f);
+            }
+        }
+
+        // Check TarBubble scale interpolation & Bell cosmetic recoil scale > 1.0
+        {
+            const auto* t0 = find_item(i0, "Meshes/TarBubble.MESH");
+            const auto* tm = find_item(i5, "Meshes/TarBubble.MESH");
+            const auto* t1 = find_item(i1, "Meshes/TarBubble.MESH");
+            EXPECT_TRUE(t0 && tm && t1);
+            if (t0 && tm && t1) {
+                const float s0 = mat_col_len(t0->model_matrix, 0);
+                const float sm = mat_col_len(tm->model_matrix, 0);
+                const float s1 = mat_col_len(t1->model_matrix, 0);
+                EXPECT_TRUE(std::abs(s1 - s0) > 1e-5f);
+                EXPECT_TRUE(std::abs(sm - (s0 + s1) * 0.5f) < 1e-4f);
+            }
+            const auto* bell_m = find_item(i5, "Meshes/Bell.MESH");
+            EXPECT_TRUE(bell_m != nullptr && mat_col_len(bell_m->model_matrix, 0) > 1.01f);
+        }
+
+        // Check Gear wrap-safe continuity across 200*pi boundary
+        for (auto& e : dw.entities_mut()) {
+            if (e.kind == hb::game::DynamicEntityKind::Gear) {
+                e.anim_angle = hb::math::kPi * 200.0f - 0.005f;
+                e.prev_anim_angle = e.anim_angle;
+                break;
+            }
+        }
+        dw.step_idle();
+        for (const auto& e : dw.entities()) {
+            if (e.kind == hb::game::DynamicEntityKind::Gear) {
+                EXPECT_TRUE(std::abs(e.anim_angle - e.prev_anim_angle) < 0.05f);
+                break;
+            }
+        }
+
+        // Check Bonk ambush reveal syncs prev == curr (no ghosting streak on frame 1)
+        hb::physics::BallState reveal_ball;
+        hb::physics::BallPhysics::reset(reveal_ball, {1600.0f, 20.0f, 0.0f});
+        dw.step_interactions_post_physics(reveal_ball, empty_cw, bonus, nullptr);
+        std::vector<hb::game::DynamicRenderItem> r0, r1;
+        dw.collect_render_items(0.0f, r0);
+        dw.collect_render_items(1.0f, r1);
+        const auto* bonk0 = find_item(r0, "Levels/Level5-Bonk.MESHWORLD");
+        const auto* bonk1 = find_item(r1, "Levels/Level5-Bonk.MESHWORLD");
+        EXPECT_TRUE(bonk0 != nullptr && bonk1 != nullptr);
+        if (bonk0 && bonk1) {
+            EXPECT_TRUE((mat_pos(bonk0->model_matrix) - mat_pos(bonk1->model_matrix)).length() < 1e-4f);
+            EXPECT_TRUE(std::abs(bonk0->model_matrix.at(1, 1) - bonk1->model_matrix.at(1, 1)) < 1e-4f);
+        }
+
+        // Check reset() syncs prev == curr identically across all visible entities
+        dw.reset();
+        r0.clear();
+        r1.clear();
+        dw.collect_render_items(0.0f, r0);
+        dw.collect_render_items(1.0f, r1);
+        EXPECT_TRUE(r0.size() == r1.size());
+        for (size_t i = 0; i < r0.size(); ++i) {
+            for (size_t k = 0; k < 16; ++k) {
+                EXPECT_TRUE(std::abs(r0[i].model_matrix.m[k] - r1[i].model_matrix.m[k]) < 1e-4f);
+            }
+        }
+    }
+
+    // 3. Motion smoothness & continuity (no sudden jumps; continuous sawblade spin; BlockDawg dwell; Bonk/MouseTrap settle)
+    {
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("SAWBLADE1", 0.0f, 50.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("SAW", 200.0f, 54.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("BLOCKDAWG1", 400.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("BONK", 800.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("MOUSETRAP", 1000.0f, 0.0f, 0.0f));
+
+        hb::core::Spline saw_sp;
+        saw_sp.name = "SawPath";
+        saw_sp.points = {{200.0f, 0.0f, 0.0f}, {200.0f, 0.0f, -100.0f}, {280.0f, 0.0f, -180.0f}};
+        mw.splines.push_back(saw_sp);
+
+        hb::core::Spline dawg_sp;
+        dawg_sp.name = "DAWGPATH1";
+        dawg_sp.points = {{400.0f, 0.0f, 0.0f}, {400.0f, 0.0f, -160.0f}, {560.0f, 0.0f, -160.0f}};
+        mw.splines.push_back(dawg_sp);
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level8");
+        dw.entities_mut()[4].sub_state = 1;  // trigger MouseTrap cycle
+
+        float prev_blade = dw.entities()[0].anim_angle;
+        int dawg_dwell_ticks = 0;
+        bool saw_bonk_settle = false;
+        bool saw_trap_settle = false;
+        for (int t = 0; t < 400; ++t) {
+            dw.step_idle();
+            const auto& sb = dw.entities()[0];
+            const auto& hs = dw.entities()[1];
+            const auto& bd = dw.entities()[2];
+            const auto& bk = dw.entities()[3];
+            const auto& mt = dw.entities()[4];
+
+            // Sawblade spins strictly continuously without stalling or jumping backward
+            const float d_blade = sb.anim_angle - prev_blade;
+            EXPECT_TRUE(d_blade > 0.15f && d_blade < 0.30f);
+            prev_blade = sb.anim_angle;
+
+            // Handsaw curved spline motion & yaw follow are smooth with no teleports
+            EXPECT_TRUE((hs.position - hs.prev_position).length() < 12.0f);
+            EXPECT_TRUE(std::abs(hs.anim_angle - hs.prev_anim_angle) < 0.35f);
+
+            // BlockDawg moves smoothly & pauses cleanly at endpoints (dwell)
+            EXPECT_TRUE((bd.position - bd.prev_position).length() < 8.0f);
+            if ((bd.position - bd.prev_position).length() < 1e-4f) {
+                ++dawg_dwell_ticks;
+            }
+
+            // Bonk weighted angle continuity & damped floor settle bounce
+            EXPECT_TRUE(std::abs(bk.anim_angle - bk.prev_anim_angle) < 0.25f);
+            if (bk.sub_state == 3 && bk.state_ticks > 0 && bk.state_ticks < 16 && bk.anim_angle > -0.049f) {
+                saw_bonk_settle = true;
+            }
+
+            // MouseTrap spring overshoot/settle during early hold phase
+            if (mt.sub_state == 2 && mt.state_ticks > 0 && mt.state_ticks < 20 &&
+                std::abs(mt.anim_angle - hb::math::kPi) > 1e-3f) {
+                saw_trap_settle = true;
+            }
+        }
+        EXPECT_TRUE(dawg_dwell_ticks >= hb::game::DynamicWorld::kBlockDawgEndDwellTicks);
+        EXPECT_TRUE(saw_bonk_settle);
+        EXPECT_TRUE(saw_trap_settle);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 4. Real-asset smoke check across obstacle-heavy levels (finite matrices at alpha 0.0/0.5/1.0)
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const char* stems[] = {"Level5", "Level8", "LevelDark", "Level7", "Level9", "Level10", "LevelImpossible"};
+        std::vector<hb::game::DynamicRenderItem> items;
+        for (const char* stem : stems) {
+            const fs::path p = levels_dir / (std::string(stem) + ".MESHWORLD");
+            if (!fs::exists(p)) continue;
+            const auto loaded = hb::core::MeshWorldLoader::load_from_file(p.string());
+            EXPECT_TRUE(loaded.ok);
+            if (!loaded.ok) continue;
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(loaded.world, stem);
+            for (int t = 0; t < 40; ++t) {
+                dw.step_idle();
+            }
+            for (float a : {0.0f, 0.5f, 1.0f}) {
+                items.clear();
+                dw.collect_render_items(a, items);
+                for (const auto& it : items) {
+                    EXPECT_TRUE(mat_all_finite(it.model_matrix));
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -7763,6 +8061,7 @@ int main() {
     test_race14_mousetraps_and_cpc_tipper_palette();
     test_race15_horizontal_gears_and_yellow_arrow_biggear();
     test_race15_pipe_junction_no_gear_clipping_and_drop();
+    test_subframe_interpolation_and_fluid_obstacle_motion();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
