@@ -221,9 +221,9 @@ public:
     static constexpr float kMaceBottomHoldSec = 0.48f;                 // 0.48 s rest on floor before re-raising
     static constexpr float kMaceCycleSec =
         kMaceRaiseDurSec + kMaceTopHoldSec + kMaceSlamDurSec + kMaceBottomHoldSec;  // 2.40 s total
-    static constexpr float kWindmillDefaultAngularSpeed = 0.028f;      // rad/tick @ 100 Hz (2.80 rad/s)
+    static constexpr float kWindmillDefaultAngularSpeed = 0.012f;      // rad/tick @ 100 Hz (1.20 rad/s, ~5.24 s/rev)
     static constexpr float kRace5WindmillAngularSpeed =
-        kWindmillDefaultAngularSpeed * 0.75f;                          // 0.021 rad/tick (75% speed for Race 5)
+        kWindmillDefaultAngularSpeed * 0.75f;                          // 0.009 rad/tick (0.90 rad/s, ~6.98 s/rev for Tower Race)
     static constexpr hb::math::Vec3 kCatapultLaunchLocalVel{0.0f, 14.0f, -8.0f};
     static constexpr float kLifterBottomHoldSec = 1.50f;
     static constexpr float kLifterRiseDurSec = 2.00f;

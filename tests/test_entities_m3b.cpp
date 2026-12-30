@@ -3938,7 +3938,9 @@ void test_race5_drawbridge_mace_and_windmill_75pct() {
         EXPECT_TRUE(std::abs(dw.entities()[2].phase - 1.60f) < 1e-6f);
     }
 
-    // 3. Windmill 75% angular speed isolated strictly to Race 5 (Level4)
+    // 3. Tower Race (Race 5 / Level4) calibrated windmill speed (~0.90 rad/s, ~6.98 s/rev)
+    //    with 0.75x calm ratio vs default (1.20 rad/s), continuous per-tick increment,
+    //    and 1:1 visual/collider/slerp synchronization.
     {
         hb::core::MeshWorld mw;
         mw.ref_points.push_back(make_ref("WINDMILL", 0.0f, 0.0f, 0.0f));
@@ -3946,14 +3948,68 @@ void test_race5_drawbridge_mace_and_windmill_75pct() {
         dw_l4.build_from_meshworld(mw, "Level4");
         dw_other.build_from_meshworld(mw, "Level9");
 
+        // Register synthetic collider to verify exact visual <-> collider rotation sync
+        auto wm_cw = std::make_shared<hb::physics::CollisionWorld>();
+        hb::physics::CollisionTriangle tri;
+        tri.v0 = {0.0f, 0.0f, -10.0f};
+        tri.v1 = {0.0f, 150.0f, 10.0f};
+        tri.v2 = {0.0f, 150.0f, -10.0f};
+        wm_cw->build_from_triangles({tri});
+        dw_l4.register_prefab_collider("Levels/Level4-Windmill.MESHWORLD", wm_cw);
+
+        constexpr float kExpectedL4RadPerSec = hb::game::DynamicWorld::kRace5WindmillAngularSpeed * 100.0f;
+        constexpr float kExpectedOtherRadPerSec = hb::game::DynamicWorld::kWindmillDefaultAngularSpeed * 100.0f;
+        EXPECT_TRUE(kExpectedL4RadPerSec >= 0.60f && kExpectedL4RadPerSec <= 1.20f);
+        const float rev_period_sec = (2.0f * hb::math::kPi) / kExpectedL4RadPerSec;
+        EXPECT_TRUE(rev_period_sec >= 5.0f && rev_period_sec <= 10.5f);
+
+        float prev_angle = dw_l4.entities()[0].anim_angle;
         for (int t = 0; t < 100; ++t) {
             dw_l4.step_idle();
             dw_other.step_idle();
+            const float cur_angle = dw_l4.entities()[0].anim_angle;
+            EXPECT_TRUE(std::isfinite(cur_angle));
+            EXPECT_TRUE(std::abs((cur_angle - prev_angle) -
+                                 hb::game::DynamicWorld::kRace5WindmillAngularSpeed) < 1e-5f);
+            prev_angle = cur_angle;
         }
         const float ratio = dw_l4.entities()[0].anim_angle / dw_other.entities()[0].anim_angle;
         EXPECT_TRUE(std::abs(ratio - 0.75f) < 1e-4f);
-        EXPECT_TRUE(std::abs(dw_l4.entities()[0].anim_angle - 2.10f) < 1e-3f);
-        EXPECT_TRUE(std::abs(dw_other.entities()[0].anim_angle - 2.80f) < 1e-3f);
+        EXPECT_TRUE(std::abs(dw_l4.entities()[0].anim_angle - kExpectedL4RadPerSec) < 1e-3f);
+        EXPECT_TRUE(std::abs(dw_other.entities()[0].anim_angle - kExpectedOtherRadPerSec) < 1e-3f);
+
+        // Verify collider rotation & interpolated render rotation match entity world_rot 1:1
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        dw_l4.collect_colliders(cols);
+        EXPECT_TRUE(cols.size() == 1);
+        if (cols.size() == 1) {
+            const auto& e = dw_l4.entities()[0];
+            EXPECT_TRUE(std::abs(cols[0].prev_rotation.dot(e.prev_world_rot)) > 0.99999f);
+            EXPECT_TRUE(std::abs(cols[0].curr_rotation.dot(e.world_rot)) > 0.99999f);
+            std::vector<hb::game::DynamicRenderItem> items0, items_mid, items1;
+            dw_l4.collect_render_items(0.0f, items0);
+            dw_l4.collect_render_items(0.5f, items_mid);
+            dw_l4.collect_render_items(1.0f, items1);
+            EXPECT_TRUE(items0.size() == 1 && items_mid.size() == 1 && items1.size() == 1);
+            const hb::math::Vec3 probe{0.0f, 100.0f, 0.0f};
+            const hb::math::Vec3 p0 = items0[0].model_matrix.transform_point(probe);
+            const hb::math::Vec3 pm = items_mid[0].model_matrix.transform_point(probe);
+            const hb::math::Vec3 p1 = items1[0].model_matrix.transform_point(probe);
+            const hb::math::Vec3 col_p1 = cols[0].curr_rotation.rotate(probe) + cols[0].curr_position;
+            EXPECT_TRUE((p1 - col_p1).length() < 1e-3f);
+            EXPECT_TRUE((pm - (p0 + p1) * 0.5f).length() < 0.05f);
+        }
+
+        // Step across >1 full revolution (700 more ticks = 8.0s total) — strictly smooth, no NaN/jumps
+        for (int t = 0; t < 700; ++t) {
+            dw_l4.step_idle();
+            const float cur_angle = dw_l4.entities()[0].anim_angle;
+            EXPECT_TRUE(std::isfinite(cur_angle));
+            EXPECT_TRUE(std::abs((cur_angle - prev_angle) -
+                                 hb::game::DynamicWorld::kRace5WindmillAngularSpeed) < 1e-4f);
+            prev_angle = cur_angle;
+        }
+        EXPECT_TRUE(dw_l4.entities()[0].anim_angle > 2.0f * hb::math::kPi);
     }
 
 #if defined(HAMSTERBALL_ASSETS_DIR)
@@ -4025,13 +4081,14 @@ void test_race5_drawbridge_mace_and_windmill_75pct() {
                 EXPECT_TRUE(dw.entities()[db_idx].sub_state == 0);
             }
 
-            // Real WINDMILL rotates at exact 0.021 rad/tick (75%)
+            // Real WINDMILL rotates at exact calibrated 0.009 rad/tick (0.90 rad/s, ~6.98 s/rev)
             if (wm_idx < dw.entities().size()) {
                 dw.reset();
                 for (int t = 0; t < 100; ++t) {
                     dw.step_idle();
                 }
-                EXPECT_TRUE(std::abs(dw.entities()[wm_idx].anim_angle - 2.10f) < 1e-3f);
+                EXPECT_TRUE(std::abs(dw.entities()[wm_idx].anim_angle -
+                                     hb::game::DynamicWorld::kRace5WindmillAngularSpeed * 100.0f) < 1e-3f);
             }
         }
     }
