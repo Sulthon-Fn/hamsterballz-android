@@ -94,6 +94,9 @@ void test_gles3_shader_validation() {
                     wf.find("linearToSrgb") != std::string_view::npos &&
                     wf.find("softToneMap") != std::string_view::npos,
                 "World fragment shader includes linear lighting & soft neutral tone mapping");
+    expect_true(wf.find("uAlphaTest >= 2") != std::string_view::npos &&
+                    wf.find("discard;") != std::string_view::npos,
+                "World fragment shader supports soft & hard alpha cutout discard modes");
 
     const std::string_view hf(hb::render::shaders::kHudFragmentShaderSrc);
     const char* required_hud_tokens[] = {
@@ -587,6 +590,121 @@ void test_all15_lighting_profiles_and_vertex_ao() {
     }
 }
 
+void test_race10_extruded_3d_sawblade() {
+    // 1. Standalone procedural extruded 3D metallic sawblade (CI-safe, no assets required)
+    const auto blade = hb::render::build_race10_extruded_sawblade_model(nullptr);
+    expect_true(blade.objects.size() == 3,
+                "Extruded Race 10 sawblade has 3 metallic sub-objects (body, teeth, spine)");
+    expect_true(blade.total_triangle_count == 172,
+                "Extruded Race 10 sawblade has expected 172 solid triangles");
+    expect_true(blade.total_vertex_count == 516,
+                "Extruded Race 10 sawblade has expected 516 flat-shaded vertices");
+    expect_true(blade.unique_textures().empty(),
+                "Extruded Race 10 sawblade uses zero textures (no unmasked saw.png black-box quad)");
+
+    const float dx = blade.computed_bounds.max.x - blade.computed_bounds.min.x;
+    const float dy = blade.computed_bounds.max.y - blade.computed_bounds.min.y;
+    const float dz = blade.computed_bounds.max.z - blade.computed_bounds.min.z;
+    expect_true(dx >= 4.0f, "Extruded Race 10 sawblade has real 3D X thickness (>= 4.0u, not flat 2D)");
+    expect_true(dy >= 190.0f, "Extruded Race 10 sawblade spans full vertical height (>= 190.0u)");
+    expect_true(dz >= 55.0f, "Extruded Race 10 sawblade spans full Z width incl. teeth (>= 55.0u)");
+
+    // Exact alignment with Race 10 Handsaw hitbox in DynamicWorld.cpp:
+    //   bmin = {-4.5, -132.0, -34.0}, bmax = {7.5, 66.0, 32.0}
+    expect_true(blade.computed_bounds.min.x >= -4.5f && blade.computed_bounds.max.x <= 7.5f,
+                "Extruded sawblade X fits inside Handsaw hitbox [-4.5, 7.5]");
+    expect_true(blade.computed_bounds.min.y >= -132.0f && blade.computed_bounds.max.y <= 66.0f,
+                "Extruded sawblade Y fits inside Handsaw hitbox [-132.0, 66.0]");
+    expect_true(blade.computed_bounds.min.z >= -34.0f && blade.computed_bounds.max.z <= 32.0f,
+                "Extruded sawblade Z fits inside Handsaw hitbox [-34.0, 32.0]");
+
+    double signed_vol_x6 = 0.0;
+    size_t tooth_tip_verts = 0;
+    bool all_normals_valid = true;
+    bool all_winding_outward = true;
+    bool all_metallic_untextured = true;
+
+    for (const auto& obj : blade.objects) {
+        if (obj.material.has_texture || obj.material.specular.r < 0.80f || obj.material.power < 40.0f) {
+            all_metallic_untextured = false;
+        }
+        for (const auto& v : obj.vertices) {
+            const float nlen = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+            if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
+                !std::isfinite(v.nx) || !std::isfinite(v.ny) || !std::isfinite(v.nz) ||
+                std::fabs(nlen - 1.0f) > 1e-3f) {
+                all_normals_valid = false;
+            }
+            if (v.z <= -31.5f) {
+                ++tooth_tip_verts;
+            }
+        }
+        for (size_t i = 0; i + 2 < obj.indices.size(); i += 3) {
+            const auto& va = obj.vertices[obj.indices[i]];
+            const auto& vb = obj.vertices[obj.indices[i + 1]];
+            const auto& vc = obj.vertices[obj.indices[i + 2]];
+            const hb::math::Vec3 a{va.x, va.y, va.z};
+            const hb::math::Vec3 b{vb.x, vb.y, vb.z};
+            const hb::math::Vec3 c{vc.x, vc.y, vc.z};
+            const hb::math::Vec3 cross = (b - a).cross(c - a);
+            const hb::math::Vec3 stored_n{va.nx, va.ny, va.nz};
+            if (cross.dot(stored_n) <= 0.0f) {
+                all_winding_outward = false;
+            }
+            signed_vol_x6 += static_cast<double>(a.dot(cross));
+        }
+    }
+
+    const double signed_volume = signed_vol_x6 / 6.0;
+    expect_true(all_metallic_untextured,
+                "All sawblade sub-objects use untextured brushed metallic steel material");
+    expect_true(all_normals_valid,
+                "All sawblade vertex positions & unit normals are finite (no NaN)");
+    expect_true(all_winding_outward,
+                "Every sawblade triangle matches LH GL_CW outward normal winding");
+    expect_true(signed_volume > 30000.0,
+                "Closed extruded 3D sawblade has strictly positive watertight volume");
+    expect_true(tooth_tip_verts >= 14,
+                "Sawblade contains geometric 3D serrated tooth tips along -Z cutting edge");
+
+    // 2. Real Level8-Saw.MESHWORLD integration: replaces flat O:SAW & preserves 3D O:HANDLE
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    const std::filesystem::path assets_dir(HAMSTERBALL_ASSETS_DIR);
+#else
+    const std::filesystem::path assets_dir("assets");
+#endif
+    const auto saw_path = assets_dir / "Levels" / "Level8-Saw.MESHWORLD";
+    if (std::filesystem::exists(saw_path)) {
+        const auto loaded = hb::core::MeshWorldLoader::load_from_file(saw_path.string());
+        expect_true(loaded.ok, "Loaded real Level8-Saw.MESHWORLD");
+        if (loaded.ok) {
+            const auto full_saw = hb::render::build_race10_extruded_sawblade_model(&loaded.world);
+            expect_true(full_saw.objects.size() > 3,
+                        "Level8-Saw extruded model preserves 3D O:HANDLE sub-objects");
+            expect_true(full_saw.total_triangle_count >= 300,
+                        "Level8-Saw extruded model combines 3D blade + 3D wooden handle (>= 300 tris)");
+            expect_true(full_saw.unique_textures().empty(),
+                        "Level8-Saw extruded model strips flat saw.png card completely");
+            const float fdx = full_saw.computed_bounds.max.x - full_saw.computed_bounds.min.x;
+            const float fdy = full_saw.computed_bounds.max.y - full_saw.computed_bounds.min.y;
+            const float fdz = full_saw.computed_bounds.max.z - full_saw.computed_bounds.min.z;
+            expect_true(fdx > 8.0f && fdy > 230.0f && fdz > 70.0f,
+                        "Full Level8-Saw 3D model has real volume across all 3 axes");
+            bool full_normals_ok = true;
+            for (const auto& obj : full_saw.objects) {
+                for (const auto& v : obj.vertices) {
+                    if (!std::isfinite(v.x) || !std::isfinite(v.y) || !std::isfinite(v.z) ||
+                        !std::isfinite(v.nx) || !std::isfinite(v.ny) || !std::isfinite(v.nz)) {
+                        full_normals_ok = false;
+                        break;
+                    }
+                }
+            }
+            expect_true(full_normals_ok, "Full Level8-Saw 3D model has zero NaN vertices/normals");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -596,6 +714,7 @@ int main() {
     test_lighting_and_material_classification();
     test_all15_lighting_profiles_and_vertex_ao();
     test_hamster_and_ball_rolling_animation();
+    test_race10_extruded_3d_sawblade();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] " << g_failures << " visual Stage 2 test(s) failed.\n";

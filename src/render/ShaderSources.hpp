@@ -162,8 +162,11 @@ void main() {
     vec4 texColor = (uHasTexture != 0) ? texture(uTex, vUV) : vec4(1.0);
     vec3 baseDiff = (length(uMatDiffuse.rgb) < 0.01) ? vec3(1.0) : uMatDiffuse.rgb;
     float alpha = uMatDiffuse.a * texColor.a * uAlphaMult;
-    if (uAlphaTest != 0 && alpha < 0.05) {
-        discard;
+    if (uAlphaTest != 0) {
+        float cutoff = (uAlphaTest >= 2) ? 0.50 : 0.05;
+        if (alpha < cutoff) {
+            discard;
+        }
     }
 
     vec3 albedoLin = srgbToLinear(clamp(texColor.rgb * baseDiff, 0.0, 1.0));

@@ -572,30 +572,38 @@ int main(int argc, char** argv) {
         } else if (!full_path.empty() && ext == ".meshworld") {
             auto wres = hb::core::MeshWorldLoader::load_from_file(full_path);
             if (wres.ok) {
-                if (!sub_tag.empty() && to_lower_str(file_name) == "mousetrap.meshworld") {
-                    std::vector<hb::core::MeshGeom> filtered;
-                    filtered.reserve(wres.world.geoms.size());
-                    for (auto& g : wres.world.geoms) {
-                        float min_x = 1e9f;
-                        float max_x = -1e9f;
-                        for (uint32_t idx : g.indices) {
-                            if (idx < wres.world.vertices.size()) {
-                                const float vx = wres.world.vertices[idx].x;
-                                min_x = std::min(min_x, vx);
-                                max_x = std::max(max_x, vx);
+                if (to_lower_str(file_name) == "level8-saw.meshworld") {
+                    const hb::core::MeshModel saw_model =
+                        hb::render::build_race10_extruded_sawblade_model(&wres.world);
+                    if (!renderer.upload_mesh_model(saw_model, model, uerr)) {
+                        log_warn("Could not upload extruded 3D sawblade '" + rel_path + "': " + uerr);
+                    }
+                } else {
+                    if (!sub_tag.empty() && to_lower_str(file_name) == "mousetrap.meshworld") {
+                        std::vector<hb::core::MeshGeom> filtered;
+                        filtered.reserve(wres.world.geoms.size());
+                        for (auto& g : wres.world.geoms) {
+                            float min_x = 1e9f;
+                            float max_x = -1e9f;
+                            for (uint32_t idx : g.indices) {
+                                if (idx < wres.world.vertices.size()) {
+                                    const float vx = wres.world.vertices[idx].x;
+                                    min_x = std::min(min_x, vx);
+                                    max_x = std::max(max_x, vx);
+                                }
+                            }
+                            const bool is_wire_bar =
+                                g.flags.no_collide && ((max_x - min_x) > 30.0f || min_x < -30.0f || max_x > 30.0f);
+                            if ((sub_tag == "bar" && is_wire_bar) ||
+                                (sub_tag == "base" && !is_wire_bar)) {
+                                filtered.push_back(std::move(g));
                             }
                         }
-                        const bool is_wire_bar =
-                            g.flags.no_collide && ((max_x - min_x) > 30.0f || min_x < -30.0f || max_x > 30.0f);
-                        if ((sub_tag == "bar" && is_wire_bar) ||
-                            (sub_tag == "base" && !is_wire_bar)) {
-                            filtered.push_back(std::move(g));
-                        }
+                        wres.world.geoms = std::move(filtered);
                     }
-                    wres.world.geoms = std::move(filtered);
-                }
-                if (!renderer.upload_meshworld_as_model(wres.world, model, uerr)) {
-                    log_warn("Could not upload prefab .MESHWORLD '" + rel_path + "': " + uerr);
+                    if (!renderer.upload_meshworld_as_model(wres.world, model, uerr)) {
+                        log_warn("Could not upload prefab .MESHWORLD '" + rel_path + "': " + uerr);
+                    }
                 }
             } else {
                 log_warn("Dynamic prefab .MESHWORLD missing '" + rel_path + "': " + wres.error);

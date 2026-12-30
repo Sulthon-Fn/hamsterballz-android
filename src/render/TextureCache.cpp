@@ -383,6 +383,18 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename, TextureUs
             break;
     }
 
+    const bool has_alpha_channel = (channels == 4);
+    bool has_transparent_pixels = false;
+    if (has_alpha_channel && w > 0 && h > 0) {
+        const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+        for (size_t i = 0; i < pixel_count; ++i) {
+            if (pixels[i * 4U + 3U] < 245U) {
+                has_transparent_pixels = true;
+                break;
+            }
+        }
+    }
+
     GLuint tex_id = 0;
     if (usage == TextureUsage::WorldRepeat &&
         should_nearest_expand_pattern(base, w, h, is_hd)) {
@@ -402,7 +414,7 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename, TextureUs
 
     if (tex_id == 0) {
         ++missing_count_;
-        const TextureEntry fallback{white_tex_, 1, 1, false};
+        const TextureEntry fallback{white_tex_, 1, 1, false, false};
         cache_[cache_key] = fallback;
         return fallback;
     }
@@ -410,7 +422,7 @@ TextureEntry TextureCache::get_entry(const std::string& bare_filename, TextureUs
     if (is_hd) {
         ++hd_override_count_;
     }
-    const TextureEntry entry{tex_id, w, h, channels == 4};
+    const TextureEntry entry{tex_id, w, h, has_alpha_channel, has_transparent_pixels};
     cache_[cache_key] = entry;
     return entry;
 }
@@ -457,6 +469,18 @@ TextureEntry TextureCache::load_absolute_path(const std::string& full_path, bool
         return fallback;
     }
 
+    const bool has_alpha_channel = (channels == 4);
+    bool has_transparent_pixels = false;
+    if (has_alpha_channel && w > 0 && h > 0) {
+        const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
+        for (size_t i = 0; i < pixel_count; ++i) {
+            if (pixels[i * 4U + 3U] < 245U) {
+                has_transparent_pixels = true;
+                break;
+            }
+        }
+    }
+
     // No mipmaps on 2D bitmap fonts/UI sprites to keep glyphs razor-sharp with zero bleed.
     const GLint wrap_mode = clamp_to_edge ? GL_CLAMP_TO_EDGE : GL_REPEAT;
     const GLuint tex_id = create_rgba_texture(w, h, pixels, wrap_mode, wrap_mode, false, false);
@@ -464,12 +488,12 @@ TextureEntry TextureCache::load_absolute_path(const std::string& full_path, bool
 
     if (tex_id == 0) {
         ++missing_count_;
-        const TextureEntry fallback{white_tex_, 1, 1, false};
+        const TextureEntry fallback{white_tex_, 1, 1, false, false};
         cache_[key] = fallback;
         return fallback;
     }
 
-    const TextureEntry entry{tex_id, w, h, channels == 4};
+    const TextureEntry entry{tex_id, w, h, has_alpha_channel, has_transparent_pixels};
     cache_[key] = entry;
     return entry;
 }

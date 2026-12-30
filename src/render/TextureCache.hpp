@@ -21,6 +21,7 @@ struct TextureEntry {
     int width = 0;
     int height = 0;
     bool has_alpha = false;
+    bool has_transparent_pixels = false;
 };
 
 /**

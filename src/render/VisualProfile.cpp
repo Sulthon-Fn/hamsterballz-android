@@ -774,4 +774,219 @@ BallShadowParams compute_ball_shadow(
     return sh;
 }
 
+hb::core::MeshModel build_race10_extruded_sawblade_model(const hb::core::MeshWorld* source_world) {
+    hb::core::MeshModel model;
+
+    // Local-space dimensions aligned 1:1 with Race 10 Handsaw hitbox & Level8-Saw.MESHWORLD:
+    //   Hitbox: X=[-4.5, 7.5], Y=[-132.0, 66.0], Z=[-34.0, 32.0]
+    //   Teeth point along -Z (cutting direction); tapered spine sits along +Z.
+    constexpr int kToothCount = 14;
+    constexpr float kCenterX = 1.5f;
+    constexpr float kHalfThick = 2.3f;      // 4.6u solid blade body thickness
+    constexpr float kTipHalfThick = 0.7f;   // 1.4u beveled sharp tooth edge thickness
+    constexpr float kYBottom = -131.6f;
+    constexpr float kYTop = 65.6f;
+    constexpr float kZRoot = -23.0f;
+    constexpr float kZTip = -32.0f;
+    constexpr float kZBackBottom = 31.0f;
+    constexpr float kZBackTop = 15.0f;
+
+    constexpr float xL = kCenterX - kHalfThick;
+    constexpr float xR = kCenterX + kHalfThick;
+    constexpr float xTL = kCenterX - kTipHalfThick;
+    constexpr float xTR = kCenterX + kTipHalfThick;
+
+    auto z_back_at = [&](float y) -> float {
+        const float u = std::clamp((y - kYBottom) / (kYTop - kYBottom), 0.0f, 1.0f);
+        return kZBackBottom + (kZBackTop - kZBackBottom) * u;
+    };
+
+    // In Direct3D LH space with GL_CW front faces, outward normal = normalize((b - a) x (c - a)).
+    auto push_tri = [](hb::core::MeshSubObject& obj,
+                       const hb::math::Vec3& a,
+                       const hb::math::Vec3& b,
+                       const hb::math::Vec3& c) {
+        const hb::math::Vec3 n = (b - a).cross(c - a).normalized({0.0f, 1.0f, 0.0f});
+        const auto base = static_cast<uint32_t>(obj.vertices.size());
+        const hb::math::Vec3 pts[3] = {a, b, c};
+        for (const auto& p : pts) {
+            hb::core::MeshVertex v{};
+            v.x = p.x;
+            v.y = p.y;
+            v.z = p.z;
+            v.nx = n.x;
+            v.ny = n.y;
+            v.nz = n.z;
+            v.u = 0.5f;
+            v.v = 0.5f;
+            obj.vertices.push_back(v);
+        }
+        obj.indices.push_back(base);
+        obj.indices.push_back(base + 1U);
+        obj.indices.push_back(base + 2U);
+        ++obj.triangle_count;
+    };
+
+    auto push_quad = [&](hb::core::MeshSubObject& obj,
+                         const hb::math::Vec3& a,
+                         const hb::math::Vec3& b,
+                         const hb::math::Vec3& c,
+                         const hb::math::Vec3& d) {
+        push_tri(obj, a, b, c);
+        push_tri(obj, a, c, d);
+    };
+
+    hb::core::MeshSubObject body_obj;
+    body_obj.name = "SawBladeBody";
+    body_obj.material.has_texture = false;
+    body_obj.material.ambient = {0.60f, 0.65f, 0.72f, 1.0f};
+    body_obj.material.diffuse = {0.80f, 0.85f, 0.90f, 1.0f};
+    body_obj.material.specular = {0.95f, 0.98f, 1.00f, 1.0f};
+    body_obj.material.emissive = {0.0f, 0.0f, 0.0f, 1.0f};
+    body_obj.material.power = 48.0f;
+
+    hb::core::MeshSubObject teeth_obj;
+    teeth_obj.name = "SawBladeTeeth";
+    teeth_obj.material.has_texture = false;
+    teeth_obj.material.ambient = {0.68f, 0.72f, 0.78f, 1.0f};
+    teeth_obj.material.diffuse = {0.91f, 0.94f, 0.98f, 1.0f};
+    teeth_obj.material.specular = {1.00f, 1.00f, 1.00f, 1.0f};
+    teeth_obj.material.emissive = {0.0f, 0.0f, 0.0f, 1.0f};
+    teeth_obj.material.power = 64.0f;
+
+    hb::core::MeshSubObject spine_obj;
+    spine_obj.name = "SawBladeSpine";
+    spine_obj.material.has_texture = false;
+    spine_obj.material.ambient = {0.38f, 0.43f, 0.50f, 1.0f};
+    spine_obj.material.diffuse = {0.50f, 0.56f, 0.64f, 1.0f};
+    spine_obj.material.specular = {0.88f, 0.92f, 0.96f, 1.0f};
+    spine_obj.material.emissive = {0.0f, 0.0f, 0.0f, 1.0f};
+    spine_obj.material.power = 42.0f;
+
+    const float pitch = (kYTop - kYBottom) / static_cast<float>(kToothCount);
+    for (int i = 0; i < kToothCount; ++i) {
+        const float y0 = kYBottom + static_cast<float>(i) * pitch;
+        const float y1 = (i + 1 == kToothCount) ? kYTop : (kYBottom + static_cast<float>(i + 1) * pitch);
+        const float y_peak = y0 + 0.34f * (y1 - y0);
+        const float zb0 = z_back_at(y0);
+        const float zb1 = z_back_at(y1);
+
+        // Blade slab left (-X) and right (+X) flat faces
+        const hb::math::Vec3 r_root0{xR, y0, kZRoot};
+        const hb::math::Vec3 r_root1{xR, y1, kZRoot};
+        const hb::math::Vec3 r_back1{xR, y1, zb1};
+        const hb::math::Vec3 r_back0{xR, y0, zb0};
+        push_quad(body_obj, r_root0, r_root1, r_back1, r_back0);
+
+        const hb::math::Vec3 l_root0{xL, y0, kZRoot};
+        const hb::math::Vec3 l_root1{xL, y1, kZRoot};
+        const hb::math::Vec3 l_back1{xL, y1, zb1};
+        const hb::math::Vec3 l_back0{xL, y0, zb0};
+        push_quad(body_obj, l_root0, l_back0, l_back1, l_root1);
+
+        // Closed back spine wall (+Z tapered rim)
+        push_quad(spine_obj, l_back0, r_back0, r_back1, l_back1);
+
+        // Beveled 3D geometric tooth wedge protruding toward -Z
+        const hb::math::Vec3 tip_l{xTL, y_peak, kZTip};
+        const hb::math::Vec3 tip_r{xTR, y_peak, kZTip};
+
+        // Right bevel flank (+X, -Z) & Left bevel flank (-X, -Z)
+        push_tri(teeth_obj, r_root0, tip_r, r_root1);
+        push_tri(teeth_obj, l_root0, l_root1, tip_l);
+        // Lower cutting bite face (-Y, -Z) & Upper tooth rake face (+Y, -Z)
+        push_quad(teeth_obj, l_root0, tip_l, tip_r, r_root0);
+        push_quad(teeth_obj, l_root1, r_root1, tip_r, tip_l);
+    }
+
+    // Solid top (+Y) and bottom (-Y) end caps closing the blade slab completely
+    push_quad(spine_obj,
+              {xL, kYTop, kZRoot},
+              {xL, kYTop, kZBackTop},
+              {xR, kYTop, kZBackTop},
+              {xR, kYTop, kZRoot});
+    push_quad(spine_obj,
+              {xL, kYBottom, kZRoot},
+              {xR, kYBottom, kZRoot},
+              {xR, kYBottom, kZBackBottom},
+              {xL, kYBottom, kZBackBottom});
+
+    model.objects.push_back(std::move(body_obj));
+    model.objects.push_back(std::move(teeth_obj));
+    model.objects.push_back(std::move(spine_obj));
+
+    // Preserve authentic 3D wooden handle geoms (e.g. O:HANDLE) when source MeshWorld is provided.
+    if (source_world != nullptr) {
+        for (const auto& geom : source_world->geoms) {
+            if (geom.flags.is_hidden() || geom.material.diffuse.a <= 0.01f || geom.indices.empty()) {
+                continue;
+            }
+            const std::string g_upper = to_upper(geom.name);
+            const std::string tex_low = to_lower(extract_basename(geom.material.texture_filename));
+            if (g_upper.find("SAW") != std::string::npos || tex_low == "saw.png") {
+                continue;
+            }
+
+            hb::core::MeshSubObject handle_obj;
+            handle_obj.name = geom.name.empty() ? "SawHandle" : geom.name;
+            handle_obj.material = geom.material;
+            if (!handle_obj.material.has_texture) {
+                handle_obj.material.specular = {0.25f, 0.18f, 0.10f, 1.0f};
+                handle_obj.material.power = 18.0f;
+            }
+
+            std::unordered_map<uint32_t, uint32_t> remap;
+            remap.reserve(geom.indices.size());
+            bool valid_geom = true;
+            for (uint32_t src_idx : geom.indices) {
+                if (src_idx >= source_world->vertices.size()) {
+                    valid_geom = false;
+                    break;
+                }
+                const auto it = remap.find(src_idx);
+                if (it == remap.end()) {
+                    const auto dst_idx = static_cast<uint32_t>(handle_obj.vertices.size());
+                    handle_obj.vertices.push_back(source_world->vertices[src_idx]);
+                    remap.emplace(src_idx, dst_idx);
+                    handle_obj.indices.push_back(dst_idx);
+                } else {
+                    handle_obj.indices.push_back(it->second);
+                }
+            }
+            if (!valid_geom || handle_obj.vertices.empty() || handle_obj.indices.empty()) {
+                continue;
+            }
+            handle_obj.triangle_count = static_cast<uint32_t>(handle_obj.indices.size() / 3U);
+            model.objects.push_back(std::move(handle_obj));
+        }
+    }
+
+    // Recompute exact model bounds and totals.
+    hb::core::Vec3 bmin{
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::infinity(),
+        std::numeric_limits<float>::infinity(),
+    };
+    hb::core::Vec3 bmax{
+        -std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity(),
+    };
+    for (const auto& obj : model.objects) {
+        model.total_vertex_count += obj.vertices.size();
+        model.total_triangle_count += obj.triangle_count;
+        for (const auto& v : obj.vertices) {
+            bmin.x = std::min(bmin.x, v.x);
+            bmin.y = std::min(bmin.y, v.y);
+            bmin.z = std::min(bmin.z, v.z);
+            bmax.x = std::max(bmax.x, v.x);
+            bmax.y = std::max(bmax.y, v.y);
+            bmax.z = std::max(bmax.z, v.z);
+        }
+    }
+    model.computed_bounds = {bmin, bmax};
+    model.file_bounds = model.computed_bounds;
+    return model;
+}
+
 }  // namespace hb::render

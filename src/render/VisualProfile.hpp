@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/MeshLoader.hpp"
 #include "core/MeshWorldLoader.hpp"
 #include "math/MathTypes.hpp"
 #include "physics/CollisionWorld.hpp"
@@ -162,5 +163,17 @@ struct BallShadowParams {
     bool is_shattered,
     const hb::physics::CollisionWorld& collision_world,
     const std::vector<hb::physics::DynamicColliderInstance>& dynamic_colliders);
+
+/**
+ * Builds a solid, watertight extruded 3D brushed-steel handsaw blade mesh for Race 10
+ * (TOOB RACE / Level8-Saw.MESHWORLD), replacing the legacy flat zero-thickness 2D O:SAW card
+ * that produced a solid black cutout box around saw.png.
+ *
+ * Dimensions match the Race 10 Handsaw hitbox (X in [-0.8, 3.8], Y in [-131.6, 65.6],
+ * Z in [-32.0, 31.0], 14 beveled 3D geometric teeth along the -Z cutting edge).
+ * When source_world is provided, authentic non-blade 3D geoms (e.g. O:HANDLE) are preserved.
+ */
+[[nodiscard]] hb::core::MeshModel build_race10_extruded_sawblade_model(
+    const hb::core::MeshWorld* source_world = nullptr);
 
 }  // namespace hb::render

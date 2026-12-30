@@ -572,9 +572,14 @@ bool SceneRenderer::upload_mesh_model(const hb::core::MeshModel& model,
         }
         GpuMeshSubObject sub;
         sub.material = obj.material;
-        sub.texture_id = (obj.material.has_texture && !obj.material.texture_filename.empty())
-                             ? textures_.get_or_load(obj.material.texture_filename)
-                             : textures_.white_texture();
+        if (obj.material.has_texture && !obj.material.texture_filename.empty()) {
+            const TextureEntry tex_entry = textures_.get_entry(obj.material.texture_filename);
+            sub.texture_id = tex_entry.id;
+            sub.is_alpha_test = tex_entry.has_transparent_pixels;
+        } else {
+            sub.texture_id = textures_.white_texture();
+            sub.is_alpha_test = false;
+        }
 
         gl_.GenVertexArrays(1, &sub.vao);
         gl_.BindVertexArray(sub.vao);
@@ -742,9 +747,14 @@ bool SceneRenderer::upload_meshworld_as_model(const hb::core::MeshWorld& world,
         GpuMeshSubObject sub;
         sub.material = geom.material;
         sub.is_decal = geom.flags.is_decal;
-        sub.texture_id = (geom.material.has_texture && !geom.material.texture_filename.empty())
-                             ? textures_.get_or_load(geom.material.texture_filename)
-                             : textures_.white_texture();
+        if (geom.material.has_texture && !geom.material.texture_filename.empty()) {
+            const TextureEntry tex_entry = textures_.get_entry(geom.material.texture_filename);
+            sub.texture_id = tex_entry.id;
+            sub.is_alpha_test = geom.flags.is_alpha_test || tex_entry.has_transparent_pixels;
+        } else {
+            sub.texture_id = textures_.white_texture();
+            sub.is_alpha_test = geom.flags.is_alpha_test;
+        }
 
         gl_.GenVertexArrays(1, &sub.vao);
         gl_.BindVertexArray(sub.vao);
@@ -857,7 +867,6 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
                   inst.wave_params[2], inst.wave_params[3]);
     gl_.Uniform1f(uniforms_.uAlphaMult, inst.alpha_multiplier);
     gl_.Uniform1f(uniforms_.uShadowSoftness, 0.0f);
-    gl_.Uniform1i(uniforms_.uAlphaTest, 0);
     gl_.Uniform1i(uniforms_.uShaderMode, shader_mode);
 
     for (const auto& sub : inst.model->sub_objects) {
@@ -888,13 +897,20 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
             gl_.Uniform4f(uniforms_.uSurfaceParams, 0.65f, 48.0f, 1.0f, 1.0f);
         } else {
             const float max_emi = std::max({m.emissive.r, m.emissive.g, m.emissive.b});
-            if (lighting_.enable_ball_spotlight && max_emi > 0.05f) {
-                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.0f, 24.0f, 0.0f, lighting_.neon_emissive_boost);
+            const float max_spec = std::max({m.specular.r, m.specular.g, m.specular.b});
+            const float emi_boost = (lighting_.enable_ball_spotlight && max_emi > 0.05f)
+                                        ? lighting_.neon_emissive_boost
+                                        : 1.0f;
+            if (!m.has_texture && max_spec >= 0.75f && m.power >= 32.0f) {
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.55f, m.power, 0.0f, emi_boost);
             } else {
-                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.0f, 24.0f, 0.0f, 1.0f);
+                gl_.Uniform4f(uniforms_.uSurfaceParams, 0.0f, 24.0f, 0.0f, emi_boost);
             }
         }
         gl_.Uniform1i(uniforms_.uHasTexture, m.has_texture ? 1 : 0);
+        const bool opaque_pass = !inst.translucent_glass && inst.alpha_multiplier >= 0.99f && !sub.is_decal;
+        const int alpha_test_mode = sub.is_alpha_test ? (opaque_pass ? 2 : 1) : 0;
+        gl_.Uniform1i(uniforms_.uAlphaTest, alpha_test_mode);
 
         gl_.ActiveTexture(GL_TEXTURE0);
         gl_.BindTexture(GL_TEXTURE_2D, tex_id);
