@@ -100,6 +100,9 @@ struct BallState {
     static constexpr float kWallRestitution = 0.38f;     // calibrated wall bounce elasticity (unconfirmed in RE)
     static constexpr float kFloorRestitution = 0.20f;    // calibrated floor bounce elasticity (unconfirmed in RE)
     static constexpr float kMeshBaseRadius = 27.0f;      // Sphere.MESH scale denominator (0x4CF39C)
+    static constexpr float kHeadingDeadzoneSpeed = 0.06f; // low-speed heading deadzone (units/tick) to prevent jitter
+    static constexpr float kYawDampRateInput = 24.0f;     // exponential heading turn rate while steering (1/s)
+    static constexpr float kYawDampRateCoast = 12.0f;     // exponential heading turn rate while coasting (1/s)
     static constexpr hb::math::Vec3 kHamsterLocalForward{0.0f, 0.0f, -1.0f};  // Hamster-*.MESH nose faces -Z
     static constexpr int kMaxSlideIterations = 3;        // CollisionMesh+0xC60
 
@@ -183,6 +186,7 @@ struct BallState {
     bool is_stunned = false;            // Ball+0x2F9 (respawn stun)
     bool show_stars = false;            // Ball+0x2F8 (8 converging stars)
     float alpha = 1.0f;                 // Ball+0x2FC (0.0 -> 1.0 fade-in)
+    float prev_alpha = 1.0f;
     int32_t stun_timer = 0;             // Ball+0x300 (150 -> 0)
 
     int32_t dizzy_total_count = 0;
@@ -190,19 +194,25 @@ struct BallState {
 
     // Camera smooth display target (Ball+0x758..0x769)
     hb::math::Vec3 display_pos{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 prev_display_pos{0.0f, 0.0f, 0.0f};
     float cam_follow_factor = 1.0f;     // Ball+0x764
     bool cam_snap_flag = false;         // Ball+0x769
 
     // Visual transforms for Sphere.MESH & Hamster-*.MESH (SPEC_M2.md §5)
     hb::math::Quat sphere_rotation = hb::math::Quat::identity();
     hb::math::Quat prev_sphere_rotation = hb::math::Quat::identity();
+    float visual_scale = kNormalRadius / kMeshBaseRadius;
+    float prev_visual_scale = kNormalRadius / kMeshBaseRadius;
+    hb::math::Vec3 visual_up{0.0f, 1.0f, 0.0f};
+    hb::math::Vec3 prev_visual_up{0.0f, 1.0f, 0.0f};
     float hamster_yaw = 0.0f;           // smoothed facing angle (radians)
     float prev_hamster_yaw = 0.0f;
     float hamster_target_yaw = 0.0f;    // Ball+0x198
     bool hamster_yaw_forced = false;    // Ball+0x19C (faster turn when input active)
     float hamster_anim_phase = 0.0f;    // Ball+0x150 ([0, 4) cycle)
+    float hamster_stride_phase = 0.0f;  // continuous monotonic cumulative stride phase
     HamsterAnimFrame hamster_frame = HamsterAnimFrame::Waiting;
-    float hamster_pitch = 0.0f;         // centrifuge / run lean / airborne pitch (radians)
+    float hamster_pitch = 0.0f;         // run lean / accel pitch / airborne pitch (radians)
     float prev_hamster_pitch = 0.0f;
     float hamster_bank = 0.0f;          // turn banking & dizzy sway roll (radians)
     float prev_hamster_bank = 0.0f;
@@ -210,7 +220,11 @@ struct BallState {
     float prev_hamster_bob = 0.0f;
     float hamster_idle_time = 0.0f;     // continuous clock for idle breathing & dizzy wobble
     float hamster_spin_speed = 0.0f;
-    float landing_squash = 0.0f;        // subtle visual landing squash/settle (0 = neutral)
+    float hamster_run_blend = 0.0f;     // [0..1] smooth crossfade: idle -> running
+    float hamster_air_blend = 0.0f;     // [0..1] smooth crossfade: grounded -> airborne
+    float hamster_dizzy_blend = 0.0f;   // [0..1] smooth crossfade: normal -> dizzy/slow
+    float prev_horiz_speed = 0.0f;      // previous horizontal speed for smooth accel lean
+    float landing_squash = 0.0f;        // subtle visual landing/bounce recoil spring (0 = neutral)
     float prev_landing_squash = 0.0f;
     float landing_squash_vel = 0.0f;
 
@@ -219,7 +233,9 @@ struct BallState {
     int32_t shatter_fx_ticks = 0;       // 100 ticks = 1.0s shatter halves FX
     hb::math::Vec3 shatter_origin{0.0f, 0.0f, 0.0f};
     float dizzy_halo_angle = 0.0f;
+    float prev_dizzy_halo_angle = 0.0f;
     float victory_anim_time = 0.0f;
+    float prev_victory_anim_time = 0.0f;
     int32_t star_orbit_ticks = 0;       // active countdown for orbiting star halo
     int32_t star_orbit_duration = 0;    // total duration of current star cycle (for scale-in ramp)
     float star_orbit_angle = 0.0f;      // continuous orbit angle around up_dir()
@@ -254,18 +270,56 @@ struct BallState {
     [[nodiscard]] hb::math::Mat4 dizzy_halo_model_matrix(float interp_alpha = 1.0f) const;
 
     /** Computes world transform matrix for SphereBreak1.MESH (half=0) or SphereBreak2.MESH (half=1). */
-    [[nodiscard]] hb::math::Mat4 shatter_half_model_matrix(int half_index) const;
+    [[nodiscard]] hb::math::Mat4 shatter_half_model_matrix(int half_index, float interp_alpha = 1.0f) const;
 
     /** Normalized fade-out alpha [0..1] for shatter halves FX. */
-    [[nodiscard]] float shatter_fx_alpha() const noexcept;
+    [[nodiscard]] float shatter_fx_alpha(float interp_alpha = 1.0f) const noexcept;
 
     /** Computes world-space horizontal forward heading of the hamster mesh (excludes tumble pitch). */
     [[nodiscard]] hb::math::Vec3 hamster_forward_world(float interp_alpha = 1.0f) const;
 
     /** Computes interpolated center position between prev_position and position. */
     [[nodiscard]] hb::math::Vec3 interpolated_position(float interp_alpha) const {
-        return hb::math::Vec3::lerp(prev_position, position, interp_alpha);
+        const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+        return hb::math::Vec3::lerp(prev_position, position, t);
     }
+
+    /** Computes interpolated camera display target between prev_display_pos and display_pos. */
+    [[nodiscard]] hb::math::Vec3 interpolated_display_pos(float interp_alpha) const {
+        const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+        return hb::math::Vec3::lerp(prev_display_pos, display_pos, t);
+    }
+
+    /** Computes shortest-path slerp of 3D ball rolling quaternion. */
+    [[nodiscard]] hb::math::Quat interpolated_sphere_rotation(float interp_alpha) const {
+        return hb::math::Quat::slerp(prev_sphere_rotation, sphere_rotation, interp_alpha);
+    }
+
+    /** Computes interpolated visual mesh scale (smooth shrink/grow in Race 9 pipes). */
+    [[nodiscard]] float interpolated_scale(float interp_alpha) const {
+        if (tick_count == 0 && std::abs(visual_scale - prev_visual_scale) < 1e-6f) {
+            return mesh_scale();
+        }
+        const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+        return prev_visual_scale + (visual_scale - prev_visual_scale) * t;
+    }
+
+    /** Computes interpolated visual ball radius matching interpolated_scale(). */
+    [[nodiscard]] float interpolated_radius(float interp_alpha) const {
+        return interpolated_scale(interp_alpha) * kMeshBaseRadius;
+    }
+
+    /** Computes interpolated respawn fade-in alpha in [0..1]. */
+    [[nodiscard]] float interpolated_alpha(float interp_alpha) const {
+        const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+        return std::clamp(prev_alpha + (alpha - prev_alpha) * t, 0.0f, 1.0f);
+    }
+
+    /** Computes shortest-path slerp of active gravity up-vector (smooth Race 9 gravity transitions). */
+    [[nodiscard]] hb::math::Vec3 interpolated_up_dir(float interp_alpha) const;
+
+    /** Synchronizes all prev_* render states to current states (eliminates teleport/respawn smearing). */
+    void sync_render_prev_to_curr(bool snap_visual_smoothers = false) noexcept;
 };
 
 /**

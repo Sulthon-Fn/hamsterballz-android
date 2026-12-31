@@ -34,6 +34,29 @@ hb::math::Quat quat_align_y_to_up(const hb::math::Vec3& up) {
     return hb::math::Quat::from_axis_angle(axis, std::acos(d));
 }
 
+hb::math::Vec3 slerp_unit_vec(const hb::math::Vec3& a_in, const hb::math::Vec3& b_in, float t_in) {
+    const float t = std::clamp(t_in, 0.0f, 1.0f);
+    const hb::math::Vec3 a = a_in.normalized({0.0f, 1.0f, 0.0f});
+    const hb::math::Vec3 b = b_in.normalized({0.0f, 1.0f, 0.0f});
+    const float d = std::clamp(a.dot(b), -1.0f, 1.0f);
+    if (d > 0.9999f) {
+        return hb::math::Vec3::lerp(a, b, t).normalized(b);
+    }
+    if (d < -0.9999f) {
+        const hb::math::Vec3 ortho_ref = (std::abs(a.x) < 0.8f)
+            ? hb::math::Vec3{1.0f, 0.0f, 0.0f}
+            : hb::math::Vec3{0.0f, 0.0f, 1.0f};
+        const hb::math::Vec3 axis = a.cross(ortho_ref).normalized({1.0f, 0.0f, 0.0f});
+        return hb::math::Quat::from_axis_angle(axis, hb::math::kPi * t).rotate(a).normalized(b);
+    }
+    const float theta = std::acos(d);
+    const float sin_theta = std::sin(theta);
+    const float inv_sin = 1.0f / std::max(sin_theta, 1e-6f);
+    const float wa = std::sin((1.0f - t) * theta) * inv_sin;
+    const float wb = std::sin(t * theta) * inv_sin;
+    return (a * wa + b * wb).normalized(b);
+}
+
 hb::math::Vec3 up_for_gravity_plane(GravityPlane plane) {
     switch (plane) {
         case GravityPlane::StandardY:
@@ -69,14 +92,36 @@ hb::math::Vec3 BallState::gravity_dir() const {
     return {0.0f, -1.0f, 0.0f};
 }
 
-hb::math::Quat quat_nlerp_shortest(const hb::math::Quat& a, const hb::math::Quat& b, float t) {
-    const float dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
-    const float sign = (dot < 0.0f) ? -1.0f : 1.0f;
-    const float w = a.w + (b.w * sign - a.w) * t;
-    const float x = a.x + (b.x * sign - a.x) * t;
-    const float y = a.y + (b.y * sign - a.y) * t;
-    const float z = a.z + (b.z * sign - a.z) * t;
-    return hb::math::Quat{w, x, y, z}.normalized();
+hb::math::Vec3 BallState::interpolated_up_dir(float interp_alpha) const {
+    if (tick_count == 0 && (visual_up - prev_visual_up).length_sq() < 1e-8f) {
+        return up_dir();
+    }
+    return slerp_unit_vec(prev_visual_up, visual_up, interp_alpha);
+}
+
+void BallState::sync_render_prev_to_curr(bool snap_visual_smoothers) noexcept {
+    prev_position = position;
+    prev_display_pos = display_pos;
+    prev_sphere_rotation = sphere_rotation;
+    prev_alpha = alpha;
+    prev_hamster_yaw = hamster_yaw;
+    prev_hamster_pitch = hamster_pitch;
+    prev_hamster_bank = hamster_bank;
+    prev_hamster_bob = hamster_bob;
+    prev_landing_squash = landing_squash;
+    prev_dizzy_halo_angle = dizzy_halo_angle;
+    prev_victory_anim_time = victory_anim_time;
+    prev_star_orbit_angle = star_orbit_angle;
+    prev_star_orbit_time = star_orbit_time;
+    if (snap_visual_smoothers) {
+        visual_scale = mesh_scale();
+        prev_visual_scale = visual_scale;
+        visual_up = up_dir();
+        prev_visual_up = visual_up;
+    } else {
+        prev_visual_scale = visual_scale;
+        prev_visual_up = visual_up;
+    }
 }
 
 hb::math::Mat4 make_squash_matrix(const hb::math::Vec3& up, float squash) {
@@ -96,31 +141,37 @@ hb::math::Mat4 make_squash_matrix(const hb::math::Vec3& up, float squash) {
 hb::math::Mat4 BallState::sphere_model_matrix(float interp_alpha) const {
     const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
     const hb::math::Vec3 pos = interpolated_position(t);
-    const hb::math::Quat rot = quat_nlerp_shortest(prev_sphere_rotation, sphere_rotation, t);
+    const hb::math::Quat rot = interpolated_sphere_rotation(t);
     const float sq = prev_landing_squash + (landing_squash - prev_landing_squash) * t;
-    const hb::math::Vec3 up = up_dir();
-    const hb::math::Vec3 shift = up * (-sq * radius * 0.45f);
+    const hb::math::Vec3 up = interpolated_up_dir(t);
+    const float sc = interpolated_scale(t);
+    const float vis_r = sc * kMeshBaseRadius;
+    const hb::math::Vec3 shift = up * (-sq * vis_r * 0.45f);
     return hb::math::Mat4::translate(pos + shift) *
            make_squash_matrix(up, sq) *
            hb::math::Mat4::from_quat(rot) *
-           hb::math::Mat4::scale(mesh_scale());
+           hb::math::Mat4::scale(sc);
 }
 
 hb::math::Mat4 BallState::glare_model_matrix(float interp_alpha) const {
     const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
     const hb::math::Vec3 pos = interpolated_position(t);
     const float sq = prev_landing_squash + (landing_squash - prev_landing_squash) * t;
-    const hb::math::Vec3 up = up_dir();
-    const hb::math::Vec3 shift = up * (-sq * radius * 0.45f);
+    const hb::math::Vec3 up = interpolated_up_dir(t);
+    const float sc = interpolated_scale(t);
+    const float vis_r = sc * kMeshBaseRadius;
+    const hb::math::Vec3 shift = up * (-sq * vis_r * 0.45f);
     return hb::math::Mat4::translate(pos + shift) *
            make_squash_matrix(up, sq) *
            hb::math::Mat4::from_quat(quat_align_y_to_up(up)) *
-           hb::math::Mat4::scale(mesh_scale());
+           hb::math::Mat4::scale(sc);
 }
 
 hb::math::Mat4 BallState::hamster_model_matrix(float interp_alpha) const {
     const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
-    const hb::math::Vec3 up = up_dir();
+    const hb::math::Vec3 up = interpolated_up_dir(t);
+    const float sc = interpolated_scale(t);
+    const float vis_r = sc * kMeshBaseRadius;
     hb::math::Vec3 pos = interpolated_position(t);
     float yaw = wrap_angle_pi(prev_hamster_yaw + wrap_angle_pi(hamster_yaw - prev_hamster_yaw) * t);
     const float pitch = prev_hamster_pitch + (hamster_pitch - prev_hamster_pitch) * t;
@@ -128,10 +179,11 @@ hb::math::Mat4 BallState::hamster_model_matrix(float interp_alpha) const {
     const float bob = prev_hamster_bob + (hamster_bob - prev_hamster_bob) * t;
     const float sq = prev_landing_squash + (landing_squash - prev_landing_squash) * t;
     if (goal_reached) {
-        pos += up * (std::abs(std::sin(victory_anim_time * 7.0f)) * 5.0f * mesh_scale());
-        yaw = wrap_angle_pi(yaw + victory_anim_time * 2.5f);
+        const float vtime = prev_victory_anim_time + (victory_anim_time - prev_victory_anim_time) * t;
+        pos += up * (std::abs(std::sin(vtime * 7.0f)) * 5.0f * sc);
+        yaw = wrap_angle_pi(yaw + vtime * 2.5f);
     } else {
-        pos += up * ((bob * mesh_scale()) - sq * radius * 0.45f);
+        pos += up * ((bob * sc) - sq * vis_r * 0.45f);
     }
     const hb::math::Mat4 align_up = hb::math::Mat4::from_quat(quat_align_y_to_up(up));
     return hb::math::Mat4::translate(pos) *
@@ -139,22 +191,29 @@ hb::math::Mat4 BallState::hamster_model_matrix(float interp_alpha) const {
            hb::math::Mat4::rotate_y(yaw) *
            hb::math::Mat4::rotate_z(bank) *
            hb::math::Mat4::rotate_x(pitch) *
-           hb::math::Mat4::scale(mesh_scale());
+           hb::math::Mat4::scale(sc);
 }
 
 hb::math::Mat4 BallState::dizzy_halo_model_matrix(float interp_alpha) const {
-    const hb::math::Vec3 up = up_dir();
-    const hb::math::Vec3 pos = interpolated_position(interp_alpha) + up * (radius * 1.18f);
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    const hb::math::Vec3 up = interpolated_up_dir(t);
+    const float sc = interpolated_scale(t);
+    const float vis_r = sc * kMeshBaseRadius;
+    const hb::math::Vec3 pos = interpolated_position(t) + up * (vis_r * 1.18f);
+    const float halo_ang = wrap_angle_pi(
+        prev_dizzy_halo_angle + wrap_angle_pi(dizzy_halo_angle - prev_dizzy_halo_angle) * t);
     const hb::math::Mat4 align_up = hb::math::Mat4::from_quat(quat_align_y_to_up(up));
     return hb::math::Mat4::translate(pos) *
            align_up *
-           hb::math::Mat4::rotate_y(dizzy_halo_angle) *
-           hb::math::Mat4::scale(mesh_scale() * 0.65f);
+           hb::math::Mat4::rotate_y(halo_ang) *
+           hb::math::Mat4::scale(sc * 0.65f);
 }
 
-hb::math::Mat4 BallState::shatter_half_model_matrix(int half_index) const {
+hb::math::Mat4 BallState::shatter_half_model_matrix(int half_index, float interp_alpha) const {
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
     const float span = static_cast<float>(kShatterHoldTicks);
-    const float progress = std::clamp(1.0f - static_cast<float>(shatter_fx_ticks) / span, 0.0f, 1.0f);
+    const float ticks_f = std::max(0.0f, static_cast<float>(shatter_fx_ticks) + (1.0f - t));
+    const float progress = std::clamp(1.0f - ticks_f / span, 0.0f, 1.0f);
     const float spread = std::min(1.0f, progress * 1.6f);
     const hb::math::Vec3 offset = (half_index == 0)
         ? hb::math::Vec3{24.0f, 30.0f, 14.0f} * spread
@@ -162,12 +221,13 @@ hb::math::Mat4 BallState::shatter_half_model_matrix(int half_index) const {
     const float rot_z = (half_index == 0 ? 1.0f : -1.0f) * spread * 1.8f;
     return hb::math::Mat4::translate(shatter_origin + offset) *
            hb::math::Mat4::rotate_z(rot_z) *
-           hb::math::Mat4::scale(mesh_scale());
+           hb::math::Mat4::scale(interpolated_scale(t));
 }
 
-float BallState::shatter_fx_alpha() const noexcept {
-    return std::clamp(
-        static_cast<float>(shatter_fx_ticks) / static_cast<float>(kShatterHoldTicks), 0.0f, 1.0f);
+float BallState::shatter_fx_alpha(float interp_alpha) const noexcept {
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    const float ticks_f = std::max(0.0f, static_cast<float>(shatter_fx_ticks) + (1.0f - t));
+    return std::clamp(ticks_f / static_cast<float>(kShatterHoldTicks), 0.0f, 1.0f);
 }
 
 std::vector<OrbitingStarPose> BallState::compute_orbiting_stars(float interp_alpha) const {
@@ -193,16 +253,18 @@ std::vector<OrbitingStarPose> BallState::compute_orbiting_stars(float interp_alp
 
     const float env = std::clamp(ease_in * ease_out, 0.0f, 1.0f);
 
-    const hb::math::Vec3 up = up_dir();
+    const hb::math::Vec3 up = interpolated_up_dir(t);
     const hb::math::Quat q_up = quat_align_y_to_up(up);
     const hb::math::Vec3 right = q_up.rotate({1.0f, 0.0f, 0.0f}).normalized({1.0f, 0.0f, 0.0f});
     const hb::math::Vec3 fwd = q_up.rotate({0.0f, 0.0f, 1.0f}).normalized({0.0f, 0.0f, 1.0f});
 
     const hb::math::Vec3 center = interpolated_position(t);
-    const float orbit_radius = radius * 1.18f * (0.65f + 0.35f * ease_in);
-    const float base_height = radius * 1.12f;
-    const float bob_amp = radius * 0.12f;
-    const float star_scale = mesh_scale() * env;
+    const float sc = interpolated_scale(t);
+    const float vis_r = sc * kMeshBaseRadius;
+    const float orbit_radius = vis_r * 1.18f * (0.65f + 0.35f * ease_in);
+    const float base_height = vis_r * 1.12f;
+    const float bob_amp = vis_r * 0.12f;
+    const float star_scale = sc * env;
 
     std::vector<OrbitingStarPose> out;
     out.reserve(static_cast<size_t>(kOrbitStarCount));
@@ -223,10 +285,12 @@ std::vector<OrbitingStarPose> BallState::compute_orbiting_stars(float interp_alp
     return out;
 }
 
-hb::math::Vec3 BallState::hamster_forward_world(float /*interp_alpha*/) const {
+hb::math::Vec3 BallState::hamster_forward_world(float interp_alpha) const {
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    const float yaw = wrap_angle_pi(prev_hamster_yaw + wrap_angle_pi(hamster_yaw - prev_hamster_yaw) * t);
     const hb::math::Mat4 rot =
-        hb::math::Mat4::from_quat(quat_align_y_to_up(up_dir())) *
-        hb::math::Mat4::rotate_y(hamster_yaw);
+        hb::math::Mat4::from_quat(quat_align_y_to_up(interpolated_up_dir(t))) *
+        hb::math::Mat4::rotate_y(yaw);
     return rot.transform_point(kHamsterLocalForward).normalized();
 }
 
@@ -246,8 +310,10 @@ void BallPhysics::reset(BallState& ball, const hb::math::Vec3& spawn_pos) {
     ball.air_peak_height = spawn_pos.dot(ball.up_dir());
     ball.has_air_peak = true;
     ball.display_pos = spawn_pos;
+    ball.prev_display_pos = spawn_pos;
     ball.cam_follow_factor = 1.0f;
     ball.cam_snap_flag = true;
+    ball.sync_render_prev_to_curr(true);
 }
 
 void BallPhysics::apply_force_v2(BallState& ball,
@@ -361,7 +427,9 @@ void BallPhysics::trigger_shatter(BallState& ball,
     ball.shatter_fx_ticks = BallState::kShatterHoldTicks;
     ball.shatter_origin = ball.position;
     ball.display_pos = ball.position;
+    ball.prev_display_pos = ball.position;
     ball.cam_follow_factor = 0.0f;
+    ball.sync_render_prev_to_curr(false);
     ++ball.broken_total_count;
 
     if (out_events != nullptr) {
@@ -465,18 +533,17 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.gravity_magnitude = BallState::kGravityStateAirMax;
     ball.sweat_flag = false;
     ball.hamster_anim_phase = 0.0f;
+    ball.hamster_stride_phase = 0.0f;
     ball.hamster_frame = HamsterAnimFrame::Waiting;
     ball.hamster_spin_speed = 0.0f;
     ball.hamster_pitch = 0.0f;
-    ball.prev_hamster_pitch = 0.0f;
     ball.hamster_bank = 0.0f;
-    ball.prev_hamster_bank = 0.0f;
     ball.hamster_bob = 0.0f;
-    ball.prev_hamster_bob = 0.0f;
-    ball.prev_hamster_yaw = ball.hamster_yaw;
-    ball.prev_sphere_rotation = ball.sphere_rotation;
+    ball.hamster_run_blend = 0.0f;
+    ball.hamster_air_blend = 0.0f;
+    ball.hamster_dizzy_blend = 0.0f;
+    ball.prev_horiz_speed = 0.0f;
     ball.landing_squash = 0.0f;
-    ball.prev_landing_squash = 0.0f;
     ball.landing_squash_vel = 0.0f;
     ball.ground_normal = ball.up_dir();
     ball.tarpit_timer = 0;
@@ -499,14 +566,13 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.star_orbit_ticks = BallState::kRespawnStarsTotalTicks;
     ball.star_orbit_duration = BallState::kRespawnStarsTotalTicks;
     ball.star_orbit_angle = 0.0f;
-    ball.prev_star_orbit_angle = 0.0f;
     ball.star_orbit_time = 0.0f;
-    ball.prev_star_orbit_time = 0.0f;
 
-    // Snap camera immediately on respawn
+    // Snap camera & all prev_* render states immediately on respawn (zero teleport smear)
     ball.display_pos = *spot;
     ball.cam_follow_factor = 1.0f;
     ball.cam_snap_flag = true;
+    ball.sync_render_prev_to_curr(true);
 
     if (out_events != nullptr) {
         out_events->push_back(PhysicsEvent{
@@ -699,7 +765,8 @@ void BallPhysics::process_triggers(BallState& ball,
                 ball.launch_cooldown = 80;
                 if (const auto lp = world.find_ref_point("LAUNCHPOINT")) {
                     ball.position = *lp + hb::math::Vec3{0.0f, 6.0f, 0.0f};
-                    ball.prev_position = ball.position;
+                    ball.display_pos = ball.position;
+                    ball.sync_render_prev_to_curr(false);
                     ball.air_peak_height = ball.position.dot(ball.up_dir());
                     ball.has_air_peak = true;
                     ball.fall_distance = 0.0f;
@@ -769,7 +836,8 @@ void BallPhysics::process_triggers(BallState& ball,
                     shrink(ball);
                     if (const auto sc = world.find_ref_point("SHRINKCENTER")) {
                         ball.position = *sc;
-                        ball.prev_position = *sc;
+                        ball.display_pos = *sc;
+                        ball.sync_render_prev_to_curr(false);
                         ball.air_peak_height = ball.position.dot(ball.up_dir());
                         ball.has_air_peak = true;
                         ball.fall_distance = 0.0f;
@@ -810,6 +878,7 @@ void BallPhysics::process_triggers(BallState& ball,
                         ball.position += depen.normal * (depen.penetration + 0.25f);
                     }
                     ball.prev_position = ball.position;
+                    ball.prev_display_pos = ball.display_pos;
                     ball.air_peak_height = ball.position.dot(up);
                     ball.has_air_peak = true;
                     ball.fall_distance = 0.0f;
@@ -833,7 +902,8 @@ void BallPhysics::process_triggers(BallState& ball,
                     (ov.kind == TriggerKind::JumpFirst) ? "JUMPPIPE1" : "JUMPPIPE2";
                 if (const auto pt = world.find_ref_point(target)) {
                     ball.position = *pt;
-                    ball.prev_position = *pt;
+                    ball.display_pos = *pt;
+                    ball.sync_render_prev_to_curr(false);
                     ball.air_peak_height = ball.position.dot(ball.up_dir());
                     ball.has_air_peak = true;
                     ball.fall_distance = 0.0f;
@@ -850,7 +920,8 @@ void BallPhysics::process_triggers(BallState& ball,
                     ((ball.tick_count & 1U) == 0U) ? "PIPERANDOM1" : "PIPERANDOM2";
                 if (const auto pt = world.find_ref_point(target)) {
                     ball.position = *pt;
-                    ball.prev_position = *pt;
+                    ball.display_pos = *pt;
+                    ball.sync_render_prev_to_curr(false);
                     ball.air_peak_height = ball.position.dot(ball.up_dir());
                     ball.has_air_peak = true;
                     ball.fall_distance = 0.0f;
@@ -884,7 +955,8 @@ void BallPhysics::process_triggers(BallState& ball,
                     }
                     const hb::math::Vec3 up_vec = ball.up_dir();
                     ball.position = *exit_pos + up_vec * (ball.radius + 0.5f);
-                    ball.prev_position = ball.position;
+                    ball.display_pos = ball.position;
+                    ball.sync_render_prev_to_curr(false);
                     ball.air_peak_height = ball.position.dot(up_vec);
                     ball.has_air_peak = true;
                     ball.velocity = exit_dir * 4.5f;
@@ -923,11 +995,18 @@ void BallPhysics::process_triggers(BallState& ball,
 }
 
 void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3& displacement) {
+    constexpr float dt = BallState::kFixedDt;
     const hb::math::Vec3 up = ball.up_dir();
     const hb::math::Vec3 roll_normal =
         (ball.on_ground && ball.ground_normal.length_sq() > 0.5f)
             ? ball.ground_normal.normalized()
             : up;
+
+    // 0. Smooth visual scale (Race 9 shrink/grow) & smoothed gravity up-vector (Race 9 gravity shifts).
+    const float scale_alpha = 1.0f - std::exp(-14.0f * dt);
+    ball.visual_scale += (ball.mesh_scale() - ball.visual_scale) * scale_alpha;
+    const float up_alpha = 1.0f - std::exp(-12.0f * dt);
+    ball.visual_up = slerp_unit_vec(ball.visual_up, up, up_alpha);
 
     // 1. True 3D quaternion rolling aligned to active surface normal / gravity plane.
     const hb::math::Vec3 dp_tan = displacement - roll_normal * displacement.dot(roll_normal);
@@ -941,104 +1020,105 @@ void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3
         }
     }
 
-    // 2. Hamster animation frame selection, speed-scaled stride, & idle breathing.
-    ball.hamster_idle_time += BallState::kFixedDt;
+    // 2. Continuous monotonic stride phase, smooth crossfade weights, & hamster animation frame selection.
+    ball.hamster_idle_time += dt;
     if (ball.impact_count > 0 || ball.show_stars) {
         ball.dizzy_halo_angle = wrap_angle_pi(ball.dizzy_halo_angle + 0.14f);
     }
     if (ball.orbit_stars_active()) {
         ball.star_orbit_angle += 0.068f;  // ~6.8 rad/s (~1.08 rev/s) @ 100 Hz
-        ball.star_orbit_time += BallState::kFixedDt;
+        ball.star_orbit_time += dt;
     }
 
     const hb::math::Vec3 dp_horiz = displacement - up * displacement.dot(up);
     const float horiz_dist = dp_horiz.length();
-    const float speed_inc = horiz_dist * 0.24f;  // continuous speed-scaled stride rate
     constexpr float kIdleSpeedDist = 0.06f;
     const bool dizzy_slow_active = (ball.slow_timer > 0);
-    float target_bob = 0.0f;
+
+    // Framerate-independent damped state blend weights (zero stiff jumps over small bumps/gaps).
+    const float target_run_blend = std::clamp((horiz_dist - 0.04f) / 0.35f, 0.0f, 1.0f);
+    const float target_air_blend =
+        (!ball.on_ground && !ball.in_tube && !ball.goal_reached && ball.airborne_ticks >= 3) ? 1.0f : 0.0f;
+    const float target_dizzy_blend =
+        (ball.impact_count > 0) ? 1.0f : (dizzy_slow_active ? 0.55f : 0.0f);
+
+    ball.hamster_run_blend += (target_run_blend - ball.hamster_run_blend) * (1.0f - std::exp(-12.0f * dt));
+    const float air_rate = (target_air_blend > ball.hamster_air_blend) ? 10.0f : 18.0f;
+    ball.hamster_air_blend += (target_air_blend - ball.hamster_air_blend) * (1.0f - std::exp(-air_rate * dt));
+    ball.hamster_dizzy_blend += (target_dizzy_blend - ball.hamster_dizzy_blend) * (1.0f - std::exp(-14.0f * dt));
 
     if (ball.goal_reached) {
         ball.hamster_frame = HamsterAnimFrame::Victory;
-        ball.victory_anim_time += BallState::kFixedDt;
+        ball.victory_anim_time += dt;
     } else if (ball.impact_count > 0) {
         ball.hamster_frame = HamsterAnimFrame::Dizzy;
-        target_bob = std::sin(ball.hamster_idle_time * 10.0f) * 0.6f;
     } else if (horiz_dist < kIdleSpeedDist && ball.on_ground) {
         ball.hamster_frame = HamsterAnimFrame::Waiting;
-        // Subtle idle breathing bob so hamster never looks frozen while stopped.
-        target_bob = std::sin(ball.hamster_idle_time * 3.4f) * 0.55f;
     } else {
-        const float clamped_inc = std::clamp(speed_inc, 0.02f, 0.34f);
-        ball.hamster_anim_phase += clamped_inc;
-        while (ball.hamster_anim_phase >= 4.0f) {
-            ball.hamster_anim_phase -= 4.0f;
+        // Strictly monotonic stride integration: stride_phase += speed_rate * dt (never jumps backward).
+        const float speed_rate = std::clamp(horiz_dist * 24.0f, 2.0f, 34.0f);
+        ball.hamster_stride_phase += speed_rate * dt;
+        ball.hamster_anim_phase = std::fmod(ball.hamster_stride_phase, 4.0f);
+        if (ball.hamster_anim_phase < 0.0f) {
+            ball.hamster_anim_phase += 4.0f;
         }
         const int idx = static_cast<int>(ball.hamster_anim_phase) % 4;
         // 0->Trot1, 1->Trot2, 2->Trot3, 3->StrideNeutral (Hamster.MESH)
         ball.hamster_frame = static_cast<HamsterAnimFrame>(1 + idx);
-        if (ball.on_ground) {
-            target_bob = std::abs(std::sin(ball.hamster_anim_phase * hb::math::kPi * 0.5f)) *
-                         std::clamp(horiz_dist * 0.55f, 0.0f, 2.2f);
-        }
     }
-    ball.hamster_bob += (target_bob - ball.hamster_bob) * 0.25f;
 
-    // 3. Smooth exponential hamster facing yaw + banking lean into turns.
-    if (horiz_dist > 0.03f && !ball.hamster_yaw_forced) {
+    // Blended vertical bob: smooth crossfade across Idle breathing -> Run stride -> Airborne -> Dizzy.
+    const float idle_bob = std::sin(ball.hamster_idle_time * 3.4f) * 0.55f;
+    const float run_bob = std::abs(std::sin(ball.hamster_stride_phase * hb::math::kPi * 0.5f)) *
+                          std::clamp(horiz_dist * 0.52f, 0.0f, 2.0f);
+    const float dizzy_bob = std::sin(ball.hamster_idle_time * 10.0f) * 0.55f;
+    const float ground_bob = idle_bob + (run_bob - idle_bob) * ball.hamster_run_blend;
+    const float active_bob = ground_bob * (1.0f - ball.hamster_air_blend);
+    const float target_bob = active_bob + (dizzy_bob - active_bob) * (ball.hamster_dizzy_blend * 0.85f);
+    ball.hamster_bob += (target_bob - ball.hamster_bob) * (1.0f - std::exp(-18.0f * dt));
+
+    // 3. Framerate-independent exponential heading damping + low-speed deadzone (anti-snap, anti-jitter).
+    if (horiz_dist > BallState::kHeadingDeadzoneSpeed && !ball.hamster_yaw_forced) {
         ball.hamster_target_yaw = compute_facing_yaw(ball.gravity_plane, dp_horiz);
     }
-    const float diff = wrap_angle_pi(ball.hamster_target_yaw - ball.hamster_yaw);
-    const float yaw_alpha = ball.hamster_yaw_forced ? 0.24f : 0.14f;
-    const float yaw_step = std::clamp(diff * yaw_alpha,
-                                      ball.hamster_yaw_forced ? -0.30f : -0.16f,
-                                      ball.hamster_yaw_forced ? 0.30f : 0.16f);
+    const float yaw_diff = wrap_angle_pi(ball.hamster_target_yaw - ball.hamster_yaw);
+    const float turn_rate = ball.hamster_yaw_forced
+                                ? BallState::kYawDampRateInput
+                                : BallState::kYawDampRateCoast;
+    const float yaw_alpha = 1.0f - std::exp(-turn_rate * dt);
+    const float max_yaw_step = ball.hamster_yaw_forced ? 0.26f : 0.16f;
+    const float yaw_step = std::clamp(yaw_diff * yaw_alpha, -max_yaw_step, max_yaw_step);
     ball.hamster_yaw = wrap_angle_pi(ball.hamster_yaw + yaw_step);
     ball.hamster_yaw_forced = false;
 
-    float target_bank = std::clamp(yaw_step * 2.2f, -0.32f, 0.32f) *
-                        std::clamp(horiz_dist * 0.35f, 0.0f, 1.0f);
-    if (dizzy_slow_active || ball.impact_count > 0) {
-        const float wobble_amp = (ball.impact_count > 0) ? 0.24f : 0.14f;
-        target_bank += std::sin(ball.hamster_idle_time * 16.0f) * wobble_amp;
-    } else if (!ball.on_ground && !ball.in_tube) {
-        target_bank += std::sin(ball.hamster_idle_time * 7.5f) * 0.08f;
-    }
-    ball.hamster_bank += (target_bank - ball.hamster_bank) * 0.18f;
+    // 4. Organic banking lean & blended forward pitch (accel lean + run lean + airborne balance + dizzy sway).
+    const float turn_bank = std::clamp(yaw_step * 2.1f, -0.30f, 0.30f) *
+                            std::clamp(horiz_dist * 0.35f, 0.0f, 1.0f) *
+                            (1.0f - ball.hamster_air_blend * 0.55f);
+    const float air_bank = std::sin(ball.hamster_idle_time * 7.2f) * 0.075f * ball.hamster_air_blend;
+    const float dizzy_bank = std::sin(ball.hamster_idle_time * 16.0f) * 0.23f * ball.hamster_dizzy_blend;
+    const float target_bank = turn_bank + air_bank + dizzy_bank;
+    ball.hamster_bank += (target_bank - ball.hamster_bank) * (1.0f - std::exp(-14.0f * dt));
 
-    // 4. Hamster centrifuge / run lean / airborne float / dizzy wobble pitch.
-    if (ball.impact_count > 0) {
-        ball.hamster_spin_speed *= 0.90f;
-        ball.hamster_pitch = std::sin(ball.dizzy_halo_angle * 1.5f) * 0.25f;
-    } else if (!ball.on_ground && !ball.in_tube && !ball.goal_reached) {
-        const float v_up = ball.velocity.dot(up);
-        const float target_pitch = std::clamp(v_up * 0.05f, -0.26f, 0.28f) +
-                                   (dizzy_slow_active ? std::cos(ball.hamster_idle_time * 13.0f) * 0.10f : 0.0f);
-        ball.hamster_spin_speed *= 0.86f;
-        ball.hamster_pitch += (target_pitch - ball.hamster_pitch) * 0.18f;
-    } else {
-        const float speed = ball.velocity.length();
-        const float high_speed_thresh = ball.max_speed * 0.85f;
-        if (speed > high_speed_thresh && ball.on_ground) {
-            ball.hamster_spin_speed = std::min(speed * 0.06f, 0.35f);
-            ball.hamster_pitch = wrap_angle_pi(ball.hamster_pitch + ball.hamster_spin_speed);
-        } else {
-            ball.hamster_spin_speed *= 0.90f;
-            float target_pitch = -std::clamp(horiz_dist * 0.055f, 0.0f, 0.24f);
-            if (dizzy_slow_active) {
-                target_pitch += std::cos(ball.hamster_idle_time * 13.0f) * 0.10f;
-            }
-            ball.hamster_pitch += (target_pitch - ball.hamster_pitch) * 0.20f;
-            if (horiz_dist < kIdleSpeedDist && !dizzy_slow_active &&
-                std::abs(ball.hamster_pitch) < 1e-3f) {
-                ball.hamster_pitch = 0.0f;
-            }
-        }
+    const float accel_horiz = std::clamp((horiz_dist - ball.prev_horiz_speed) * 16.0f, -0.12f, 0.12f);
+    ball.prev_horiz_speed = horiz_dist;
+    const float run_pitch =
+        -(std::clamp(horiz_dist * 0.052f, 0.0f, 0.22f) + std::max(0.0f, accel_horiz) * 0.55f) *
+        ball.hamster_run_blend;
+    const float air_pitch = std::clamp(ball.velocity.dot(up) * 0.045f, -0.24f, 0.26f);
+    const float base_pitch = run_pitch + (air_pitch - run_pitch) * ball.hamster_air_blend;
+    const float dizzy_pitch = std::sin(ball.hamster_idle_time * 13.0f) * 0.20f;
+    const float target_pitch = base_pitch + (dizzy_pitch - base_pitch) * (ball.hamster_dizzy_blend * 0.85f);
+    ball.hamster_spin_speed *= std::exp(-10.0f * dt);
+    ball.hamster_pitch += (target_pitch - ball.hamster_pitch) * (1.0f - std::exp(-14.0f * dt));
+    if (horiz_dist < kIdleSpeedDist && ball.hamster_dizzy_blend < 0.02f &&
+        ball.hamster_air_blend < 0.02f && std::abs(ball.hamster_pitch) < 1e-3f) {
+        ball.hamster_pitch = 0.0f;
     }
 
-    // Subtle spring-damper settle for visual landing squash (zero physics impact).
-    ball.landing_squash_vel += (-ball.landing_squash * 28.0f) * BallState::kFixedDt;
-    ball.landing_squash_vel *= 0.78f;
+    // Damped harmonic spring settle for visual landing & wall-bounce squash/recoil (zero physics impact).
+    ball.landing_squash_vel += (-ball.landing_squash * 28.0f) * dt;
+    ball.landing_squash_vel *= std::exp(-24.0f * dt);
     ball.landing_squash = std::clamp(ball.landing_squash + ball.landing_squash_vel, -0.04f, 0.18f);
     if (std::abs(ball.landing_squash) < 1e-4f && std::abs(ball.landing_squash_vel) < 1e-4f) {
         ball.landing_squash = 0.0f;
@@ -1055,10 +1135,6 @@ void BallPhysics::update_visual_transforms(BallState& ball, const hb::math::Vec3
         ball.cam_follow_factor = std::min(1.0f, std::max(ball.cam_follow_factor, 0.25f) * 1.25f);
     }
     ball.display_pos += (ball.position - ball.display_pos) * ball.cam_follow_factor;
-    if (ball.cam_snap_flag) {
-        ball.display_pos = ball.position;
-        ball.cam_snap_flag = false;
-    }
 }
 
 void BallPhysics::step_fixed(BallState& ball,
@@ -1067,11 +1143,17 @@ void BallPhysics::step_fixed(BallState& ball,
                              std::span<const DynamicColliderInstance> dynamic_colliders) {
     ++ball.tick_count;
     ball.prev_sphere_rotation = ball.sphere_rotation;
+    ball.prev_visual_scale = ball.visual_scale;
+    ball.prev_visual_up = ball.visual_up;
+    ball.prev_alpha = ball.alpha;
+    ball.prev_display_pos = ball.display_pos;
     ball.prev_hamster_yaw = ball.hamster_yaw;
     ball.prev_hamster_pitch = ball.hamster_pitch;
     ball.prev_hamster_bank = ball.hamster_bank;
     ball.prev_hamster_bob = ball.hamster_bob;
     ball.prev_landing_squash = ball.landing_squash;
+    ball.prev_dizzy_halo_angle = ball.dizzy_halo_angle;
+    ball.prev_victory_anim_time = ball.victory_anim_time;
     ball.prev_star_orbit_angle = ball.star_orbit_angle;
     ball.prev_star_orbit_time = ball.star_orbit_time;
     constexpr float dt = BallState::kFixedDt;
@@ -1484,9 +1566,15 @@ void BallPhysics::step_fixed(BallState& ball,
     }
 
     // --- Phase 8: Fall-height landing slow / fatal shatter state machine ---
-    if (hit_ground && max_impact_normal_speed > 2.2f && !ball.needs_respawn) {
-        const float target_sq = std::clamp((max_impact_normal_speed - 2.0f) * 0.025f, 0.0f, 0.16f);
-        ball.landing_squash = std::max(ball.landing_squash, target_sq);
+    if (!ball.needs_respawn) {
+        if (hit_ground && max_impact_normal_speed > 2.2f) {
+            const float target_sq = std::clamp((max_impact_normal_speed - 2.0f) * 0.025f, 0.0f, 0.16f);
+            ball.landing_squash = std::max(ball.landing_squash, target_sq);
+        } else if (!hit_ground && max_impact_normal_speed > 1.8f) {
+            // Subtle damped spring recoil on crisp wall/bumper rebounds (visual only).
+            const float wall_sq = std::clamp((max_impact_normal_speed - 1.6f) * 0.015f, 0.0f, 0.08f);
+            ball.landing_squash = std::max(ball.landing_squash, wall_sq);
+        }
     }
     if (hit_ground && !ball.is_shrunk && ball.dizzy_immunity_timer == 0 && !ball.needs_respawn) {
         if (impact_fall_distance >= BallState::kFatalFallHeight ||

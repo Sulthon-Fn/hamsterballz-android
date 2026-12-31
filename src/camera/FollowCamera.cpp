@@ -106,22 +106,22 @@ void FollowCamera::hold_at(const hb::math::Vec3& focus_pos, float dt_seconds) {
         recompute_eye();
         return;
     }
-    const float dt = std::clamp(dt_seconds, 0.001f, 0.1f);
+    const float dt = std::clamp(dt_seconds, 0.0f, 0.1f);
     base_target_ = focus_pos;
     look_ahead_offset_ = {};
     locus_offset_ = {};
     target_initialized_ = true;
     target_ = focus_pos;
 
-    if (shake_amplitude_ > 0.05f) {
+    if (shake_amplitude_ > 0.05f && dt > 0.0f) {
         shake_phase_ += dt * 65.0f;
         target_ += hb::math::Vec3{
             std::sin(shake_phase_ * 1.7f) * shake_amplitude_,
             std::cos(shake_phase_ * 2.3f) * shake_amplitude_ * 0.5f,
             std::sin(shake_phase_ * 1.3f + 1.1f) * shake_amplitude_,
         };
-        shake_amplitude_ *= 0.88f;
-    } else {
+        shake_amplitude_ *= std::exp(-kShakeDecayRate * dt);
+    } else if (shake_amplitude_ <= 0.05f) {
         shake_amplitude_ = 0.0f;
     }
 
@@ -227,11 +227,23 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
         recompute_eye();
         return;
     }
+    if (!std::isfinite(ball_display_pos.x) || !std::isfinite(ball_display_pos.y) ||
+        !std::isfinite(ball_display_pos.z) || !std::isfinite(dt_seconds)) {
+        return;
+    }
 
-    const float dt = std::clamp(dt_seconds, 0.001f, 0.1f);
+    const float dt = std::clamp(dt_seconds, 0.0f, 0.1f);
     if (!target_initialized_) {
         base_target_ = ball_display_pos;
+        target_ = ball_display_pos;
         target_initialized_ = true;
+        recompute_eye();
+        if (dt <= 0.0f) {
+            return;
+        }
+    }
+    if (dt <= 0.0f) {
+        return;
     }
 
     // 1. Framerate-independent exponential chase with hard max lag leash
@@ -247,10 +259,14 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
         base_target_ = ball_display_pos + lag * (kMaxLagDistance / lag_dist);
     }
 
-    // 2. Light velocity look-ahead on the active gravity plane
+    // 2. Subtle velocity look-ahead on the active gravity plane
     const hb::math::Vec3 up = gravity_up.normalized({0.0f, 1.0f, 0.0f});
     const bool tilted = (up.y < 0.9f);
-    const hb::math::Vec3 vel_plane = ball_velocity - up * ball_velocity.dot(up);
+    const hb::math::Vec3 safe_vel =
+        (std::isfinite(ball_velocity.x) && std::isfinite(ball_velocity.y) && std::isfinite(ball_velocity.z))
+            ? ball_velocity
+            : hb::math::Vec3{};
+    const hb::math::Vec3 vel_plane = safe_vel - up * safe_vel.dot(up);
     hb::math::Vec3 desired_la = vel_plane * kLookAheadScale;
     const float la_dist = desired_la.length();
     if (la_dist > kMaxLookAhead) {
@@ -291,7 +307,7 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
     locus_offset_ += (desired_offset - locus_offset_) * alpha_rail;
     target_ = base_target_ + look_ahead_offset_ + locus_offset_;
 
-    // Camera shake decay
+    // Framerate-independent camera shake decay
     if (shake_amplitude_ > 0.05f) {
         shake_phase_ += dt * 65.0f;
         const hb::math::Vec3 shake_vec{
@@ -300,12 +316,18 @@ void FollowCamera::update(const hb::math::Vec3& ball_display_pos,
             std::sin(shake_phase_ * 1.3f + 1.1f) * shake_amplitude_,
         };
         target_ += shake_vec;
-        shake_amplitude_ *= 0.88f;
+        shake_amplitude_ *= std::exp(-kShakeDecayRate * dt);
     } else {
         shake_amplitude_ = 0.0f;
     }
 
-    recompute_eye();
+    // 4. Framerate-independent eye smoothing toward desired orbital offset
+    const hb::math::Vec3 orbit_dir =
+        hb::math::Vec3{std::sin(orbit_angle_), tilt_y_, std::cos(orbit_angle_)}.normalized(
+            {0.7071f, 0.7071f, -0.7071f});
+    const hb::math::Vec3 desired_eye = target_ + orbit_dir * orbit_dist_;
+    const float alpha_eye = 1.0f - std::exp(-kEyeSmoothStiffness * dt);
+    eye_ += (desired_eye - eye_) * alpha_eye;
 }
 
 void FollowCamera::recompute_eye() {

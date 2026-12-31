@@ -706,6 +706,7 @@ int main(int argc, char** argv) {
             follow_cam.set_orbit(ang, dist);
         }
         follow_cam.snap_to(ball.display_pos);
+        ball.cam_snap_flag = false;
         free_cam.look_at(follow_cam.eye(), follow_cam.target());
         return true;
     };
@@ -808,11 +809,12 @@ int main(int argc, char** argv) {
                 break;
         }
 
+        const float ball_alpha = ball.interpolated_alpha(interp_alpha);
         if (!ball.needs_respawn && hamster_gpu->valid()) {
             instances.push_back(hb::render::MeshInstance{
                 hamster_gpu,
                 ball.hamster_model_matrix(interp_alpha),
-                ball.alpha,
+                ball_alpha,
                 false,
                 true,
             });
@@ -821,14 +823,14 @@ int main(int argc, char** argv) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_dizzy_halo,
                 ball.dizzy_halo_model_matrix(interp_alpha),
-                0.92f * std::max(ball.alpha, 0.35f),
+                0.92f * std::max(ball_alpha, 0.35f),
                 true,
                 false,
             });
         }
         if (ball.orbit_stars_active() && gpu_respawn_star.valid()) {
             const auto stars = ball.compute_orbiting_stars(interp_alpha);
-            const hb::math::Vec3 up_world = ball.up_dir();
+            const hb::math::Vec3 up_world = ball.interpolated_up_dir(interp_alpha);
             for (const auto& star : stars) {
                 if (star.scale <= 1e-4f || star.alpha <= 1e-3f) {
                     continue;
@@ -869,11 +871,11 @@ int main(int argc, char** argv) {
             }
         }
         if (ball.shatter_fx_ticks > 0) {
-            const float sh_alpha = 0.72f * ball.shatter_fx_alpha();
+            const float sh_alpha = 0.72f * ball.shatter_fx_alpha(interp_alpha);
             if (gpu_sphere_break1.valid()) {
                 instances.push_back(hb::render::MeshInstance{
                     &gpu_sphere_break1,
-                    ball.shatter_half_model_matrix(0),
+                    ball.shatter_half_model_matrix(0, interp_alpha),
                     sh_alpha,
                     true,
                     false,
@@ -882,7 +884,7 @@ int main(int argc, char** argv) {
             if (gpu_sphere_break2.valid()) {
                 instances.push_back(hb::render::MeshInstance{
                     &gpu_sphere_break2,
-                    ball.shatter_half_model_matrix(1),
+                    ball.shatter_half_model_matrix(1, interp_alpha),
                     sh_alpha,
                     true,
                     false,
@@ -893,7 +895,7 @@ int main(int argc, char** argv) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_sphere,
                 ball.sphere_model_matrix(interp_alpha),
-                0.48f * ball.alpha,
+                0.48f * ball_alpha,
                 true,
                 false,
             });
@@ -902,7 +904,7 @@ int main(int argc, char** argv) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_sphere_tar,
                 ball.sphere_model_matrix(interp_alpha),
-                0.85f * ball.alpha,
+                0.85f * ball_alpha,
                 true,
                 false,
             });
@@ -911,7 +913,7 @@ int main(int argc, char** argv) {
             instances.push_back(hb::render::MeshInstance{
                 &gpu_rb_glare,
                 ball.glare_model_matrix(interp_alpha),
-                0.22f * ball.alpha,
+                0.22f * ball_alpha,
                 true,
                 false,
             });
@@ -926,9 +928,9 @@ int main(int argc, char** argv) {
         dynamic_world.collect_colliders(scratch_shadow_colliders);
         const auto params = hb::render::compute_ball_shadow(
             ball.interpolated_position(interp_alpha),
-            ball.gravity_dir(),
-            ball.radius,
-            ball.alpha,
+            -ball.interpolated_up_dir(interp_alpha),
+            ball.interpolated_radius(interp_alpha),
+            ball.interpolated_alpha(interp_alpha),
             ball.needs_respawn,
             collision_world,
             scratch_shadow_colliders);
@@ -982,7 +984,7 @@ int main(int argc, char** argv) {
             cam_view.sky_yaw_rad = follow_cam.orbit_angle();
         }
         cam_view.focus_pos = ball.interpolated_position(1.0f);
-        cam_view.focus_up = ball.up_dir();
+        cam_view.focus_up = ball.interpolated_up_dir(1.0f);
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
@@ -1132,6 +1134,7 @@ int main(int argc, char** argv) {
                 dynamic_world.reset();
                 race_controller.retry_race(ball);
                 follow_cam.snap_to(ball.display_pos);
+                ball.cam_snap_flag = false;
                 physics_accum = 0.0f;
                 input_mapper.reset_all();
                 mouse_touch_dragging = false;
@@ -1516,17 +1519,24 @@ int main(int argc, char** argv) {
                     step_events.clear();
                     race_controller.step_fixed(ball, collision_world, wf.direction, wf.magnitude, &step_events, &dynamic_world);
                     audio_engine.process_game_events(step_events);
-                    if (ball.needs_respawn) {
-                        follow_cam.hold_at(ball.shatter_origin, hb::physics::BallState::kFixedDt);
-                    } else {
-                        if (ball.cam_snap_flag) {
-                            follow_cam.snap_to(ball.display_pos);
-                            ball.cam_snap_flag = false;
-                        }
-                        follow_cam.update(ball.display_pos, hb::physics::BallState::kFixedDt, ball.velocity, ball.up_dir());
-                    }
                     physics_accum -= hb::physics::BallState::kFixedDt;
                     ++steps;
+                }
+
+                // Update FollowCamera once per render frame against the sub-frame interpolated ball pose
+                // to completely eliminate 60Hz/100Hz beat-frequency micro-stutter.
+                const float cam_interp = std::clamp(physics_accum / hb::physics::BallState::kFixedDt, 0.0f, 1.0f);
+                if (ball.needs_respawn) {
+                    follow_cam.hold_at(ball.shatter_origin, clamped_dt);
+                } else {
+                    const hb::math::Vec3 interp_disp = ball.interpolated_display_pos(cam_interp);
+                    const hb::math::Vec3 interp_up = ball.interpolated_up_dir(cam_interp);
+                    if (ball.cam_snap_flag) {
+                        follow_cam.snap_to(interp_disp);
+                        ball.cam_snap_flag = false;
+                    } else {
+                        follow_cam.update(interp_disp, clamped_dt, ball.velocity, interp_up);
+                    }
                 }
 
                 if (race_controller.phase() != prev_phase ||
@@ -1581,7 +1591,7 @@ int main(int argc, char** argv) {
             cam_view.sky_yaw_rad = follow_cam.orbit_angle();
         }
         cam_view.focus_pos = ball.interpolated_position(interp);
-        cam_view.focus_up = ball.up_dir();
+        cam_view.focus_up = ball.interpolated_up_dir(interp);
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();

@@ -1,3 +1,4 @@
+#include "camera/FollowCamera.hpp"
 #include "core/MeshWorldLoader.hpp"
 #include "game/DynamicWorld.hpp"
 #include "game/RaceData.hpp"
@@ -705,6 +706,185 @@ void test_race10_extruded_3d_sawblade() {
     }
 }
 
+void test_character_interpolation_kinematics_and_camera() {
+    hb::physics::CollisionWorld flat_cw;
+    flat_cw.build_from_triangles({
+        make_tri({-2000.0f, 0.0f, -2000.0f}, {-2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, 2000.0f}),
+        make_tri({-2000.0f, 0.0f, -2000.0f}, {2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, -2000.0f}),
+    });
+
+    // 1. Sub-frame interpolation (alpha = 0.0, 0.5, 1.0): pos, shortest-path quat slerp, scale, gravity up, reset/teleport sync
+    {
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {0.0f, 26.0f, 0.0f});
+        // After reset(), prev == curr -> alpha=0 and alpha=1 must match identically (zero smear)
+        expect_near((b.interpolated_position(0.0f) - b.interpolated_position(1.0f)).length(),
+                    0.0f, 1e-5f, "reset() syncs prev_position == position");
+        expect_near(b.interpolated_scale(0.0f), b.interpolated_scale(1.0f), 1e-5f,
+                    "reset() syncs prev_visual_scale == visual_scale");
+        expect_near((b.interpolated_up_dir(0.0f) - b.interpolated_up_dir(1.0f)).length(),
+                    0.0f, 1e-5f, "reset() syncs prev_visual_up == visual_up");
+
+        // Synthetic opposing-hemisphere quaternions (dot < 0) must still shortest-path slerp without 180 deg flip
+        b.prev_position = {10.0f, 26.0f, 0.0f};
+        b.position = {20.0f, 26.0f, 4.0f};
+        const hb::math::Quat qa = hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, 0.20f);
+        const hb::math::Quat qb_pos = hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, 0.60f);
+        b.prev_sphere_rotation = qa;
+        b.sphere_rotation = {-qb_pos.w, -qb_pos.x, -qb_pos.y, -qb_pos.z};  // negated hemisphere
+
+        const hb::math::Vec3 p0 = b.interpolated_position(0.0f);
+        const hb::math::Vec3 pm = b.interpolated_position(0.5f);
+        const hb::math::Vec3 p1 = b.interpolated_position(1.0f);
+        expect_near((p0 - b.prev_position).length(), 0.0f, 1e-5f, "alpha=0.0 matches prev_position");
+        expect_near((p1 - b.position).length(), 0.0f, 1e-5f, "alpha=1.0 matches curr position");
+        expect_near((pm - (p0 + p1) * 0.5f).length(), 0.0f, 1e-5f, "alpha=0.5 matches exact midpoint");
+
+        const hb::math::Quat qm = b.interpolated_sphere_rotation(0.5f);
+        const hb::math::Quat q_expected = hb::math::Quat::from_axis_angle({0.0f, 0.0f, 1.0f}, 0.40f);
+        const float qm_norm = std::sqrt(qm.w * qm.w + qm.x * qm.x + qm.y * qm.y + qm.z * qm.z);
+        expect_near(qm_norm, 1.0f, 1e-4f, "Interpolated sphere quaternion stays unit-normalized");
+        expect_true(std::fabs(qm.dot(q_expected)) > 0.9999f,
+                    "Shortest-path slerp takes 0.40 rad midpoint even with negated quaternion hemisphere");
+
+        // Scale & gravity up-vector sub-frame interpolation (Race 9 shrink & gravity transition)
+        b.prev_visual_scale = 1.0f;
+        b.visual_scale = 0.5f;
+        expect_near(b.interpolated_scale(0.0f), 1.0f, 1e-5f, "Scale alpha=0.0");
+        expect_near(b.interpolated_scale(0.5f), 0.75f, 1e-5f, "Scale alpha=0.5 midpoint");
+        expect_near(b.interpolated_scale(1.0f), 0.5f, 1e-5f, "Scale alpha=1.0");
+
+        b.prev_visual_up = {0.0f, 1.0f, 0.0f};
+        b.visual_up = {1.0f, 0.0f, 0.0f};
+        const hb::math::Vec3 up_mid = b.interpolated_up_dir(0.5f);
+        expect_near(up_mid.length(), 1.0f, 1e-4f, "Interpolated gravity up-vector stays unit-length");
+        expect_near(up_mid.x, 0.70710678f, 1e-3f, "Gravity up slerp midpoint X == cos(45 deg)");
+        expect_near(up_mid.y, 0.70710678f, 1e-3f, "Gravity up slerp midpoint Y == sin(45 deg)");
+
+        // sync_render_prev_to_curr eliminates teleport streaking cleanly
+        b.sync_render_prev_to_curr(true);
+        expect_near((b.interpolated_position(0.0f) - b.interpolated_position(1.0f)).length(),
+                    0.0f, 1e-5f, "sync_render_prev_to_curr aligns prev_position == position");
+        expect_near(b.interpolated_scale(0.0f), b.interpolated_scale(1.0f), 1e-5f,
+                    "sync_render_prev_to_curr aligns scale");
+    }
+
+    // 2. Hamster heading anti-snap (180 deg reversal), low-speed anti-jitter deadzone, & monotonic stride phase
+    {
+        hb::physics::BallState b;
+        hb::physics::BallPhysics::reset(b, {0.0f, 26.0f, 0.0f});
+        for (int t = 0; t < 25; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(b, {0.0f, 0.0f, -1.0f}, 0.25f);
+            hb::physics::BallPhysics::step_fixed(b, flat_cw);
+        }
+        const float yaw_north = b.hamster_yaw;
+        // Sudden 180-degree reversal (+Z input)
+        hb::physics::BallPhysics::apply_force_v2(b, {0.0f, 0.0f, 1.0f}, 0.25f);
+        hb::physics::BallPhysics::step_fixed(b, flat_cw);
+        const float first_step_delta = std::fabs(std::atan2(
+            std::sin(b.hamster_yaw - yaw_north), std::cos(b.hamster_yaw - yaw_north)));
+        expect_true(std::isfinite(b.hamster_yaw), "Hamster yaw stays finite on 180 deg reversal");
+        expect_true(first_step_delta > 0.05f && first_step_delta < 0.35f,
+                    "180 deg reversal turns smoothly without instant snap");
+
+        float prev_yaw = b.hamster_yaw;
+        float max_step = first_step_delta;
+        for (int t = 0; t < 40; ++t) {
+            hb::physics::BallPhysics::apply_force_v2(b, {0.0f, 0.0f, 1.0f}, 0.25f);
+            hb::physics::BallPhysics::step_fixed(b, flat_cw);
+            const float step = std::fabs(std::atan2(
+                std::sin(b.hamster_yaw - prev_yaw), std::cos(b.hamster_yaw - prev_yaw)));
+            max_step = std::max(max_step, step);
+            prev_yaw = b.hamster_yaw;
+        }
+        expect_true(max_step < 0.35f, "Every tick during 180 deg turn stays smoothly bounded");
+        const hb::math::Vec3 fwd_after = b.hamster_forward_world(1.0f);
+        expect_true(fwd_after.z > 0.90f, "Hamster converges cleanly to reversed +Z heading");
+
+        // Low-speed deadzone: tiny micro-velocity oscillations must NOT jitter heading
+        hb::physics::BallPhysics::reset(b, {0.0f, 26.0f, 0.0f});
+        b.hamster_yaw = 0.75f;
+        b.prev_hamster_yaw = 0.75f;
+        b.hamster_target_yaw = 0.75f;
+        for (int t = 0; t < 20; ++t) {
+            b.velocity = {(t % 2 == 0) ? 0.02f : -0.02f, 0.0f, (t % 2 == 0) ? -0.02f : 0.02f};
+            hb::physics::BallPhysics::step_fixed(b, flat_cw);
+        }
+        expect_near(b.hamster_yaw, 0.75f, 1e-4f,
+                    "Low-speed deadzone prevents heading jitter when ball is nearly stationary");
+
+        // Continuous monotonic stride phase across drastic speed changes (fast -> slow -> fast)
+        hb::physics::BallPhysics::reset(b, {0.0f, 26.0f, 0.0f});
+        float prev_stride = b.hamster_stride_phase;
+        bool monotonic = true;
+        bool blends_valid = true;
+        for (int t = 0; t < 90; ++t) {
+            const float mag = (t < 30) ? 0.35f : (t < 60 ? 0.05f : 0.35f);
+            hb::physics::BallPhysics::apply_force_v2(b, {1.0f, 0.0f, 0.0f}, mag);
+            hb::physics::BallPhysics::step_fixed(b, flat_cw);
+            if (!std::isfinite(b.hamster_stride_phase) || b.hamster_stride_phase + 1e-6f < prev_stride) {
+                monotonic = false;
+            }
+            if (b.hamster_run_blend < -1e-4f || b.hamster_run_blend > 1.0001f ||
+                b.hamster_air_blend < -1e-4f || b.hamster_air_blend > 1.0001f ||
+                b.hamster_dizzy_blend < -1e-4f || b.hamster_dizzy_blend > 1.0001f) {
+                blends_valid = false;
+            }
+            prev_stride = b.hamster_stride_phase;
+        }
+        expect_true(monotonic && b.hamster_stride_phase > 5.0f,
+                    "Continuous stride phase advances monotonically even across speed drops/spikes");
+        expect_true(blends_valid && b.hamster_run_blend > 0.7f,
+                    "Hamster state blend weights stay normalized in [0, 1]");
+    }
+
+    // 3. FollowCamera framerate-independent smoothing stability (60 Hz vs 120 Hz convergence)
+    {
+        hb::camera::FollowCamera cam60;
+        hb::camera::FollowCamera cam120;
+        cam60.set_orbit(hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad);
+        cam120.set_orbit(hb::camera::FollowCamera::kDefaultRaceOrbitAngleRad);
+        cam60.snap_to({0.0f, 0.0f, 0.0f});
+        cam120.snap_to({0.0f, 0.0f, 0.0f});
+
+        const hb::math::Vec3 goal_pos{180.0f, 40.0f, -120.0f};
+        float prev_dist60 = (cam60.target() - goal_pos).length();
+        bool mono60 = true;
+        for (int f = 0; f < 60; ++f) {
+            cam60.update(goal_pos, 1.0f / 60.0f);
+            const float d = (cam60.target() - goal_pos).length();
+            if (!std::isfinite(d) || d > prev_dist60 + 1e-4f) {
+                mono60 = false;
+            }
+            prev_dist60 = d;
+        }
+        float prev_dist120 = (cam120.target() - goal_pos).length();
+        bool mono120 = true;
+        for (int f = 0; f < 120; ++f) {
+            cam120.update(goal_pos, 1.0f / 120.0f);
+            const float d = (cam120.target() - goal_pos).length();
+            if (!std::isfinite(d) || d > prev_dist120 + 1e-4f) {
+                mono120 = false;
+            }
+            prev_dist120 = d;
+        }
+        expect_true(mono60 && mono120,
+                    "FollowCamera converges monotonically without oscillation at both 60 Hz and 120 Hz");
+        expect_true(prev_dist60 < 0.1f && prev_dist120 < 0.1f,
+                    "FollowCamera reaches stationary target cleanly within 1.0s at 60 Hz & 120 Hz");
+        expect_true((cam60.eye() - cam120.eye()).length() < 0.25f,
+                    "FollowCamera eye trajectory is framerate-independent between 60 Hz and 120 Hz");
+
+        // Snap immediately aligns both target and eye with zero lag
+        const hb::math::Vec3 snap_pt{900.0f, -200.0f, 450.0f};
+        cam60.snap_to(snap_pt);
+        expect_near((cam60.target() - snap_pt).length(), 0.0f, 1e-4f,
+                    "FollowCamera::snap_to() instantly aligns target");
+        expect_true(std::isfinite(cam60.eye().x) && std::isfinite(cam60.eye().y) && std::isfinite(cam60.eye().z),
+                    "FollowCamera::snap_to() keeps eye finite");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -715,6 +895,7 @@ int main() {
     test_all15_lighting_profiles_and_vertex_ao();
     test_hamster_and_ball_rolling_animation();
     test_race10_extruded_3d_sawblade();
+    test_character_interpolation_kinematics_and_camera();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] " << g_failures << " visual Stage 2 test(s) failed.\n";
