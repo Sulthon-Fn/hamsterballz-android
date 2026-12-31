@@ -8260,6 +8260,256 @@ void test_race8_sawblade_sweep_orientation_and_shatter() {
 #endif
 }
 
+void test_race15_cpa_curved_track_adhesion_and_dropoff() {
+    auto count_curved_tris = [](const hb::physics::CollisionWorld& cw) {
+        size_t count = 0;
+        for (const auto& tri : cw.solid_triangles()) {
+            if (tri.is_curved_adhesion) {
+                ++count;
+            }
+        }
+        return count;
+    };
+
+    // 1. CI-safe synthetic convex banked curved ridge (24 faceted triangles, void on both sides)
+    {
+        constexpr int kSegs = 12;
+        constexpr float kRadius = 900.0f;
+        constexpr float kThetaMin = -0.30f;
+        constexpr float kThetaMax = 0.30f;
+        constexpr float kHalfWidth = 65.0f;
+        constexpr float kBankRad = 35.0f * hb::math::kDegToRad;
+        const float sin_b = std::sin(kBankRad);
+        const float cos_b = std::cos(kBankRad);
+
+        auto ridge_pt = [&](int seg, float s) -> hb::math::Vec3 {
+            const float u = static_cast<float>(seg) / static_cast<float>(kSegs);
+            const float theta = kThetaMin + (kThetaMax - kThetaMin) * u;
+            const float cx = kRadius * std::sin(theta);
+            const float cy = kRadius * (std::cos(theta) - 1.0f);
+            return {cx, cy - s * sin_b, s * cos_b};
+        };
+
+        std::vector<hb::physics::CollisionTriangle> tris;
+        tris.reserve(kSegs * 2);
+        for (int i = 0; i < kSegs; ++i) {
+            const hb::math::Vec3 p00 = ridge_pt(i, -kHalfWidth);
+            const hb::math::Vec3 p01 = ridge_pt(i, kHalfWidth);
+            const hb::math::Vec3 p10 = ridge_pt(i + 1, -kHalfWidth);
+            const hb::math::Vec3 p11 = ridge_pt(i + 1, kHalfWidth);
+
+            hb::physics::CollisionTriangle t0;
+            t0.v0 = p00;
+            t0.v1 = p01;
+            t0.v2 = p11;
+            t0.is_curved_adhesion = true;
+            tris.push_back(t0);
+
+            hb::physics::CollisionTriangle t1;
+            t1.v0 = p00;
+            t1.v1 = p11;
+            t1.v2 = p10;
+            t1.is_curved_adhesion = true;
+            tris.push_back(t1);
+        }
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_triangles(std::move(tris));
+        EXPECT_TRUE(count_curved_tris(cw) == 24);
+        EXPECT_TRUE(cw.solid_triangles().front().normal.y > 0.7f);
+
+        // 1a. Centerline traversal over convex banked facets stays firmly grounded without micro-hop storms
+        {
+            const hb::math::Vec3 start_pt = ridge_pt(1, 0.0f);
+            const hb::math::Vec3 start_n = cw.solid_triangles().front().normal;
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, start_pt + start_n * (ball.radius + 0.5f));
+            const hb::math::Vec3 end_pt = ridge_pt(kSegs, 0.0f);
+            int total_ticks = 0;
+            int grounded_ticks = 0;
+            int hops = 0;
+            bool was_gnd = false;
+            bool started_gnd = false;
+            for (int t = 0; t < 240; ++t) {
+                hb::math::Vec3 to_end{end_pt.x - ball.position.x, 0.0f, end_pt.z - ball.position.z};
+                if (to_end.length_sq() < 900.0f) {
+                    break;
+                }
+                hb::physics::BallPhysics::apply_force_v2(ball, to_end.normalized(), 0.12f);
+                hb::physics::BallPhysics::step_fixed(ball, cw);
+                EXPECT_TRUE(is_finite_vec3(ball.position) && is_finite_vec3(ball.velocity));
+                if (ball.on_ground) {
+                    started_gnd = true;
+                }
+                if (started_gnd) {
+                    ++total_ticks;
+                    if (ball.on_ground) {
+                        ++grounded_ticks;
+                    } else if (was_gnd) {
+                        ++hops;
+                    }
+                    was_gnd = ball.on_ground;
+                }
+            }
+            EXPECT_TRUE(total_ticks > 60);
+            EXPECT_TRUE(static_cast<float>(grounded_ticks) / static_cast<float>(std::max(total_ticks, 1)) >= 0.90f);
+            EXPECT_TRUE(hops <= 1);
+            EXPECT_TRUE(ball.position.x > 180.0f);
+            EXPECT_TRUE(ball.on_curved_adhesion);
+        }
+
+        // 1b. Deliberate steer off the +Z side edge detaches and drops cleanly into void
+        {
+            const hb::math::Vec3 mid_pt = ridge_pt(kSegs / 2, 0.0f);
+            const hb::math::Vec3 mid_n = cw.solid_triangles().front().normal;
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, mid_pt + mid_n * (ball.radius + 0.5f));
+            for (int t = 0; t < 140; ++t) {
+                hb::physics::BallPhysics::apply_force_v2(ball, {0.0f, 0.0f, 1.0f}, 0.12f);
+                hb::physics::BallPhysics::step_fixed(ball, cw);
+                EXPECT_TRUE(is_finite_vec3(ball.position) && is_finite_vec3(ball.velocity));
+            }
+            EXPECT_TRUE(!ball.on_ground);
+            EXPECT_TRUE(!ball.on_curved_adhesion);
+            EXPECT_TRUE(ball.position.y < -120.0f);
+        }
+
+        // 1c. Zero input on ~35 deg bank still rolls gently downhill (not frozen like a magnet)
+        {
+            const hb::math::Vec3 mid_pt = ridge_pt(kSegs / 2, -20.0f);
+            const hb::math::Vec3 mid_n = cw.solid_triangles().front().normal;
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, mid_pt + mid_n * (ball.radius + 0.5f));
+            for (int t = 0; t < 10; ++t) {
+                hb::physics::BallPhysics::step_fixed(ball, cw);
+            }
+            const hb::math::Vec3 settle_pos = ball.position;
+            for (int t = 0; t < 70; ++t) {
+                hb::physics::BallPhysics::step_fixed(ball, cw);
+                EXPECT_TRUE(is_finite_vec3(ball.position) && is_finite_vec3(ball.velocity));
+            }
+            const float moved = (ball.position - settle_pos).length();
+            EXPECT_TRUE(moved > 3.0f);
+            EXPECT_TRUE(ball.position.z > settle_pos.z);
+        }
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real asset verification: Race 15 isolation vs Race 1..14 + CP(A) traversal & edge fall-off
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path imp_path = levels_dir / "LevelImpossible.MESHWORLD";
+        const fs::path up_path = levels_dir / "LevelUp.MESHWORLD";
+        const fs::path l1_path = levels_dir / "Level1.MESHWORLD";
+        if (fs::exists(imp_path) && fs::exists(up_path) && fs::exists(l1_path)) {
+            const auto imp_mw = hb::core::MeshWorldLoader::load_from_file(imp_path.string());
+            const auto up_mw = hb::core::MeshWorldLoader::load_from_file(up_path.string());
+            const auto l1_mw = hb::core::MeshWorldLoader::load_from_file(l1_path.string());
+            EXPECT_TRUE(imp_mw.ok && up_mw.ok && l1_mw.ok);
+            if (!imp_mw.ok || !up_mw.ok || !l1_mw.ok) {
+                return;
+            }
+
+            hb::physics::CollisionWorld imp_cw;
+            hb::physics::CollisionWorld up_cw;
+            hb::physics::CollisionWorld l1_cw;
+            imp_cw.build_from_meshworld(imp_mw.world);
+            up_cw.build_from_meshworld(up_mw.world);
+            l1_cw.build_from_meshworld(l1_mw.world);
+
+            EXPECT_TRUE(count_curved_tris(imp_cw) >= 50);
+            EXPECT_TRUE(count_curved_tris(up_cw) == 0);
+            EXPECT_TRUE(count_curved_tris(l1_cw) == 0);
+
+            auto run_cpa_traversal = [&](float input_mag, float min_x) {
+                const hb::math::Vec3 wps[] = {
+                    {1915.0f, -2215.0f, -2140.0f},
+                    {1965.0f, -2200.0f, -2285.0f},
+                    {2050.0f, -2205.0f, -2410.0f},
+                    {2160.0f, -2210.0f, -2495.0f},
+                    {2285.0f, -2212.0f, -2535.0f},
+                    {2460.0f, -2215.0f, -2540.0f},
+                };
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {1915.0f, -2188.0f, -1960.0f});
+                size_t wp = 0;
+                bool entered_curve = false;
+                bool was_gnd = false;
+                int curve_ticks = 0;
+                int curve_gnd = 0;
+                int hops = 0;
+                for (int t = 0; t < 280; ++t) {
+                    if (ball.needs_respawn || ball.death_pending) {
+                        break;
+                    }
+                    while (wp < 5) {
+                        const float dx = wps[wp].x - ball.position.x;
+                        const float dz = wps[wp].z - ball.position.z;
+                        if (dx * dx + dz * dz < 65.0f * 65.0f) {
+                            ++wp;
+                        } else {
+                            break;
+                        }
+                    }
+                    const hb::math::Vec3 dir{
+                        wps[wp].x - ball.position.x,
+                        0.0f,
+                        wps[wp].z - ball.position.z,
+                    };
+                    if (dir.length_sq() > 1e-4f) {
+                        hb::physics::BallPhysics::apply_force_v2(ball, dir.normalized(), input_mag);
+                    }
+                    hb::physics::BallPhysics::step_fixed(ball, imp_cw);
+                    EXPECT_TRUE(is_finite_vec3(ball.position) && is_finite_vec3(ball.velocity));
+                    if (ball.on_curved_adhesion) {
+                        entered_curve = true;
+                    }
+                    if (entered_curve) {
+                        ++curve_ticks;
+                        if (ball.on_ground) {
+                            ++curve_gnd;
+                        } else if (was_gnd) {
+                            ++hops;
+                        }
+                        was_gnd = ball.on_ground;
+                    }
+                }
+                EXPECT_TRUE(entered_curve);
+                EXPECT_TRUE(!ball.death_pending && !ball.needs_respawn);
+                EXPECT_TRUE(ball.position.x > min_x);
+                EXPECT_TRUE(ball.position.y > -2215.0f);
+                EXPECT_TRUE(curve_ticks > 60);
+                EXPECT_TRUE(static_cast<float>(curve_gnd) / static_cast<float>(std::max(curve_ticks, 1)) >= 0.95f);
+                EXPECT_TRUE(hops <= 1);
+            };
+
+            run_cpa_traversal(0.12f, 2250.0f);  // keyboard drive
+            run_cpa_traversal(0.18f, 2400.0f);  // fast mouse drive
+
+            auto run_edge_dropoff = [&](const hb::math::Vec3& steer_dir) {
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {2053.0f, -2170.0f, -2376.0f});
+                const hb::math::Vec3 dir = steer_dir.normalized();
+                for (int t = 0; t < 120; ++t) {
+                    if (ball.needs_respawn) {
+                        break;
+                    }
+                    hb::physics::BallPhysics::apply_force_v2(ball, dir, 0.12f);
+                    hb::physics::BallPhysics::step_fixed(ball, imp_cw);
+                    EXPECT_TRUE(is_finite_vec3(ball.position) && is_finite_vec3(ball.velocity));
+                }
+                EXPECT_TRUE(!ball.on_curved_adhesion);
+                EXPECT_TRUE(ball.position.y < -2350.0f || ball.needs_respawn);
+            };
+
+            run_edge_dropoff({1.0f, 0.0f, 1.0f});    // inner edge
+            run_edge_dropoff({-1.0f, 0.0f, -1.0f});  // outer edge
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -8308,6 +8558,7 @@ int main() {
     test_race15_pipe_junction_no_gear_clipping_and_drop();
     test_subframe_interpolation_and_fluid_obstacle_motion();
     test_race8_sawblade_sweep_orientation_and_shatter();
+    test_race15_cpa_curved_track_adhesion_and_dropoff();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

@@ -267,6 +267,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
             best.trigger = tri.trigger;
             best.param_time = tri.param_time;
             best.param_vec = tri.param_vec;
+            best.is_curved_adhesion = tri.is_curved_adhesion;
         }
         return;
     }
@@ -388,6 +389,7 @@ void test_swept_unit_sphere_triangle(const hb::math::Vec3& p0,
         best.trigger = tri.trigger;
         best.param_time = tri.param_time;
         best.param_vec = tri.param_vec;
+        best.is_curved_adhesion = tri.is_curved_adhesion;
     }
 }
 
@@ -796,6 +798,7 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world, bool
     }
 
     classify_single_sided_triangles(single_sided_all);
+    classify_curved_adhesion_triangles();
     rebuild_octree();
 
     // Filter out SAFESPOTs inside an active E:HAMMERCHASE / HAMMERAREA strike zone (e.g. Race 8 CP (B))
@@ -1046,6 +1049,7 @@ void CollisionWorld::build_from_triangles(std::vector<CollisionTriangle> triangl
     }
 
     classify_single_sided_triangles(single_sided_all);
+    classify_curved_adhesion_triangles();
     rebuild_octree();
     min_valid_floor_y_ = world_bounds_.min.y;
     dead_border_y_ = world_bounds_.min.y - 450.0f;
@@ -1117,6 +1121,78 @@ void CollisionWorld::classify_single_sided_triangles(bool single_sided_all) {
                     break;
                 }
             }
+        }
+    }
+}
+
+void CollisionWorld::classify_curved_adhesion_triangles() {
+    bool has_hi = false;
+    bool has_un = false;
+    hb::math::AABB hi_box{};
+    hb::math::AABB un_box{};
+
+    for (const auto& tri : trigger_triangles_) {
+        if (tri.trigger == TriggerKind::HelpInertia) {
+            if (!has_hi) {
+                hi_box = tri.bounds;
+                has_hi = true;
+            } else {
+                hi_box.min = hb::math::Vec3::min(hi_box.min, tri.bounds.min);
+                hi_box.max = hb::math::Vec3::max(hi_box.max, tri.bounds.max);
+            }
+        } else if (tri.trigger == TriggerKind::UnhelpInertia) {
+            if (!has_un) {
+                un_box = tri.bounds;
+                has_un = true;
+            } else {
+                un_box.min = hb::math::Vec3::min(un_box.min, tri.bounds.min);
+                un_box.max = hb::math::Vec3::max(un_box.max, tri.bounds.max);
+            }
+        }
+    }
+
+    if (!has_hi || !has_un || (hi_box.center() - un_box.center()).length() < 180.0f) {
+        return;
+    }
+
+    const hb::math::AABB zone{
+        hb::math::Vec3::min(hi_box.min, un_box.min) - hb::math::Vec3{120.0f, 60.0f, 120.0f},
+        hb::math::Vec3::max(hi_box.max, un_box.max) + hb::math::Vec3{120.0f, 60.0f, 120.0f},
+    };
+
+    auto is_wall_geom = [&](uint32_t geom_index) {
+        if (geom_index >= geom_names_.size()) {
+            return false;
+        }
+        const std::string& gn = geom_names_[geom_index];
+        return gn.size() >= 2 && (gn[0] == 'S' || gn[0] == 's') && gn[1] == ':';
+    };
+
+    size_t steep_count = 0;
+    for (const auto& tri : solid_triangles_) {
+        if (is_wall_geom(tri.geom_index)) {
+            continue;
+        }
+        const hb::math::Vec3 centroid = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
+        if (!zone.contains_point(centroid)) {
+            continue;
+        }
+        if (tri.normal.y >= 0.18f && tri.normal.y <= 0.96f) {
+            ++steep_count;
+        }
+    }
+
+    if (steep_count < 12) {
+        return;
+    }
+
+    for (auto& tri : solid_triangles_) {
+        if (is_wall_geom(tri.geom_index)) {
+            continue;
+        }
+        const hb::math::Vec3 centroid = (tri.v0 + tri.v1 + tri.v2) * (1.0f / 3.0f);
+        if (zone.contains_point(centroid) && tri.normal.y >= 0.18f) {
+            tri.is_curved_adhesion = true;
         }
     }
 }
@@ -1415,6 +1491,7 @@ std::optional<RaycastHit> CollisionWorld::raycast(const hb::math::Vec3& origin,
                 best.triangle_index = tri_idx;
                 best.geom_index = tri.geom_index;
                 best.trigger = tri.trigger;
+                best.is_curved_adhesion = tri.is_curved_adhesion;
             }
         }
     }
@@ -1437,6 +1514,7 @@ std::optional<RaycastHit> CollisionWorld::raycast(const hb::math::Vec3& origin,
                 best.triangle_index = i;
                 best.geom_index = tri.geom_index;
                 best.trigger = tri.trigger;
+                best.is_curved_adhesion = false;
             }
         }
     }

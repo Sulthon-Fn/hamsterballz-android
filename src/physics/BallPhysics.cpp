@@ -412,6 +412,7 @@ void BallPhysics::trigger_shatter(BallState& ball,
     ball.in_tube = true;  // Shattered/respawn state blocks input
     ball.velocity = {};
     ball.force_accum = {};
+    ball.on_curved_adhesion = false;
     ball.slow_timer = 0;
     ball.slow_factor = 1.0f;
     ball.slow_recovery_ticks = BallState::kSawSlowRecoveryTicks;
@@ -505,6 +506,7 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.velocity = {};
     ball.force_accum = {};
     ball.on_ground = true;
+    ball.on_curved_adhesion = false;
     ball.in_tarpit = false;
     ball.in_tube = false;
     ball.on_ice = false;
@@ -1288,10 +1290,24 @@ void BallPhysics::step_fixed(BallState& ball,
         return;
     }
 
+    const bool was_on_curved_adhesion = ball.on_curved_adhesion;
+    const hb::math::Vec3 prev_ground_normal = ball.ground_normal;
+    hb::math::Vec3 steered_input_vec{};
+
     // --- Phase 3: Add input velocity & clamp (Ball_AdvancePositionOrCollision Phase 2) ---
     if (input_vel.length_sq() > 0.0f) {
         const float old_speed = ball.velocity.length();
-        const hb::math::Vec3 effective_input = input_vel * (BallState::kInputDriveGain * active_slow_mult);
+        hb::math::Vec3 effective_input = input_vel * (BallState::kInputDriveGain * active_slow_mult);
+        if (was_on_curved_adhesion && ball.on_ground && prev_ground_normal.length_sq() > 0.5f) {
+            const float in_len = effective_input.length();
+            const hb::math::Vec3 tan_in =
+                effective_input - prev_ground_normal * effective_input.dot(prev_ground_normal);
+            const float tan_len = tan_in.length();
+            if (in_len > 1e-6f && tan_len > 1e-6f) {
+                effective_input = tan_in * (in_len / tan_len);
+            }
+        }
+        steered_input_vec = effective_input;
         // Horizontal driving speed soft-cap respects ball.max_speed (5.0 normal, 2.5 shrunk).
         const float effective_max = ball.max_speed * active_slow_mult;
         const hb::math::Vec3 horiz_before = ball.velocity - up * ball.velocity.dot(up);
@@ -1354,11 +1370,20 @@ void BallPhysics::step_fixed(BallState& ball,
     }
     const float jump_grav_mult = (ball.low_gravity_ticks > 0) ? 0.002f : 1.0f;
     ball.velocity += g_dir * (g_tick * ball.gravity_scale * jump_grav_mult);
+    if (was_on_curved_adhesion && !ball.needs_respawn &&
+        ball.low_gravity_ticks == 0 && ball.jump_cooldown == 0 &&
+        prev_ground_normal.length_sq() > 0.5f) {
+        const float adhesion =
+            BallState::kCurvedAdhesionBase +
+            BallState::kCurvedAdhesionSpeedGain * std::min(ball.velocity.length(), 5.0f);
+        ball.velocity -= prev_ground_normal * adhesion;
+    }
 
     // --- Phase 6: Multi-iteration swept-sphere slide-and-collide (up to 3 iterations) ---
     hb::math::Vec3 pos = ball.position;
     hb::math::Vec3 remaining = ball.velocity;
     bool hit_ground = false;
+    bool hit_curved_adhesion = false;
     bool hit_steep = false;
     bool applied_slope_assist = false;
     bool applied_dynamic_carry = false;
@@ -1400,13 +1425,18 @@ void BallPhysics::step_fixed(BallState& ball,
             ball.on_ice = true;
         }
 
+        const bool hit_is_curved = (!hit.is_dynamic && hit.is_curved_adhesion);
         const float up_align = n.dot(up);
-        const bool is_floor_like = up_align > 0.35f;
+        const bool is_floor_like =
+            up_align > (hit_is_curved ? BallState::kCurvedMinFloorNormalY : 0.35f);
         const bool is_steep_slope = (up_align >= 0.08f && up_align <= 0.78f);
 
         if (is_floor_like) {
             hit_ground = true;
             best_ground_normal = n;
+            if (hit_is_curved) {
+                hit_curved_adhesion = true;
+            }
         }
         if (is_steep_slope) {
             hit_steep = true;
@@ -1429,11 +1459,13 @@ void BallPhysics::step_fixed(BallState& ball,
             const float pre_speed = ball.velocity.length();
             // Only preserve momentum across genuine curved-ramp facet bends (not flat-ground gravity).
             const bool changing_facet = (n.dot(ball.ground_normal) < 0.998f);
+            const bool curved_seam_suppress =
+                hit_is_curved && is_floor_like && impact_speed < 4.5f;
             const bool curved_ramp_transition =
-                is_floor_like && !hit.is_dynamic && changing_facet &&
+                !hit_is_curved && is_floor_like && !hit.is_dynamic && changing_facet &&
                 up_align < 0.995f && pre_speed > 0.5f &&
                 ((-vn) / pre_speed) < 0.35f;
-            const float restitution = curved_ramp_transition
+            const float restitution = (curved_seam_suppress || curved_ramp_transition)
                 ? 0.0f
                 : (is_floor_like
                     ? (impact_speed > 1.2f ? BallState::kFloorRestitution : 0.0f)
@@ -1467,7 +1499,7 @@ void BallPhysics::step_fixed(BallState& ball,
         }
 
         // Unified two-regime slope climbing (Speed Climbing + Sweat Mode, SWEAT_MODE.md)
-        if (!applied_slope_assist && !ball.on_ice &&
+        if (!applied_slope_assist && !ball.on_ice && !hit_is_curved &&
             up_align >= 0.08f && up_align < 0.985f &&
             input_vel.length_sq() > 1e-6f) {
             const hb::math::Vec3 slope_input = input_vel - n * input_vel.dot(n);
@@ -1517,6 +1549,40 @@ void BallPhysics::step_fixed(BallState& ball,
         }
     }
 
+    // --- Phase 6.5: Convex-seam ground-snap probe for Race 15 CP (A) curved ribbon ---
+    if (was_on_curved_adhesion && !hit_ground &&
+        !ball.needs_respawn && !ball.death_pending &&
+        ball.low_gravity_ticks == 0 && ball.jump_cooldown == 0 &&
+        ball.velocity.dot(prev_ground_normal) < 1.0f &&
+        prev_ground_normal.length_sq() > 0.5f) {
+        const hb::math::Vec3 probe_dir =
+            (-prev_ground_normal * 0.75f + g_dir * 0.25f).normalized(g_dir);
+        const auto snap_hit = world.raycast(
+            pos, probe_dir, ball.radius + BallState::kCurvedSnapMaxGap, false);
+        if (snap_hit.has_value() && snap_hit->is_curved_adhesion) {
+            const hb::math::Vec3 sn = snap_hit->normal.normalized(up);
+            if (sn.dot(up) > BallState::kCurvedMinFloorNormalY &&
+                sn.dot(prev_ground_normal) > 0.68f) {
+                const hb::math::Vec3 snap_pos =
+                    snap_hit->point + sn * (ball.radius + kSkinEps);
+                const SweepHit dep = dynamic_colliders.empty()
+                    ? world.sweep_sphere(snap_pos, {}, ball.radius)
+                    : world.sweep_sphere_with_dynamics(
+                          snap_pos, {}, ball.radius, dynamic_colliders, 1.0f);
+                if (!dep.hit || dep.penetration < 2.0f) {
+                    pos = snap_pos;
+                    hit_ground = true;
+                    hit_curved_adhesion = true;
+                    best_ground_normal = sn;
+                    const float vn_out = ball.velocity.dot(sn);
+                    if (vn_out > 0.0f) {
+                        ball.velocity -= sn * vn_out;
+                    }
+                }
+            }
+        }
+    }
+
     // --- Phase 7: Commit position & derive post-collision displacement ---
     ball.position = pos;
     const hb::math::Vec3 displacement = ball.position - ball.prev_position;
@@ -1525,6 +1591,40 @@ void BallPhysics::step_fixed(BallState& ball,
         ? std::max(ball.fall_distance, std::max(0.0f, ball.air_peak_height - cur_h))
         : ball.fall_distance;
     ball.on_ground = hit_ground;
+    ball.on_curved_adhesion = (hit_ground && hit_curved_adhesion);
+    if (hit_ground && hit_curved_adhesion) {
+        const hb::math::Vec3 gn = best_ground_normal;
+        const float ua = gn.dot(up);
+        const bool is_steering = (steered_input_vec.length_sq() > 1e-8f);
+        if (ua >= BallState::kCurvedMinFloorNormalY && ua < 0.992f) {
+            const hb::math::Vec3 g_vec = g_dir * (g_tick * ball.gravity_scale);
+            const hb::math::Vec3 g_tan = g_vec - gn * g_vec.dot(gn);
+            const float comp = is_steering
+                ? BallState::kCurvedSlopeSlipCompSteer
+                : BallState::kCurvedSlopeSlipCompCoast;
+            ball.velocity -= g_tan * comp;
+
+            if (is_steering) {
+                const hb::math::Vec3 steer_tan =
+                    steered_input_vec - gn * steered_input_vec.dot(gn);
+                if (steer_tan.length_sq() > 1e-8f) {
+                    const hb::math::Vec3 fwd = steer_tan.normalized();
+                    const hb::math::Vec3 v_tan = ball.velocity - gn * ball.velocity.dot(gn);
+                    const hb::math::Vec3 v_fwd = fwd * v_tan.dot(fwd);
+                    const hb::math::Vec3 v_lat = v_tan - v_fwd;
+                    ball.velocity -= v_lat * BallState::kCurvedLateralGripRate;
+                }
+            } else {
+                const hb::math::Vec3 g_tan_dir = g_tan.normalized();
+                if (g_tan_dir.length_sq() > 0.5f) {
+                    const float vd = ball.velocity.dot(g_tan_dir);
+                    if (vd > 0.0f) {
+                        ball.velocity -= g_tan_dir * (vd * BallState::kCurvedCoastDownhillDamp);
+                    }
+                }
+            }
+        }
+    }
     if (hit_ground) {
         ball.ground_normal = best_ground_normal;
         ball.airborne_ticks = 0;

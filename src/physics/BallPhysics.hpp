@@ -99,6 +99,15 @@ struct BallState {
     static constexpr float kGravityStateHelpInertiaMax = 2.5f;  // E:HELPINERTIA (verified RE)
     static constexpr float kWallRestitution = 0.38f;     // calibrated wall bounce elasticity (unconfirmed in RE)
     static constexpr float kFloorRestitution = 0.20f;    // calibrated floor bounce elasticity (unconfirmed in RE)
+    // Race 15 CP(A) curved ribbon traction & adhesion tuning (isolated via CollisionTriangle::is_curved_adhesion)
+    static constexpr float kCurvedMinFloorNormalY = 0.22f;
+    static constexpr float kCurvedSnapMaxGap = 7.5f;
+    static constexpr float kCurvedAdhesionBase = 0.07f;
+    static constexpr float kCurvedAdhesionSpeedGain = 0.018f;
+    static constexpr float kCurvedSlopeSlipCompSteer = 0.75f;
+    static constexpr float kCurvedSlopeSlipCompCoast = 0.58f;
+    static constexpr float kCurvedLateralGripRate = 0.10f;
+    static constexpr float kCurvedCoastDownhillDamp = 0.045f;
     static constexpr float kMeshBaseRadius = 27.0f;      // Sphere.MESH scale denominator (0x4CF39C)
     static constexpr float kHeadingDeadzoneSpeed = 0.06f; // low-speed heading deadzone (units/tick) to prevent jitter
     static constexpr float kYawDampRateInput = 24.0f;     // exponential heading turn rate while steering (1/s)
@@ -125,6 +134,7 @@ struct BallState {
 
     // Ground, LGP, and surface flags
     bool on_ground = false;
+    bool on_curved_adhesion = false;
     hb::math::Vec3 ground_normal{0.0f, 1.0f, 0.0f};
     /** Last Grounded Position (Ball+0x2DC..0x2E4), updated only during stable grounded contact. */
     hb::math::Vec3 last_grounded_pos{0.0f, 0.0f, 0.0f};

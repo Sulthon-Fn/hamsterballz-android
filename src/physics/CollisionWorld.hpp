@@ -68,6 +68,8 @@ struct CollisionTriangle {
     bool is_trigger_only = false;
     /** True for single-sided front-face-only surfaces (floors/decks, pipe triggers, PopOut portal walls, dynamic prefabs). */
     bool single_sided = false;
+    /** True for steep curved ribbon triangles inside a long E:HELPINERTIA..E:UNHELPINERTIA span (Race 15 CP(A)). */
+    bool is_curved_adhesion = false;
     /** Parsed <TIME> parameter (e.g. E:NODIZZY<TIME>100</TIME>). */
     int32_t param_time = 0;
     /** Parsed <X><Y><Z> vector (e.g. E:TRAJECTORY). */
@@ -101,6 +103,7 @@ struct SweepHit {
     hb::math::Vec3 surface_velocity{0.0f, 0.0f, 0.0f};
     bool is_dynamic = false;
     bool apply_tangential_carry = true;
+    bool is_curved_adhesion = false;
 };
 
 /** Instance of a movable/rotating prefab CollisionWorld transformed into world space. */
@@ -123,6 +126,7 @@ struct RaycastHit {
     uint32_t triangle_index = 0;
     uint32_t geom_index = 0;
     TriggerKind trigger = TriggerKind::None;
+    bool is_curved_adhesion = false;
 };
 
 struct TriggerOverlap {
@@ -267,6 +271,7 @@ private:
     };
 
     void classify_single_sided_triangles(bool single_sided_all);
+    void classify_curved_adhesion_triangles();
     void rebuild_octree();
     int32_t build_node_recursive(const hb::math::AABB& bounds,
                                  const std::vector<uint32_t>& indices,
