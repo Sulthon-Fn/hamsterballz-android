@@ -8839,6 +8839,138 @@ void test_eightball_respawn_protection_smooth_roll_and_rail_safety() {
 #endif
 }
 
+void test_race15_looper_and_rotator_speed_tuning() {
+    auto make_simple_box_cw = []() {
+        auto cw = std::make_shared<hb::physics::CollisionWorld>();
+        hb::physics::CollisionTriangle t0, t1;
+        t0.v0 = {-50.0f, 0.0f, -50.0f};
+        t0.v1 = {-50.0f, 0.0f, 50.0f};
+        t0.v2 = {50.0f, 0.0f, 50.0f};
+        t1.v0 = {-50.0f, 0.0f, -50.0f};
+        t1.v1 = {50.0f, 0.0f, 50.0f};
+        t1.v2 = {50.0f, 0.0f, -50.0f};
+        cw->build_from_triangles({t0, t1});
+        return cw;
+    };
+    auto mat_col = [](const hb::math::Mat4& m, size_t col) {
+        return hb::math::Vec3{m.at(col, 0), m.at(col, 1), m.at(col, 2)};
+    };
+    auto vec_angle = [](const hb::math::Vec3& a, const hb::math::Vec3& b) {
+        return std::acos(std::clamp(a.normalized().dot(b.normalized()), -1.0f, 1.0f));
+    };
+
+    // 1. CI-safe synthetic check of new angular speed constants, collider sync & sub-frame slerp
+    {
+        EXPECT_TRUE(hb::game::DynamicWorld::kImpossibleLooperAngularSpeed > 0.0065f * 1.24f &&
+                    hb::game::DynamicWorld::kImpossibleLooperAngularSpeed < 0.0065f * 1.36f);
+        EXPECT_TRUE(hb::game::DynamicWorld::kImpossibleRotatorAngularSpeed > 0.024f * 0.69f &&
+                    hb::game::DynamicWorld::kImpossibleRotatorAngularSpeed < 0.024f * 0.81f);
+
+        hb::core::MeshWorld mw;
+        mw.ref_points.push_back(make_ref("LOOPER", 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("ROTATOR", 500.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f));
+
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "LevelImpossible");
+        dw.register_prefab_collider("Levels/LevelImpossible-Looper.MESHWORLD", make_simple_box_cw());
+        dw.register_prefab_collider("Levels/LevelImpossible-Rotator.MESHWORLD", make_simple_box_cw());
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Looper) == 1);
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Rotator) == 1);
+
+        const auto& looper = dw.entities()[0];
+        const auto& rotator = dw.entities()[1];
+        for (int t = 0; t < 50; ++t) {
+            const float lp0 = looper.anim_angle;
+            const float rp0 = rotator.anim_angle;
+            dw.step_kinematics_pre_physics();
+            EXPECT_TRUE(std::isfinite(looper.anim_angle) && std::isfinite(rotator.anim_angle));
+            EXPECT_TRUE(std::abs(std::abs(looper.anim_angle - lp0) -
+                                 hb::game::DynamicWorld::kImpossibleLooperAngularSpeed) < 1e-5f);
+            EXPECT_TRUE(std::abs(std::abs(rotator.anim_angle - rp0) -
+                                 hb::game::DynamicWorld::kImpossibleRotatorAngularSpeed) < 1e-5f);
+        }
+
+        // Collider poses match entity prev/curr world_rot identically
+        std::vector<hb::physics::DynamicColliderInstance> cols;
+        dw.collect_colliders(cols);
+        EXPECT_TRUE(cols.size() == 2);
+        EXPECT_TRUE(std::abs(cols[0].prev_rotation.dot(looper.prev_world_rot)) > 0.99999f);
+        EXPECT_TRUE(std::abs(cols[0].curr_rotation.dot(looper.world_rot)) > 0.99999f);
+        EXPECT_TRUE(std::abs(cols[1].prev_rotation.dot(rotator.prev_world_rot)) > 0.99999f);
+        EXPECT_TRUE(std::abs(cols[1].curr_rotation.dot(rotator.world_rot)) > 0.99999f);
+
+        // Sub-frame slerp interpolation at alpha = 0.0 / 0.5 / 1.0 lies smoothly halfway
+        std::vector<hb::game::DynamicRenderItem> it0, it5, it1;
+        dw.collect_render_items(0.0f, it0);
+        dw.collect_render_items(0.5f, it5);
+        dw.collect_render_items(1.0f, it1);
+        EXPECT_TRUE(it0.size() == 2 && it5.size() == 2 && it1.size() == 2);
+        for (size_t i = 0; i < 2; ++i) {
+            EXPECT_TRUE(is_finite_mat4(it0[i].model_matrix) &&
+                        is_finite_mat4(it5[i].model_matrix) &&
+                        is_finite_mat4(it1[i].model_matrix));
+        }
+        const float lp_a0 = vec_angle(mat_col(it0[0].model_matrix, 1), mat_col(it5[0].model_matrix, 1));
+        const float lp_a1 = vec_angle(mat_col(it5[0].model_matrix, 1), mat_col(it1[0].model_matrix, 1));
+        EXPECT_TRUE(std::abs(lp_a0 - lp_a1) < 1e-4f);
+        EXPECT_TRUE(std::abs(lp_a0 - hb::game::DynamicWorld::kImpossibleLooperAngularSpeed * 0.5f) < 1e-4f);
+
+        const float rt_a0 = vec_angle(mat_col(it0[1].model_matrix, 0), mat_col(it5[1].model_matrix, 0));
+        const float rt_a1 = vec_angle(mat_col(it5[1].model_matrix, 0), mat_col(it1[1].model_matrix, 0));
+        EXPECT_TRUE(std::abs(rt_a0 - rt_a1) < 1e-4f);
+        EXPECT_TRUE(std::abs(rt_a0 - hb::game::DynamicWorld::kImpossibleRotatorAngularSpeed * 0.5f) < 1e-4f);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real LevelImpossible.MESHWORLD verification (Looper=0.85 rad/s, Rotator=1.80 rad/s, Gears untouched)
+    {
+        namespace fs = std::filesystem;
+        const fs::path imp_path = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels" / "LevelImpossible.MESHWORLD";
+        if (fs::exists(imp_path)) {
+            const auto loaded = hb::core::MeshWorldLoader::load_from_file(imp_path.string());
+            EXPECT_TRUE(loaded.ok);
+            if (!loaded.ok) return;
+            hb::game::DynamicWorld dw;
+            dw.build_from_meshworld(loaded.world, "LevelImpossible");
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Looper) == 1);
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::Rotator) == 1);
+
+            std::vector<hb::math::Quat> q0(dw.size());
+            for (size_t i = 0; i < dw.size(); ++i) {
+                q0[i] = dw.entities()[i].world_rot;
+            }
+            for (int t = 0; t < 40; ++t) {
+                dw.step_kinematics_pre_physics();
+            }
+            bool checked_looper = false;
+            bool checked_rotator = false;
+            bool checked_gear = false;
+            bool checked_biggear = false;
+            for (size_t i = 0; i < dw.size(); ++i) {
+                const auto& e = dw.entities()[i];
+                const float d = std::clamp(std::abs(q0[i].dot(e.world_rot)), 0.0f, 1.0f);
+                const float rad_per_sec = (2.0f * std::acos(d) / 40.0f) * 100.0f;
+                EXPECT_TRUE(std::isfinite(rad_per_sec));
+                if (e.kind == hb::game::DynamicEntityKind::Looper) {
+                    EXPECT_TRUE(std::abs(rad_per_sec - 0.85f) < 1e-3f);
+                    checked_looper = true;
+                } else if (e.kind == hb::game::DynamicEntityKind::Rotator) {
+                    EXPECT_TRUE(std::abs(rad_per_sec - 1.80f) < 1e-3f);
+                    checked_rotator = true;
+                } else if (e.kind == hb::game::DynamicEntityKind::Gear && !checked_gear) {
+                    EXPECT_TRUE(std::abs(rad_per_sec - (hb::math::kDegToRad * 100.0f)) < 1e-3f);
+                    checked_gear = true;
+                } else if (e.kind == hb::game::DynamicEntityKind::BigGear && !checked_biggear) {
+                    EXPECT_TRUE(std::abs(rad_per_sec - (hb::math::kDegToRad * 50.0f)) < 1e-3f);
+                    checked_biggear = true;
+                }
+            }
+            EXPECT_TRUE(checked_looper && checked_rotator && checked_gear && checked_biggear);
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -8889,6 +9021,7 @@ int main() {
     test_race8_sawblade_sweep_orientation_and_shatter();
     test_race15_cpa_curved_track_adhesion_and_dropoff();
     test_eightball_respawn_protection_smooth_roll_and_rail_safety();
+    test_race15_looper_and_rotator_speed_tuning();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

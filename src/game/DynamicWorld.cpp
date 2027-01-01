@@ -2695,7 +2695,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             e.anim_angle += kBigGearAngularSpeed * e.direction_sign;
             break;
         case DynamicEntityKind::Rotator:
-            e.anim_angle += 0.024f * e.direction_sign;
+            e.anim_angle += kImpossibleRotatorAngularSpeed * e.direction_sign;
             break;
         case DynamicEntityKind::Pendulum: {
             const float s = std::sin(e.phase * 1.9f);
