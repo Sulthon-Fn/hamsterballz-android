@@ -91,6 +91,15 @@ struct DynamicRenderItem {
     bool use_theme_recolor = false;
     std::string override_texture;
     std::array<float, 4> wave_params{0.0f, 0.0f, 0.0f, 0.0f};
+    float spec_intensity = 0.0f;
+    float spec_power = 24.0f;
+};
+
+/** Interpolated pose/radius/alpha sample for rendering AI 8-ball dynamic blob shadows. */
+struct AiBallShadowSample {
+    hb::math::Vec3 position{0.0f, 0.0f, 0.0f};
+    float radius = 35.0f;
+    float alpha = 1.0f;
 };
 
 /** Runtime state of a dynamic obstacle, AI ball, hazard, platform, or collectible. */
@@ -141,6 +150,13 @@ struct DynamicEntity {
     float param_chase = 250.0f;
     float param_home = 375.0f;
     float param_speed = 1.0f;
+
+    hb::math::Vec3 ai_steer_dir{0.0f, 0.0f, 0.0f};
+    hb::math::Vec3 ground_normal{0.0f, 1.0f, 0.0f};
+    float ai_fall_vel_y = 0.0f;
+    int32_t ai_respawn_ticks = 0;
+    float ai_alpha = 1.0f;
+    float prev_ai_alpha = 1.0f;
 
     bool flag_up = false;
     bool flag_super = false;
@@ -343,6 +359,22 @@ public:
     static constexpr float kFollowBallDirectChaseDist = 240.0f;  // switch from BALLPATH lookahead to direct player pursuit
     static constexpr float kFollowBallMinKnockback = 3.2f;       // strong elastic billiard knockback on player hit
     static constexpr float kFollowBallFallDespawnDepth = 600.0f; // mark fallen once deep below spawn Y
+    // Upgraded AI 8-ball kinematics, edge/rail containment, respawn grace & glossy billiard shading
+    static constexpr float kBadBallMaxSpeed = 3.55f;
+    static constexpr float kBadBallChaseAccel = 0.145f;
+    static constexpr float kBadBallReturnAccel = 0.110f;
+    static constexpr float kBadBallRetreatAccel = 0.170f;
+    static constexpr float kBadBallRollingDrag = 0.955f;
+    static constexpr float kBadBallTurnDampRate = 9.0f;
+    static constexpr float kBadBallGravity = 0.14f;
+    static constexpr float kBadBallFallDespawnDepth = 360.0f;
+    static constexpr int32_t kBadBallRespawnDelayTicks = 120;
+    static constexpr int32_t kBadBallRespawnFadeTicks = 50;
+    static constexpr float kFollowBallTurnDampRate = 18.0f;
+    static constexpr float kAiRespawnSafeStandoffMin = 125.0f;
+    static constexpr float kAiRespawnSafeStandoffMult = 2.85f;
+    static constexpr float kEightBallSpecIntensity = 0.92f;
+    static constexpr float kEightBallSpecPower = 72.0f;
     // Race 15 (LevelImpossible): Gear_ctor/CreateMechanicalObjects spin rates (deg/tick @ 100 Hz)
     static constexpr float kGearAngularSpeed = 1.0f * hb::math::kDegToRad;     // GEAR: 1.0 deg/tick
     static constexpr float kBigGearAngularSpeed = 0.5f * hb::math::kDegToRad;  // BIGGEAR (+0x10F4 = 0.5): 0.5 deg/tick
@@ -397,6 +429,9 @@ public:
 
     /** Collects interpolated render items for all visible dynamic entities. */
     void collect_render_items(float interp_alpha, std::vector<DynamicRenderItem>& out_items) const;
+
+    /** Collects interpolated AI 8-ball/chaser poses for dynamic floor blob shadows. */
+    void collect_ai_ball_poses(float interp_alpha, std::vector<AiBallShadowSample>& out_poses) const;
 
     /** Collects unique relative asset paths referenced by active entities (for preloading). */
     [[nodiscard]] std::vector<std::string> unique_asset_paths() const;

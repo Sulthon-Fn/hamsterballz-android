@@ -418,6 +418,8 @@ void BallPhysics::trigger_shatter(BallState& ball,
     ball.slow_recovery_ticks = BallState::kSawSlowRecoveryTicks;
     ball.show_stars = false;
     ball.stun_timer = 0;
+    ball.respawn_grace_ticks = 0;
+    ball.ai_bump_lgp_lock_ticks = 0;
     ball.star_orbit_ticks = 0;
     ball.star_orbit_duration = 0;
     ball.star_orbit_angle = 0.0f;
@@ -565,6 +567,8 @@ bool BallPhysics::respawn_at_safespot(BallState& ball,
     ball.show_stars = true;
     ball.alpha = 0.0f;
     ball.stun_timer = 150;
+    ball.respawn_grace_ticks = BallState::kRespawnGraceTicks;
+    ball.ai_bump_lgp_lock_ticks = 0;
     ball.star_orbit_ticks = BallState::kRespawnStarsTotalTicks;
     ball.star_orbit_duration = BallState::kRespawnStarsTotalTicks;
     ball.star_orbit_angle = 0.0f;
@@ -1223,6 +1227,12 @@ void BallPhysics::step_fixed(BallState& ball,
             ball.show_stars = false;
         }
     }
+    if (ball.respawn_grace_ticks > 0) {
+        --ball.respawn_grace_ticks;
+    }
+    if (ball.ai_bump_lgp_lock_ticks > 0) {
+        --ball.ai_bump_lgp_lock_ticks;
+    }
     if (ball.star_orbit_ticks > 0) {
         --ball.star_orbit_ticks;
         if (ball.star_orbit_ticks == 0 && !ball.show_stars && ball.impact_count == 0) {
@@ -1749,6 +1759,7 @@ void BallPhysics::step_fixed(BallState& ball,
         !ball.death_pending &&
         !ball.needs_respawn &&
         !ball.is_stunned &&
+        ball.ai_bump_lgp_lock_ticks == 0 &&
         ball.bounce_count == 0 &&
         ball.impact_count == 0 &&
         impact_fall_distance <= ball.radius * 3.0f &&

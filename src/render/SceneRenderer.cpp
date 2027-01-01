@@ -901,7 +901,9 @@ void SceneRenderer::draw_mesh_instance(const MeshInstance& inst, int shader_mode
             const float emi_boost = (lighting_.enable_ball_spotlight && max_emi > 0.05f)
                                         ? lighting_.neon_emissive_boost
                                         : 1.0f;
-            if (!m.has_texture && max_spec >= 0.75f && m.power >= 32.0f) {
+            if (inst.spec_intensity > 0.005f) {
+                gl_.Uniform4f(uniforms_.uSurfaceParams, inst.spec_intensity, inst.spec_power, 0.0f, emi_boost);
+            } else if (!m.has_texture && max_spec >= 0.75f && m.power >= 32.0f) {
                 gl_.Uniform4f(uniforms_.uSurfaceParams, 0.55f, m.power, 0.0f, emi_boost);
             } else {
                 gl_.Uniform4f(uniforms_.uSurfaceParams, 0.0f, 24.0f, 0.0f, emi_boost);
@@ -939,7 +941,8 @@ void SceneRenderer::render(const CameraView& camera,
                            int viewport_h,
                            const std::vector<MeshInstance>& instances,
                            const RenderSettings& settings,
-                           const BlobShadow* shadow) const {
+                           const BlobShadow* shadow,
+                           std::span<const BlobShadow> extra_shadows) const {
     if (!initialized_ || viewport_w <= 0 || viewport_h <= 0) {
         return;
     }
@@ -1062,9 +1065,16 @@ void SceneRenderer::render(const CameraView& camera,
         }
     }
 
-    // Pass 3.5: Soft raycasted blob shadow beneath the player ball (draws onto static & dynamic floors)
-    if (draw_filled && shadow != nullptr && shadow->valid && settings.mode == RenderMode::TexturedLit) {
-        draw_blob_shadow(*shadow);
+    // Pass 3.5: Soft raycasted blob shadow beneath the player ball & AI 8-balls (draws onto static & dynamic floors)
+    if (draw_filled && settings.mode == RenderMode::TexturedLit) {
+        if (shadow != nullptr && shadow->valid) {
+            draw_blob_shadow(*shadow);
+        }
+        for (const auto& ex : extra_shadows) {
+            if (ex.valid) {
+                draw_blob_shadow(ex);
+            }
+        }
     }
 
     // Pass 3b: Opaque player actor meshes (e.g. Hamster-Waiting.MESH inside the ball)

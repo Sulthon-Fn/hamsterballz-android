@@ -914,6 +914,96 @@ void CollisionWorld::build_from_meshworld(const hb::core::MeshWorld& world, bool
         safespots_ = std::move(filtered_safespots);
     }
 
+    // Gently nudge standard-gravity SAFESPOTs sitting directly on cliff lips near BadBalls inward
+    // so respawning beside an 8-ball never drops players straight off the edge.
+    std::vector<hb::math::Vec3> badball_homes;
+    for (const auto& rp : world.ref_points) {
+        if (starts_with(to_upper_trimmed(rp.name), "BADBALL")) {
+            badball_homes.push_back({rp.position.x, rp.position.y, rp.position.z});
+        }
+    }
+    if (!badball_homes.empty()) {
+        constexpr float kProbeDirs[8][2] = {
+            {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f},
+            {0.70710678f, 0.70710678f}, {-0.70710678f, 0.70710678f},
+            {0.70710678f, -0.70710678f}, {-0.70710678f, -0.70710678f},
+        };
+        for (auto& sp : safespots_) {
+            if (sp.name.find("[X]") != std::string::npos ||
+                sp.name.find("[Z]") != std::string::npos) {
+                continue;
+            }
+            bool near_badball = false;
+            for (const auto& bh : badball_homes) {
+                const float d_xz = std::hypot(sp.position.x - bh.x, sp.position.z - bh.z);
+                if (d_xz <= 360.0f && std::abs(sp.position.y - bh.y) < 140.0f) {
+                    near_badball = true;
+                    break;
+                }
+            }
+            if (!near_badball) {
+                continue;
+            }
+            const auto floor_hit = raycast(
+                sp.position + hb::math::Vec3{0.0f, 30.0f, 0.0f},
+                {0.0f, -1.0f, 0.0f}, 90.0f, false);
+            if (!floor_hit.has_value() || floor_hit->normal.y <= 0.90f) {
+                continue;
+            }
+            const float floor_y = floor_hit->point.y;
+            hb::math::Vec3 out_void_vec{0.0f, 0.0f, 0.0f};
+            for (const auto& d : kProbeDirs) {
+                const hb::math::Vec3 probe{
+                    sp.position.x + d[0] * 38.0f,
+                    floor_y + 35.0f,
+                    sp.position.z + d[1] * 38.0f,
+                };
+                const auto ph = raycast(probe, {0.0f, -1.0f, 0.0f}, 70.0f, false);
+                if (!ph.has_value() || ph->point.y < floor_y - 20.0f) {
+                    out_void_vec.x += d[0];
+                    out_void_vec.z += d[1];
+                }
+            }
+            if (out_void_vec.length_sq() <= 1e-4f) {
+                continue;
+            }
+            const hb::math::Vec3 in_dir = hb::math::Vec3{-out_void_vec.x, 0.0f, -out_void_vec.z}.normalized();
+            const hb::math::Vec3 cand{
+                sp.position.x + in_dir.x * 28.0f,
+                floor_y,
+                sp.position.z + in_dir.z * 28.0f,
+            };
+            const auto cand_hit = raycast(
+                cand + hb::math::Vec3{0.0f, 35.0f, 0.0f},
+                {0.0f, -1.0f, 0.0f}, 70.0f, false);
+            const auto deep_hit = raycast(
+                hb::math::Vec3{cand.x + in_dir.x * 22.0f, floor_y + 35.0f, cand.z + in_dir.z * 22.0f},
+                {0.0f, -1.0f, 0.0f}, 70.0f, false);
+            if (!cand_hit.has_value() || cand_hit->normal.y <= 0.90f ||
+                std::abs(cand_hit->point.y - floor_y) >= 4.0f ||
+                !deep_hit.has_value() || deep_hit->normal.y <= 0.90f ||
+                std::abs(deep_hit->point.y - floor_y) >= 4.0f) {
+                continue;
+            }
+            const auto wall_sh = sweep_sphere(
+                {sp.position.x, floor_y + 27.0f, sp.position.z},
+                in_dir * 28.0f, 25.5f);
+            if (wall_sh.hit && wall_sh.normal.y <= 0.65f) {
+                continue;
+            }
+            bool safe_from_badballs = true;
+            for (const auto& bh : badball_homes) {
+                if (std::hypot(cand.x - bh.x, cand.z - bh.z) < 85.0f) {
+                    safe_from_badballs = false;
+                    break;
+                }
+            }
+            if (safe_from_badballs) {
+                sp.position = {cand.x, cand_hit->point.y, cand.z};
+            }
+        }
+    }
+
     // Compute reliable lower dead border from SAFESPOTs & N:GOAL (not just static world_bounds_.min.y),
     // and push bottom-tier E:LIMIT planes safely below the lowest valid track deck (fixes Race 11 OUT!).
     bool has_ref_floor = false;

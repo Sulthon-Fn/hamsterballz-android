@@ -84,6 +84,8 @@ struct BallState {
     static constexpr int32_t kMediumFallStarsTicks = 50;    // 0.50 s brief stars on medium fall slow
     static constexpr int32_t kStarScaleInTicks = 15;        // 0.15 s scale-in ramp
     static constexpr int32_t kStarScaleOutTicks = 22;       // 0.22 s scale-out/fade-out ramp
+    static constexpr int32_t kRespawnGraceTicks = 280;      // 2.80 s AI respawn protection (1.0s stun + 1.8s post-stun)
+    static constexpr int32_t kAiBumpLgpLockTicks = 60;      // 0.60 s freeze on LGP recording after an 8-ball bump
     static constexpr float kFatalFallHeight = 270.0f;       // fatal fall shatter threshold (0.75x of old 360.0)
     static constexpr float kMediumFallHeight = kFatalFallHeight * 0.5f;  // 135.0f: 40% slow debuff threshold
     static constexpr float kFatalImpactNormalSpeed = 10.4f;       // sqrt(0.75) * old 12.0 impact-speed shatter threshold
@@ -198,6 +200,8 @@ struct BallState {
     float alpha = 1.0f;                 // Ball+0x2FC (0.0 -> 1.0 fade-in)
     float prev_alpha = 1.0f;
     int32_t stun_timer = 0;             // Ball+0x300 (150 -> 0)
+    int32_t respawn_grace_ticks = 0;    // Anti-spawn-camp protection window vs AI 8-balls
+    int32_t ai_bump_lgp_lock_ticks = 0; // Prevents recording cliff-lip LGP immediately after an 8-ball bump
 
     int32_t dizzy_total_count = 0;
     int32_t broken_total_count = 0;
@@ -256,6 +260,9 @@ struct BallState {
     uint64_t tick_count = 0;
 
     [[nodiscard]] bool is_shattered() const noexcept { return needs_respawn; }
+    [[nodiscard]] bool has_ai_respawn_protection() const noexcept {
+        return is_stunned || respawn_grace_ticks > 0;
+    }
     [[nodiscard]] bool orbit_stars_active() const noexcept {
         return !needs_respawn && (show_stars || star_orbit_ticks > 0 || impact_count > 0);
     }

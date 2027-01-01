@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -72,6 +73,8 @@ struct MeshInstance {
     bool use_theme_recolor = false;
     GLuint override_texture_id = 0;
     std::array<float, 4> wave_params{0.0f, 0.0f, 0.0f, 0.0f};
+    float spec_intensity = 0.0f;
+    float spec_power = 24.0f;
 };
 
 /** Soft contact blob shadow projected onto the surface beneath the player ball. */
@@ -116,7 +119,8 @@ public:
                 int viewport_h,
                 const std::vector<MeshInstance>& instances,
                 const RenderSettings& settings = {},
-                const BlobShadow* shadow = nullptr) const;
+                const BlobShadow* shadow = nullptr,
+                std::span<const BlobShadow> extra_shadows = {}) const;
 
     /** Saves current GL framebuffer (vertically flipped) to PNG (via libpng) or BMP. */
     [[nodiscard]] bool save_framebuffer_png(int viewport_w,

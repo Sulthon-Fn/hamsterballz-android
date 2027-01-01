@@ -64,6 +64,93 @@ bool is_finite_vec(const hb::math::Vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
+hb::math::Vec3 rotate_xz(const hb::math::Vec3& v, float angle_rad) noexcept {
+    const float c = std::cos(angle_rad);
+    const float s = std::sin(angle_rad);
+    return {v.x * c - v.z * s, 0.0f, v.x * s + v.z * c};
+}
+
+void sweep_ai_ball_horizontal(const hb::physics::CollisionWorld& world,
+                              hb::math::Vec3& pos,
+                              hb::math::Vec3& vel,
+                              float radius,
+                              float bounce_restitution) {
+    hb::math::Vec3 rem{vel.x, 0.0f, vel.z};
+    for (int iter = 0; iter < 2; ++iter) {
+        if (rem.length_sq() <= 1e-10f) {
+            break;
+        }
+        const auto wh = world.sweep_sphere(pos, rem, radius);
+        if (!wh.hit) {
+            pos.x += rem.x;
+            pos.z += rem.z;
+            break;
+        }
+        const float n_xz_len = std::hypot(wh.normal.x, wh.normal.z);
+        const bool is_wall_or_rail =
+            (n_xz_len > 0.25f && wh.normal.y < 0.78f) ||
+            (wh.contact_point.y > (pos.y - radius) + 6.0f && wh.normal.y < 0.85f);
+        if (!is_wall_or_rail) {
+            pos.x += rem.x;
+            pos.z += rem.z;
+            break;
+        }
+        const hb::math::Vec3 wn_xz = (n_xz_len > 1e-4f)
+            ? hb::math::Vec3{wh.normal.x / n_xz_len, 0.0f, wh.normal.z / n_xz_len}
+            : hb::math::Vec3{1.0f, 0.0f, 0.0f};
+        if (wh.penetration > 0.0f) {
+            pos.x += wn_xz.x * (wh.penetration + 0.03f);
+            pos.z += wn_xz.z * (wh.penetration + 0.03f);
+        } else {
+            const float safe_toi = std::max(0.0f, wh.toi - 1e-4f);
+            pos.x += rem.x * safe_toi + wn_xz.x * 0.02f;
+            pos.z += rem.z * safe_toi + wn_xz.z * 0.02f;
+            rem *= std::max(0.0f, 1.0f - wh.toi);
+        }
+        const float vn = vel.x * wn_xz.x + vel.z * wn_xz.z;
+        if (vn < 0.0f) {
+            vel.x -= (1.0f + bounce_restitution) * vn * wn_xz.x;
+            vel.z -= (1.0f + bounce_restitution) * vn * wn_xz.z;
+        }
+        const float rem_vn = rem.x * wn_xz.x + rem.z * wn_xz.z;
+        if (rem_vn < 0.0f) {
+            rem.x -= rem_vn * wn_xz.x;
+            rem.z -= rem_vn * wn_xz.z;
+        }
+    }
+}
+
+bool has_safe_floor_at(const hb::physics::CollisionWorld& world,
+                       float x,
+                       float ref_floor_y,
+                       float z,
+                       float radius) {
+    const auto fh = world.raycast(
+        {x, ref_floor_y + radius * 1.5f, z},
+        {0.0f, -1.0f, 0.0f},
+        radius * 2.8f,
+        false);
+    return fh.has_value() && fh->normal.y > 0.40f && fh->point.y >= ref_floor_y - radius * 0.9f;
+}
+
+void apply_ai_ball_roll_from_delta(DynamicEntity& e) {
+    const hb::math::Vec3 actual_delta = e.position - e.prev_position;
+    const hb::math::Vec3 roll_up = e.flag_up
+        ? e.ground_normal.normalized({0.0f, 1.0f, 0.0f})
+        : hb::math::Vec3{0.0f, 1.0f, 0.0f};
+    const hb::math::Vec3 delta_tan = actual_delta - roll_up * actual_delta.dot(roll_up);
+    const float roll_dist = delta_tan.length();
+    if (roll_dist > 1e-4f && e.radius > 1e-3f) {
+        const hb::math::Vec3 roll_axis = roll_up.cross(delta_tan).normalized();
+        if (roll_axis.length_sq() > 0.5f) {
+            const hb::math::Quat q_delta =
+                hb::math::Quat::from_axis_angle(roll_axis, roll_dist / e.radius);
+            e.roll_quat = (q_delta * e.roll_quat).normalized();
+        }
+    }
+    e.world_rot = e.roll_quat;
+}
+
 std::optional<float> parse_float_tag(const std::vector<TagNode>& tags, std::string_view name) {
     if (const auto val = TagParser::find_child_value(tags, name)) {
         char* end = nullptr;
@@ -837,6 +924,23 @@ void DynamicWorld::reset_ball_interactions() {
                 e.world_rot = compute_entity_world_rot(e, 0.0f, e.anim_angle_secondary);
                 e.prev_world_rot = e.world_rot;
                 break;
+            case DynamicEntityKind::BadBall:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.flag_up = true;
+                e.position = e.home_pos;
+                e.prev_position = e.home_pos;
+                e.velocity = {};
+                e.ai_steer_dir = {};
+                e.ground_normal = {0.0f, 1.0f, 0.0f};
+                e.ai_fall_vel_y = 0.0f;
+                e.ai_respawn_ticks = 0;
+                e.ai_alpha = 1.0f;
+                e.prev_ai_alpha = 1.0f;
+                e.prev_world_rot = e.roll_quat;
+                e.world_rot = e.roll_quat;
+                break;
             case DynamicEntityKind::FollowBall:
                 e.sub_state = 0;
                 e.state_ticks = 0;
@@ -844,10 +948,17 @@ void DynamicWorld::reset_ball_interactions() {
                 e.flag_up = false;
                 e.path_index = 0;
                 e.velocity = {};
+                e.ai_steer_dir = {};
+                e.ground_normal = {0.0f, 1.0f, 0.0f};
+                e.ai_fall_vel_y = 0.0f;
+                e.ai_respawn_ticks = 0;
+                e.ai_alpha = 1.0f;
+                e.prev_ai_alpha = 1.0f;
                 e.position = {e.home_pos.x, e.home_pos.y + e.radius, e.home_pos.z};
                 e.prev_position = e.position;
                 e.roll_quat = hb::math::Quat::identity();
                 e.prev_world_rot = e.roll_quat;
+                e.world_rot = e.roll_quat;
                 break;
             case DynamicEntityKind::Mace:
                 e.phase = e.initial_phase;
@@ -1428,6 +1539,17 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.home_pos.y = rp.position.y + e.radius;
             e.position = e.home_pos;
             e.prev_position = e.home_pos;
+            e.roll_quat = hb::math::Quat::identity();
+            e.world_rot = e.roll_quat;
+            e.prev_world_rot = e.roll_quat;
+            e.ground_normal = {0.0f, 1.0f, 0.0f};
+            e.ai_steer_dir = {};
+            e.ai_fall_vel_y = 0.0f;
+            e.ai_respawn_ticks = 0;
+            e.ai_alpha = 1.0f;
+            e.prev_ai_alpha = 1.0f;
+            e.flag_up = true;
+            e.sub_state = 0;
             if (auto c = parse_float_tag(tags, "CHASE")) {
                 e.param_chase = *c;
             }
@@ -1443,6 +1565,15 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.home_pos = hb::math::Vec3(rp.position);
             e.position = {e.home_pos.x, e.home_pos.y + e.radius, e.home_pos.z};
             e.prev_position = e.position;
+            e.roll_quat = hb::math::Quat::identity();
+            e.world_rot = e.roll_quat;
+            e.prev_world_rot = e.roll_quat;
+            e.ground_normal = {0.0f, 1.0f, 0.0f};
+            e.ai_steer_dir = {};
+            e.ai_fall_vel_y = 0.0f;
+            e.ai_respawn_ticks = 0;
+            e.ai_alpha = 1.0f;
+            e.prev_ai_alpha = 1.0f;
             e.path_points = find_spline_points(world, "BALLPATH");
             e.path_index = 0;
             e.sub_state = 0;   // 0=DORMANT (hidden), 1=LAUNCHING, 2=CHASING, 3=FALLEN
@@ -2163,6 +2294,14 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
 }
 
 void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
+    if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
+        e.prev_position = e.position;
+        e.prev_scale = e.scale;
+        e.prev_world_rot = e.roll_quat;
+        e.world_rot = e.roll_quat;
+        e.prev_ai_alpha = e.ai_alpha;
+        return;
+    }
     e.prev_position = e.position;
     e.prev_scale = e.scale;
     advance_visual_recoil(e);
@@ -2932,6 +3071,7 @@ void DynamicWorld::step_kinematics_pre_physics() {
             e.prev_scale = e.scale;
             advance_visual_recoil(e);
             e.prev_world_rot = e.roll_quat;
+            e.prev_ai_alpha = e.ai_alpha;
             if (e.cooldown_ticks > 0) {
                 --e.cooldown_ticks;
             }
@@ -3306,6 +3446,12 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 fe.flag_up = false;
                 fe.roll_quat = hb::math::Quat::identity();
                 fe.prev_world_rot = fe.roll_quat;
+                fe.world_rot = fe.roll_quat;
+                fe.ground_normal = {0.0f, 1.0f, 0.0f};
+                fe.ai_fall_vel_y = 0.0f;
+                fe.ai_respawn_ticks = 0;
+                fe.ai_alpha = 1.0f;
+                fe.prev_ai_alpha = 1.0f;
                 fe.position = {fe.home_pos.x, fe.home_pos.y + fe.radius, fe.home_pos.z};
                 fe.prev_position = fe.position;
                 fe.prev_scale = fe.scale;
@@ -3325,6 +3471,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 } else {
                     dir = {0.0f, 0.0f, -1.0f};
                 }
+                fe.ai_steer_dir = dir;
                 fe.velocity = {
                     dir.x * kFollowBallLaunchHorizSpeed,
                     kFollowBallLaunchUpSpeed,
@@ -3381,6 +3528,65 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
         }
 
         if (e.kind == DynamicEntityKind::BadBall) {
+            const bool player_protected = ball.needs_respawn || ball.has_ai_respawn_protection();
+            const bool ai_can_hit_player = ball_interactable && !player_protected;
+            const float safe_standoff =
+                std::max(kAiRespawnSafeStandoffMin, (e.radius + ball.radius) * kAiRespawnSafeStandoffMult);
+
+            // State 2: hidden while waiting to respawn cleanly back at home_pos
+            if (e.sub_state == 2) {
+                if (e.ai_respawn_ticks > 0) {
+                    --e.ai_respawn_ticks;
+                }
+                const float dist_home_player = std::hypot(
+                    ball.position.x - e.home_pos.x, ball.position.z - e.home_pos.z);
+                if (e.ai_respawn_ticks <= 0 &&
+                    (player_protected || dist_home_player > e.radius + ball.radius + 20.0f)) {
+                    e.position = e.home_pos;
+                    e.prev_position = e.home_pos;
+                    e.velocity = {};
+                    e.ai_steer_dir = {};
+                    e.ground_normal = {0.0f, 1.0f, 0.0f};
+                    e.ai_fall_vel_y = 0.0f;
+                    e.roll_quat = hb::math::Quat::identity();
+                    e.prev_world_rot = e.roll_quat;
+                    e.world_rot = e.roll_quat;
+                    e.ai_alpha = 0.0f;
+                    e.prev_ai_alpha = 0.0f;
+                    e.sub_state = 0;
+                    e.state_ticks = 0;
+                    e.flag_up = true;
+                }
+                continue;
+            }
+
+            // State 1: falling into void under real gravity (never floats indefinitely)
+            if (e.sub_state == 1) {
+                e.ai_fall_vel_y -= kBadBallGravity;
+                e.velocity.x *= 0.992f;
+                e.velocity.z *= 0.992f;
+                e.position.x += e.velocity.x;
+                e.position.z += e.velocity.z;
+                e.position.y += e.ai_fall_vel_y;
+                e.flag_up = false;
+                apply_ai_ball_roll_from_delta(e);
+                ++e.state_ticks;
+                if (e.position.y < e.home_pos.y - kBadBallFallDespawnDepth || e.state_ticks >= 220) {
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                    e.ai_respawn_ticks = kBadBallRespawnDelayTicks;
+                    e.ai_alpha = 0.0f;
+                    e.prev_ai_alpha = 0.0f;
+                    e.velocity = {};
+                }
+                continue;
+            }
+
+            // State 0: active rolling AI with respawn disengagement, smooth steering & edge/rail safety
+            if (e.ai_alpha < 1.0f) {
+                e.ai_alpha = std::min(
+                    1.0f, e.ai_alpha + 1.0f / static_cast<float>(kBadBallRespawnFadeTicks));
+            }
 
             hb::math::Vec3 to_ball = ball.position - e.position;
             to_ball.y = 0.0f;
@@ -3388,62 +3594,170 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
             to_home.y = 0.0f;
             const float dist_ball = to_ball.length();
             const float dist_home = to_home.length();
+            const hb::math::Vec3 to_home_dir =
+                (dist_home > 1e-3f) ? (to_home * (1.0f / dist_home)) : hb::math::Vec3{};
 
-            hb::math::Vec3 desired_dir{0.0f, 0.0f, 0.0f};
-            if (ball_interactable && dist_ball < e.param_chase && dist_home < e.param_home &&
-                dist_ball > 1e-3f) {
-                desired_dir = to_ball * (1.0f / dist_ball);
-            } else if (dist_home > 4.0f) {
-                desired_dir = to_home * (1.0f / dist_home);
+            hb::math::Vec3 raw_desired_dir{0.0f, 0.0f, 0.0f};
+            float accel_gain = 0.0f;
+            if (player_protected) {
+                if (dist_ball < safe_standoff) {
+                    const hb::math::Vec3 away = (dist_ball > 1e-3f)
+                        ? (-to_ball * (1.0f / dist_ball))
+                        : ((dist_home > 1e-3f) ? to_home_dir : hb::math::Vec3{1.0f, 0.0f, 0.0f});
+                    const float home_to_player = std::hypot(
+                        ball.position.x - e.home_pos.x, ball.position.z - e.home_pos.z);
+                    hb::math::Vec3 retreat = away;
+                    if (home_to_player >= safe_standoff * 0.85f && dist_home > 6.0f) {
+                        retreat = (away * 0.55f + to_home_dir * 0.45f).normalized(away);
+                    }
+                    if (dist_home > e.param_home * 0.92f && dist_home > 1e-3f) {
+                        retreat = to_home_dir;
+                    }
+                    raw_desired_dir = retreat;
+                    accel_gain = kBadBallRetreatAccel;
+                } else if (dist_home > 6.0f) {
+                    raw_desired_dir = to_home_dir;
+                    accel_gain = kBadBallReturnAccel * std::clamp(dist_home / 45.0f, 0.20f, 1.0f);
+                }
+            } else if (ai_can_hit_player && dist_ball < e.param_chase && dist_home < e.param_home &&
+                       dist_ball > 1e-3f && std::abs(ball.position.y - e.position.y) < 160.0f) {
+                raw_desired_dir = to_ball * (1.0f / dist_ball);
+                accel_gain = kBadBallChaseAccel;
+            } else if (dist_home > 6.0f) {
+                raw_desired_dir = to_home_dir;
+                accel_gain = kBadBallReturnAccel * std::clamp(dist_home / 45.0f, 0.20f, 1.0f);
             }
 
-            e.velocity += desired_dir * 0.16f;
-            e.velocity.x *= 0.94f;
-            e.velocity.z *= 0.94f;
-            e.velocity.y = 0.0f;
-            clamp_vec_finite(e.velocity, 3.6f);
+            // Proactive cliff/edge lookahead so the 8-ball steers cleanly along decks instead of diving off
             if (!world.solid_triangles().empty()) {
-                const hb::math::Vec3 horiz_disp{e.velocity.x, 0.0f, e.velocity.z};
-                const auto wh = world.sweep_sphere(e.position, horiz_disp, e.radius);
-                if (wh.hit && wh.normal.y < 0.45f) {
-                    const hb::math::Vec3 wn = wh.normal.normalized({1.0f, 0.0f, 0.0f});
-                    if (wh.penetration > 0.0f) {
-                        e.position += wn * (wh.penetration + 0.02f);
+                const float ref_floor_y = e.position.y - e.radius;
+                const float hspd_cur = std::hypot(e.velocity.x, e.velocity.z);
+                const float look_d = e.radius * 1.15f + hspd_cur * 5.5f;
+                if (raw_desired_dir.length_sq() > 1e-4f &&
+                    !has_safe_floor_at(world, e.position.x + raw_desired_dir.x * look_d,
+                                       ref_floor_y, e.position.z + raw_desired_dir.z * look_d,
+                                       e.radius)) {
+                    constexpr float kAvoidAngles[4] = {
+                        60.0f * hb::math::kDegToRad,
+                        -60.0f * hb::math::kDegToRad,
+                        95.0f * hb::math::kDegToRad,
+                        -95.0f * hb::math::kDegToRad,
+                    };
+                    hb::math::Vec3 best_dir{};
+                    float best_score = -2.0f;
+                    const hb::math::Vec3 pref = (dist_home > 6.0f && raw_desired_dir.dot(to_home_dir) > 0.0f)
+                        ? to_home_dir
+                        : raw_desired_dir;
+                    for (float ang : kAvoidAngles) {
+                        const hb::math::Vec3 cand = rotate_xz(raw_desired_dir, ang);
+                        if (has_safe_floor_at(world, e.position.x + cand.x * look_d,
+                                              ref_floor_y, e.position.z + cand.z * look_d,
+                                              e.radius)) {
+                            const float sc = cand.dot(pref);
+                            if (sc > best_score) {
+                                best_score = sc;
+                                best_dir = cand;
+                            }
+                        }
+                    }
+                    if (best_dir.length_sq() > 1e-4f) {
+                        raw_desired_dir = best_dir;
+                    } else if (dist_home > 6.0f &&
+                               has_safe_floor_at(world, e.position.x + to_home_dir.x * look_d,
+                                                 ref_floor_y, e.position.z + to_home_dir.z * look_d,
+                                                 e.radius)) {
+                        raw_desired_dir = to_home_dir;
                     } else {
-                        e.position += horiz_disp * std::max(0.0f, wh.toi - 1e-4f);
+                        raw_desired_dir = {};
+                        accel_gain = 0.0f;
                     }
-                    const float vn = e.velocity.dot(wn);
-                    if (vn < 0.0f) {
-                        e.velocity -= wn * (1.4f * vn);
-                    }
-                } else {
-                    e.position.x += e.velocity.x;
-                    e.position.z += e.velocity.z;
                 }
-                const hb::math::Vec3 ray_origin{e.position.x, e.position.y + e.radius, e.position.z};
-                if (const auto floor_hit = world.raycast(ray_origin, {0.0f, -1.0f, 0.0f}, e.radius * 3.5f)) {
-                    e.position.y = floor_hit->point.y + e.radius;
+                if (hspd_cur > 0.35f) {
+                    const hb::math::Vec3 vel_dir{e.velocity.x / hspd_cur, 0.0f, e.velocity.z / hspd_cur};
+                    if (!has_safe_floor_at(world, e.position.x + vel_dir.x * look_d,
+                                           ref_floor_y, e.position.z + vel_dir.z * look_d,
+                                           e.radius)) {
+                        e.velocity.x *= 0.78f;
+                        e.velocity.z *= 0.78f;
+                    }
+                }
+            }
+
+            // Smooth exponential turn-rate damping & billiard rolling inertia
+            const float steer_alpha = 1.0f - std::exp(-kBadBallTurnDampRate * kDt);
+            e.ai_steer_dir.x += (raw_desired_dir.x - e.ai_steer_dir.x) * steer_alpha;
+            e.ai_steer_dir.z += (raw_desired_dir.z - e.ai_steer_dir.z) * steer_alpha;
+            e.ai_steer_dir.y = 0.0f;
+            if (accel_gain > 0.0f) {
+                e.velocity.x += e.ai_steer_dir.x * accel_gain;
+                e.velocity.z += e.ai_steer_dir.z * accel_gain;
+            }
+            e.velocity.x *= kBadBallRollingDrag;
+            e.velocity.z *= kBadBallRollingDrag;
+            e.velocity.y = 0.0f;
+            const float hspd = std::hypot(e.velocity.x, e.velocity.z);
+            if (hspd > kBadBallMaxSpeed && hspd > 1e-4f) {
+                const float soft_spd = std::max(kBadBallMaxSpeed, hspd * 0.90f);
+                const float sc = soft_spd / hspd;
+                e.velocity.x *= sc;
+                e.velocity.z *= sc;
+            }
+            clamp_vec_finite(e.velocity, 5.0f);
+
+            if (!world.solid_triangles().empty()) {
+                sweep_ai_ball_horizontal(world, e.position, e.velocity, e.radius, 0.45f);
+                const hb::math::Vec3 ray_origin{e.position.x, e.position.y + e.radius * 0.6f, e.position.z};
+                const float ray_len = e.radius * 2.5f + std::max(0.0f, -e.ai_fall_vel_y);
+                const auto floor_hit = world.raycast(ray_origin, {0.0f, -1.0f, 0.0f}, ray_len, false);
+                if (floor_hit.has_value() && floor_hit->normal.y > 0.35f) {
+                    const float target_y = floor_hit->point.y + e.radius;
+                    if (e.position.y <= target_y + 10.0f) {
+                        e.position.y = target_y;
+                        e.ai_fall_vel_y = 0.0f;
+                        e.ground_normal = floor_hit->normal.normalized({0.0f, 1.0f, 0.0f});
+                        e.flag_up = true;
+                    } else {
+                        e.ai_fall_vel_y -= kBadBallGravity;
+                        e.position.y += e.ai_fall_vel_y;
+                        e.flag_up = false;
+                    }
                 } else {
-                    e.position.y = e.home_pos.y;
+                    // Never float at home_pos.y over empty void: fall under real gravity & respawn cleanly
+                    e.sub_state = 1;
+                    e.state_ticks = 0;
+                    e.flag_up = false;
+                    e.ai_fall_vel_y -= kBadBallGravity;
+                    e.position.y += e.ai_fall_vel_y;
                 }
             } else {
                 e.position += e.velocity;
                 e.position.y = e.home_pos.y;
+                e.flag_up = true;
             }
 
-            const float disp_len = e.velocity.length();
-            if (disp_len > 1e-4f && e.radius > 1e-3f) {
-                const hb::math::Vec3 roll_axis = hb::math::Vec3{0.0f, 1.0f, 0.0f}
-                                                     .cross(e.velocity)
-                                                     .normalized();
-                if (roll_axis.length_sq() > 0.5f) {
-                    const hb::math::Quat q_delta =
-                        hb::math::Quat::from_axis_angle(roll_axis, disp_len / e.radius);
-                    e.roll_quat = (q_delta * e.roll_quat).normalized();
+            // Stuck-outside-boundary failsafe: respawn cleanly if pinned outside patrol range
+            const float post_dist_home = std::hypot(e.home_pos.x - e.position.x,
+                                                    e.home_pos.z - e.position.z);
+            if (e.sub_state == 0 && !world.solid_triangles().empty() &&
+                post_dist_home > e.param_home * 1.15f &&
+                (e.position - e.prev_position).length() < 0.25f) {
+                ++e.state_ticks;
+                if (e.state_ticks >= 180) {
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                    e.ai_respawn_ticks = 30;
+                    e.ai_alpha = 0.0f;
+                    e.prev_ai_alpha = 0.0f;
+                    e.velocity = {};
+                    continue;
                 }
+            } else if (e.sub_state == 0) {
+                e.state_ticks = 0;
             }
 
-            if (ball_interactable) {
+            apply_ai_ball_roll_from_delta(e);
+
+            if (ai_can_hit_player && e.sub_state == 0 && e.ai_alpha >= 0.85f) {
                 const hb::math::Vec3 delta = ball.position - e.position;
                 const float min_dist = ball.radius + e.radius;
                 const float dist_sq = delta.length_sq();
@@ -3453,7 +3767,12 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         (dist > 1e-3f) ? (delta * (1.0f / dist)) : hb::math::Vec3{1.0f, 0.0f, 0.0f};
                     const float overlap = min_dist - dist;
                     ball.position += n * (overlap * 0.65f);
-                    e.position -= n * (overlap * 0.35f);
+                    if (!world.solid_triangles().empty()) {
+                        hb::math::Vec3 sep_vel{-n.x * (overlap * 0.35f), 0.0f, -n.z * (overlap * 0.35f)};
+                        sweep_ai_ball_horizontal(world, e.position, sep_vel, e.radius, 0.0f);
+                    } else {
+                        e.position -= n * (overlap * 0.35f);
+                    }
 
                     const hb::math::Vec3 rel_vel = ball.velocity - e.velocity;
                     const float vn = rel_vel.dot(n);
@@ -3469,6 +3788,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     }
                     clamp_vec_finite(ball.velocity, hb::physics::BallState::kDefaultMaxSpeed * 2.4f);
                     clamp_vec_finite(e.velocity, 5.0f);
+                    ball.ai_bump_lgp_lock_ticks = hb::physics::BallState::kAiBumpLgpLockTicks;
 
                     if (e.cooldown_ticks == 0) {
                         e.cooldown_ticks = 20;
@@ -3486,11 +3806,23 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
             }
             ++e.state_ticks;
 
+            const bool player_protected = ball.needs_respawn || ball.has_ai_respawn_protection();
+            const bool ai_can_hit_player = ball_interactable && !player_protected;
+            const float safe_standoff =
+                std::max(kAiRespawnSafeStandoffMin, (e.radius + ball.radius) * kAiRespawnSafeStandoffMult);
+
             const float dist_player_xz = std::hypot(ball.position.x - e.position.x,
                                                     ball.position.z - e.position.z);
             if (e.sub_state == 2) {
                 hb::math::Vec3 target = ball.position;
-                if (e.path_points.size() >= 2) {
+                bool retreating = false;
+                if (player_protected && dist_player_xz < safe_standoff) {
+                    const hb::math::Vec3 away = (dist_player_xz > 1e-3f)
+                        ? hb::math::Vec3{e.position.x - ball.position.x, 0.0f, e.position.z - ball.position.z} * (1.0f / dist_player_xz)
+                        : hb::math::Vec3{0.0f, 0.0f, 1.0f};
+                    target = e.position + away * safe_standoff;
+                    retreating = true;
+                } else if (e.path_points.size() >= 2) {
                     while (e.path_index + 1 < e.path_points.size()) {
                         const float dx_wp = e.path_points[e.path_index].x - e.position.x;
                         const float dz_wp = e.path_points[e.path_index].z - e.position.z;
@@ -3514,7 +3846,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                             player_wp = wi;
                         }
                     }
-                    if (!ball_interactable ||
+                    if (!ai_can_hit_player ||
                         (dist_player_xz > kFollowBallDirectChaseDist && player_wp > e.path_index + 2)) {
                         const size_t look_idx = std::min(e.path_index + 2, e.path_points.size() - 1);
                         target = e.path_points[look_idx];
@@ -3528,10 +3860,16 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 } else {
                     desired_dir = {0.0f, 0.0f, 0.0f};
                 }
-                const float accel = e.flag_up ? kFollowBallAccel : (kFollowBallAccel * 0.15f);
+                const float steer_alpha = 1.0f - std::exp(-kFollowBallTurnDampRate * kDt);
+                e.ai_steer_dir.x += (desired_dir.x - e.ai_steer_dir.x) * steer_alpha;
+                e.ai_steer_dir.z += (desired_dir.z - e.ai_steer_dir.z) * steer_alpha;
+                e.ai_steer_dir.y = 0.0f;
+
+                const float base_accel = retreating ? (kFollowBallAccel * 1.1f) : kFollowBallAccel;
+                const float accel = e.flag_up ? base_accel : (base_accel * 0.15f);
                 const float drag = e.flag_up ? kFollowBallDrag : 0.992f;
-                e.velocity.x = (e.velocity.x + desired_dir.x * accel) * drag;
-                e.velocity.z = (e.velocity.z + desired_dir.z * accel) * drag;
+                e.velocity.x = (e.velocity.x + e.ai_steer_dir.x * accel) * drag;
+                e.velocity.z = (e.velocity.z + e.ai_steer_dir.z * accel) * drag;
                 const float hspd = std::hypot(e.velocity.x, e.velocity.z);
                 const float max_hspd = kFollowBallMaxSpeed * 1.15f;
                 if (hspd > max_hspd && hspd > 1e-4f) {
@@ -3542,24 +3880,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
             }
 
             if (!world.solid_triangles().empty()) {
-                const hb::math::Vec3 horiz_disp{e.velocity.x, 0.0f, e.velocity.z};
-                const auto wh = world.sweep_sphere(e.position, horiz_disp, e.radius);
-                if (wh.hit && wh.normal.y < 0.45f) {
-                    const hb::math::Vec3 wn = wh.normal.normalized({1.0f, 0.0f, 0.0f});
-                    if (wh.penetration > 0.0f) {
-                        e.position += wn * (wh.penetration + 0.02f);
-                    } else {
-                        e.position += horiz_disp * std::max(0.0f, wh.toi - 1e-4f);
-                    }
-                    const float vn = e.velocity.x * wn.x + e.velocity.z * wn.z;
-                    if (vn < 0.0f) {
-                        e.velocity.x -= 1.35f * vn * wn.x;
-                        e.velocity.z -= 1.35f * vn * wn.z;
-                    }
-                } else {
-                    e.position.x += e.velocity.x;
-                    e.position.z += e.velocity.z;
-                }
+                sweep_ai_ball_horizontal(world, e.position, e.velocity, e.radius, 0.35f);
 
                 e.velocity.y -= kFollowBallGravity;
                 const hb::math::Vec3 ray_origin{e.position.x, e.position.y + e.radius * 0.5f, e.position.z};
@@ -3570,6 +3891,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     (e.position.y + e.velocity.y) <= (floor_hit->point.y + e.radius + 1.5f)) {
                     e.position.y = floor_hit->point.y + e.radius;
                     e.velocity.y = 0.0f;
+                    e.ground_normal = floor_hit->normal.normalized({0.0f, 1.0f, 0.0f});
                     e.flag_up = true;
                     if (e.sub_state == 1 && e.state_ticks >= 20) {
                         e.sub_state = 2;
@@ -3595,20 +3917,9 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                 }
             }
 
-            const hb::math::Vec3 horiz_vel{e.velocity.x, 0.0f, e.velocity.z};
-            const float disp_len = horiz_vel.length();
-            if (disp_len > 1e-4f && e.radius > 1e-3f) {
-                const hb::math::Vec3 roll_axis = hb::math::Vec3{0.0f, 1.0f, 0.0f}
-                                                     .cross(horiz_vel)
-                                                     .normalized();
-                if (roll_axis.length_sq() > 0.5f) {
-                    const hb::math::Quat q_delta =
-                        hb::math::Quat::from_axis_angle(roll_axis, disp_len / e.radius);
-                    e.roll_quat = (q_delta * e.roll_quat).normalized();
-                }
-            }
+            apply_ai_ball_roll_from_delta(e);
 
-            if (ball_interactable) {
+            if (ai_can_hit_player) {
                 const hb::math::Vec3 delta = ball.position - e.position;
                 const float min_dist = ball.radius + e.radius;
                 const float dist_sq = delta.length_sq();
@@ -3618,7 +3929,12 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                         (dist > 1e-3f) ? (delta * (1.0f / dist)) : hb::math::Vec3{1.0f, 0.0f, 0.0f};
                     const float overlap = min_dist - dist;
                     ball.position += n * (overlap * 0.65f);
-                    e.position -= n * (overlap * 0.35f);
+                    if (!world.solid_triangles().empty()) {
+                        hb::math::Vec3 sep_vel{-n.x * (overlap * 0.35f), 0.0f, -n.z * (overlap * 0.35f)};
+                        sweep_ai_ball_horizontal(world, e.position, sep_vel, e.radius, 0.0f);
+                    } else {
+                        e.position -= n * (overlap * 0.35f);
+                    }
 
                     const hb::math::Vec3 rel_vel = ball.velocity - e.velocity;
                     const float vn = rel_vel.dot(n);
@@ -3633,6 +3949,7 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
                     }
                     clamp_vec_finite(ball.velocity, hb::physics::BallState::kDefaultMaxSpeed * 2.4f);
                     clamp_vec_finite(e.velocity, 6.0f);
+                    ball.ai_bump_lgp_lock_ticks = hb::physics::BallState::kAiBumpLgpLockTicks;
 
                     if (e.cooldown_ticks == 0) {
                         e.cooldown_ticks = 20;
@@ -4493,6 +4810,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             e.position.y <= e.home_pos.y - kFalloutMaxDropDepth + 1.0f) {
             continue;
         }
+        if (e.kind == DynamicEntityKind::BadBall && e.sub_state == 2) {
+            continue;
+        }
         if (e.kind == DynamicEntityKind::FollowBall && (e.sub_state == 0 || e.sub_state >= 3)) {
             continue;
         }
@@ -4510,16 +4830,21 @@ void DynamicWorld::collect_render_items(float interp_alpha,
 
         if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
             const hb::math::Quat ball_rot = hb::math::Quat::slerp(e.prev_world_rot, e.roll_quat, t);
+            const float vis_alpha = std::clamp(
+                e.prev_ai_alpha + (e.ai_alpha - e.prev_ai_alpha) * t, 0.0f, 1.0f);
             out_items.push_back(DynamicRenderItem{
                 e.primary_asset,
                 hb::math::Mat4::translate(pos) *
                     hb::math::Mat4::from_quat(ball_rot) *
                     hb::math::Mat4::scale(interp_scale),
-                1.0f,
+                vis_alpha,
                 false,
                 {1.0f, 1.0f, 1.0f},
                 false,
                 {},
+                {0.0f, 0.0f, 0.0f, 0.0f},
+                kEightBallSpecIntensity,
+                kEightBallSpecPower,
             });
             continue;
         }
@@ -4671,6 +4996,41 @@ void DynamicWorld::collect_render_items(float interp_alpha,
             render_item.wave_params = {kWavyAmplitude, interp_phase, max_z, inv_len};
         }
         out_items.push_back(std::move(render_item));
+    }
+}
+
+void DynamicWorld::collect_ai_ball_poses(float interp_alpha,
+                                         std::vector<AiBallShadowSample>& out_poses) const {
+    const float t = std::clamp(interp_alpha, 0.0f, 1.0f);
+    for (const auto& e : entities_) {
+        if (!e.active) {
+            continue;
+        }
+        if (e.kind == DynamicEntityKind::BadBall) {
+            if (e.sub_state == 2) {
+                continue;
+            }
+        } else if (e.kind == DynamicEntityKind::FollowBall) {
+            if (e.sub_state == 0 || e.sub_state >= 3) {
+                continue;
+            }
+        } else {
+            continue;
+        }
+        const hb::math::Vec3 pos = hb::math::Vec3::lerp(e.prev_position, e.position, t);
+        const float s0 = e.prev_scale * e.prev_visual_scale_mult;
+        const float s1 = e.scale * e.visual_scale_mult;
+        const float interp_scale = s0 + (s1 - s0) * t;
+        const float vis_alpha = std::clamp(
+            e.prev_ai_alpha + (e.ai_alpha - e.prev_ai_alpha) * t, 0.0f, 1.0f);
+        if (vis_alpha <= 0.05f) {
+            continue;
+        }
+        out_poses.push_back(AiBallShadowSample{
+            pos,
+            kBadBallMeshBaseRadius * interp_scale,
+            vis_alpha,
+        });
     }
 }
 

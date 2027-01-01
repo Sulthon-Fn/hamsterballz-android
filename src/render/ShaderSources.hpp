@@ -216,7 +216,9 @@ void main() {
         if (specIntensity > 0.005) {
             vec3 specTint = (matSpecPeak > 0.05) ? srgbToLinear(uMatSpecular.rgb) : vec3(1.0);
             float spec = pow(max(dot(N, H), 0.0), specPower) * specIntensity * uSpecScale;
-            specLin += specTint * lightLin * (uLightProfile.y * spec);
+            vec3 fillH = normalize(fillDir + V);
+            float fillSpec = pow(max(dot(N, fillH), 0.0), max(specPower * 0.55, 16.0)) * (specIntensity * 0.18) * uSpecScale;
+            specLin += specTint * lightLin * (uLightProfile.y * (spec + fillSpec));
         } else if (matSpecPeak > 0.02) {
             float spec = pow(max(dot(N, H), 0.0), max(uMatPower, 18.0)) * 0.22 * uSpecScale;
             specLin += srgbToLinear(uMatSpecular.rgb) * lightLin * (uLightProfile.y * spec);

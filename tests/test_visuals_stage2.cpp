@@ -254,6 +254,16 @@ void test_ball_shadow_math() {
     expect_true(sh_grav.valid, "Shifted-gravity shadow hits +X wall");
     expect_near(sh_grav.position.x, 100.0f, 0.1f, "Shifted-gravity shadow x=100");
     expect_near(sh_grav.normal.x, -1.0f, 0.05f, "Shifted-gravity shadow normal points -X");
+
+    // AI 8-ball (r = 35.0) dynamic floor shadow
+    const auto sh_8ball = hb::render::compute_ball_shadow(
+        {0.0f, 35.0f, 0.0f}, {0.0f, -1.0f, 0.0f}, 35.0f, 1.0f, false, flat_cw, no_dyn);
+    expect_true(sh_8ball.valid, "8-ball grounded shadow is valid");
+    expect_true(sh_8ball.radius > sh_ground.radius, "8-ball shadow scales larger than player ball shadow");
+    expect_near(sh_8ball.position.y, 0.0f, 0.05f, "8-ball shadow hits y=0");
+    const auto sh_8ball_void = hb::render::compute_ball_shadow(
+        {2000.0f, 35.0f, 2000.0f}, {0.0f, -1.0f, 0.0f}, 35.0f, 1.0f, false, flat_cw, no_dyn);
+    expect_true(!sh_8ball_void.valid, "8-ball shadow disappears over empty void");
 }
 
 void test_lighting_and_material_classification() {

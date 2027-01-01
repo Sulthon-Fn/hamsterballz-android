@@ -779,6 +779,8 @@ int main(int argc, char** argv) {
                     item.use_theme_recolor,
                     override_tex,
                     item.wave_params,
+                    item.spec_intensity,
+                    item.spec_power,
                 });
             }
         }
@@ -922,6 +924,8 @@ int main(int argc, char** argv) {
     };
 
     std::vector<hb::physics::DynamicColliderInstance> scratch_shadow_colliders;
+    std::vector<hb::game::AiBallShadowSample> scratch_ai_poses;
+    std::vector<hb::render::BlobShadow> scratch_ai_shadows;
     auto compute_ball_blob_shadow = [&](float interp_alpha) -> hb::render::BlobShadow {
         hb::render::BlobShadow sh;
         scratch_shadow_colliders.clear();
@@ -941,6 +945,32 @@ int main(int argc, char** argv) {
         sh.opacity = params.opacity;
         sh.softness = params.softness;
         return sh;
+    };
+    auto compute_ai_ball_blob_shadows = [&](float interp_alpha) {
+        scratch_ai_poses.clear();
+        scratch_ai_shadows.clear();
+        dynamic_world.collect_ai_ball_poses(interp_alpha, scratch_ai_poses);
+        scratch_ai_shadows.reserve(scratch_ai_poses.size());
+        for (const auto& pose : scratch_ai_poses) {
+            const auto params = hb::render::compute_ball_shadow(
+                pose.position,
+                {0.0f, -1.0f, 0.0f},
+                pose.radius,
+                pose.alpha,
+                false,
+                collision_world,
+                scratch_shadow_colliders);
+            if (params.valid) {
+                scratch_ai_shadows.push_back(hb::render::BlobShadow{
+                    true,
+                    params.position,
+                    params.normal,
+                    params.radius,
+                    params.opacity,
+                    params.softness,
+                });
+            }
+        }
     };
 
     // 7. Offscreen verification screenshot path
@@ -987,8 +1017,9 @@ int main(int argc, char** argv) {
         cam_view.focus_up = ball.interpolated_up_dir(1.0f);
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(1.0f);
+        compute_ai_ball_blob_shadows(1.0f);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
-        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f, cam_view.camera_pos), render_settings, &blob_shadow);
+        renderer.render(cam_view, opts.width, opts.height, build_ball_instances(1.0f, cam_view.camera_pos), render_settings, &blob_shadow, scratch_ai_shadows);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, opts.width, opts.height);
         } else {
@@ -1594,8 +1625,9 @@ int main(int argc, char** argv) {
         cam_view.focus_up = ball.interpolated_up_dir(interp);
 
         const hb::render::BlobShadow blob_shadow = compute_ball_blob_shadow(interp);
+        compute_ai_ball_blob_shadows(interp);
         render_settings.hidden_visual_group_mask = dynamic_world.hidden_visual_group_mask();
-        renderer.render(cam_view, win_w, win_h, build_ball_instances(interp, cam_view.camera_pos), render_settings, &blob_shadow);
+        renderer.render(cam_view, win_w, win_h, build_ball_instances(interp, cam_view.camera_pos), render_settings, &blob_shadow, scratch_ai_shadows);
         if (race_controller.phase() == hb::game::RacePhase::LevelSelect) {
             hud_renderer.render_level_select(level_menu, race_controller, win_w, win_h);
         } else {

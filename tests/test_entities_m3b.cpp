@@ -8510,6 +8510,335 @@ void test_race15_cpa_curved_track_adhesion_and_dropoff() {
 #endif
 }
 
+void test_eightball_respawn_protection_smooth_roll_and_rail_safety() {
+    auto add_quad = [](hb::core::MeshWorld& mw, const std::string& name,
+                       const hb::math::Vec3& a, const hb::math::Vec3& b,
+                       const hb::math::Vec3& c, const hb::math::Vec3& d) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        const hb::math::Vec3 n = (b - a).cross(c - a).normalized({0.0f, 1.0f, 0.0f});
+        for (const auto& p : {a, b, c, d}) {
+            hb::core::MeshVertex v{};
+            v.x = p.x; v.y = p.y; v.z = p.z;
+            v.nx = n.x; v.ny = n.y; v.nz = n.z;
+            mw.vertices.push_back(v);
+        }
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.indices = {base, base + 1U, base + 2U, base, base + 2U, base + 3U};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    auto quat_norm = [](const hb::math::Quat& q) {
+        return std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    };
+
+    // A. Anti Spawn-Camp / Respawn Grace Protection, AI-Bump LGP Lock & Reset
+    {
+        hb::core::MeshWorld mw;
+        // Deck from X=-400..400, Z=-400..400 with void beyond
+        add_quad(mw, "Deck",
+                 {-400.0f, 0.0f, -400.0f}, {-400.0f, 0.0f, 400.0f},
+                 {400.0f, 0.0f, 400.0f}, {400.0f, 0.0f, -400.0f});
+        mw.ref_points.push_back(make_ref("SAFESPOT", 0.0f, 0.0f, -350.0f));
+        mw.ref_points.push_back(make_ref("BADBALL <CHASE>250</CHASE><HOME>400</HOME>", 40.0f, 0.0f, -350.0f));
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level2");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::BadBall) == 1);
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, -350.0f});
+        EXPECT_TRUE(hb::physics::BallPhysics::respawn_at_safespot(ball, cw));
+        EXPECT_TRUE(ball.has_ai_respawn_protection());
+        EXPECT_TRUE(ball.respawn_grace_ticks == hb::physics::BallState::kRespawnGraceTicks);
+
+        // Step 180 ticks (1.0s stun + 0.8s post-stun grace) WITHOUT calling reset_ball_interactions()
+        std::vector<hb::game::GameEvent> evs;
+        int32_t bonus = 0;
+        const hb::math::Vec3 spawn_pos = ball.position;
+        for (int t = 0; t < 180; ++t) {
+            evs.clear();
+            dw.step_kinematics_pre_physics();
+            hb::physics::BallPhysics::step_fixed(ball, cw);
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            EXPECT_TRUE(!has_event(evs, hb::game::GameEvent::Kind::BumperHit));
+            EXPECT_TRUE(!ball.death_pending && !ball.needs_respawn);
+            EXPECT_TRUE(ball.position.y > -5.0f);
+        }
+        const float dist_after_grace_mid =
+            std::hypot(dw.entities()[0].position.x - spawn_pos.x,
+                       dw.entities()[0].position.z - spawn_pos.z);
+        EXPECT_TRUE(dist_after_grace_mid > 115.0f);
+
+        // Advance past respawn_grace_ticks (total > 285) then verify normal bump & LGP lock work again
+        for (int t = 0; t < 120; ++t) {
+            dw.step_kinematics_pre_physics();
+            hb::physics::BallPhysics::step_fixed(ball, cw);
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(!ball.has_ai_respawn_protection());
+        const auto& bb = dw.entities()[0];
+        ball.position = bb.position + hb::math::Vec3{-(ball.radius + bb.radius - 4.0f), 0.0f, 0.0f};
+        ball.velocity = {1.0f, 0.0f, 0.0f};
+        evs.clear();
+        dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+        EXPECT_TRUE(has_event(evs, hb::game::GameEvent::Kind::BumperHit));
+        EXPECT_TRUE(ball.ai_bump_lgp_lock_ticks > 0);
+
+        // LGP must stay locked right after an 8-ball bump
+        const hb::math::Vec3 locked_lgp = ball.last_grounded_pos;
+        ball.position = {380.0f, 26.5f, -380.0f};
+        ball.velocity = {};
+        ball.bounce_count = 0;
+        ball.impact_count = 0;
+        hb::physics::BallPhysics::step_fixed(ball, cw);
+        EXPECT_TRUE((ball.last_grounded_pos - locked_lgp).length() < 1e-4f);
+
+        // reset_ball_interactions() snaps BadBall cleanly back to home_pos with prev == curr
+        dw.reset_ball_interactions();
+        const auto& bb_reset = dw.entities()[0];
+        EXPECT_TRUE((bb_reset.position - bb_reset.home_pos).length() < 1e-4f);
+        EXPECT_TRUE((bb_reset.prev_position - bb_reset.position).length() < 1e-4f);
+        EXPECT_TRUE(std::abs(bb_reset.prev_world_rot.dot(bb_reset.roll_quat)) > 0.9999f);
+    }
+
+    // B. Smooth Sub-Frame Interpolation, Turn Damping, Glossy Metadata & True 3D Quaternion Roll
+    {
+        hb::core::MeshWorld mw;
+        add_quad(mw, "Flat",
+                 {-800.0f, 0.0f, -800.0f}, {-800.0f, 0.0f, 800.0f},
+                 {800.0f, 0.0f, 800.0f}, {800.0f, 0.0f, -800.0f});
+        mw.ref_points.push_back(make_ref("BADBALL <CHASE>500</CHASE><HOME>700</HOME>", 0.0f, 0.0f, 0.0f));
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level2");
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {260.0f, 26.5f, 0.0f});
+        int32_t bonus = 0;
+        float total_dist = 0.0f;
+        for (int t = 0; t < 30; ++t) {
+            dw.step_kinematics_pre_physics();
+            const hb::math::Vec3 p_prev = dw.entities()[0].position;
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            total_dist += (dw.entities()[0].position - p_prev).length();
+        }
+        const auto& bb = dw.entities()[0];
+        EXPECT_TRUE(total_dist > 20.0f);
+        EXPECT_TRUE(std::abs(quat_norm(bb.roll_quat) - 1.0f) < 1e-3f);
+        const float expected_angle = total_dist / bb.radius;
+        const float actual_angle = 2.0f * std::acos(std::clamp(std::abs(bb.roll_quat.w), 0.0f, 1.0f));
+        EXPECT_TRUE(std::abs(actual_angle - expected_angle) < 0.08f);
+
+        std::vector<hb::game::DynamicRenderItem> it0, it5, it1;
+        dw.collect_render_items(0.0f, it0);
+        dw.collect_render_items(0.5f, it5);
+        dw.collect_render_items(1.0f, it1);
+        EXPECT_TRUE(it0.size() == 1 && it5.size() == 1 && it1.size() == 1);
+        const hb::math::Vec3 p0{it0[0].model_matrix.at(3, 0), it0[0].model_matrix.at(3, 1), it0[0].model_matrix.at(3, 2)};
+        const hb::math::Vec3 pm{it5[0].model_matrix.at(3, 0), it5[0].model_matrix.at(3, 1), it5[0].model_matrix.at(3, 2)};
+        const hb::math::Vec3 p1{it1[0].model_matrix.at(3, 0), it1[0].model_matrix.at(3, 1), it1[0].model_matrix.at(3, 2)};
+        EXPECT_TRUE((pm - (p0 + p1) * 0.5f).length() < 1e-3f);
+        EXPECT_TRUE(is_finite_mat4(it5[0].model_matrix));
+        EXPECT_TRUE(it5[0].spec_intensity >= 0.75f && it5[0].spec_power >= 48.0f);
+
+        std::vector<hb::game::AiBallShadowSample> poses;
+        dw.collect_ai_ball_poses(0.5f, poses);
+        EXPECT_TRUE(poses.size() == 1);
+        EXPECT_TRUE((poses[0].position - pm).length() < 1e-3f);
+        EXPECT_TRUE(std::abs(poses[0].radius - bb.radius) < 1e-3f);
+
+        // Sudden 180-degree target reversal decelerates smoothly without spike/snap or NaN
+        ball.position = {-300.0f, 26.5f, 0.0f};
+        for (int t = 0; t < 15; ++t) {
+            const hb::math::Vec3 v_before = dw.entities()[0].velocity;
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            const hb::math::Vec3 v_after = dw.entities()[0].velocity;
+            EXPECT_TRUE(is_finite_vec3(v_after));
+            EXPECT_TRUE((v_after - v_before).length() < 0.8f);
+        }
+
+        // Blocked stationary against a vertical wall: roll_quat does NOT spin in place
+        hb::core::MeshWorld wall_mw;
+        add_quad(wall_mw, "Flat",
+                 {-400.0f, 0.0f, -400.0f}, {-400.0f, 0.0f, 400.0f},
+                 {400.0f, 0.0f, 400.0f}, {400.0f, 0.0f, -400.0f});
+        add_quad(wall_mw, "S:Wall",
+                 {36.0f, 0.0f, -200.0f}, {36.0f, 0.0f, 200.0f},
+                 {36.0f, 120.0f, 200.0f}, {36.0f, 120.0f, -200.0f});
+        wall_mw.ref_points.push_back(make_ref("BADBALL <CHASE>400</CHASE><HOME>500</HOME>", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld wall_cw;
+        wall_cw.build_from_meshworld(wall_mw);
+        hb::game::DynamicWorld wall_dw;
+        wall_dw.build_from_meshworld(wall_mw, "Level2");
+        hb::physics::BallPhysics::reset(ball, {180.0f, 26.5f, 0.0f});
+        for (int t = 0; t < 20; ++t) {
+            wall_dw.step_kinematics_pre_physics();
+            wall_dw.step_interactions_post_physics(ball, wall_cw, bonus, nullptr);
+        }
+        const hb::math::Quat q_blocked_a = wall_dw.entities()[0].roll_quat;
+        for (int t = 0; t < 15; ++t) {
+            wall_dw.step_kinematics_pre_physics();
+            wall_dw.step_interactions_post_physics(ball, wall_cw, bonus, nullptr);
+        }
+        const hb::math::Quat q_blocked_b = wall_dw.entities()[0].roll_quat;
+        EXPECT_TRUE(std::abs(q_blocked_a.dot(q_blocked_b)) > 0.9995f);
+    }
+
+    // C. Rail Containment (curved ny ~ 0.48 rail) & Void Fall / Clean Respawn
+    {
+        // Rounded rail ramp tilted so normal.y ~ 0.48 at Z=120
+        hb::core::MeshWorld rail_mw;
+        add_quad(rail_mw, "Deck",
+                 {-400.0f, 0.0f, -400.0f}, {-400.0f, 0.0f, 130.0f},
+                 {400.0f, 0.0f, 130.0f}, {400.0f, 0.0f, -400.0f});
+        add_quad(rail_mw, "CurvedRail",
+                 {-400.0f, 0.0f, 120.0f}, {400.0f, 0.0f, 120.0f},
+                 {400.0f, 90.0f, 169.0f}, {-400.0f, 90.0f, 169.0f});
+        rail_mw.ref_points.push_back(make_ref("BADBALL <CHASE>400</CHASE><HOME>500</HOME>", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld rail_cw;
+        rail_cw.build_from_meshworld(rail_mw);
+        hb::game::DynamicWorld rail_dw;
+        rail_dw.build_from_meshworld(rail_mw, "Level2");
+
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {0.0f, 26.5f, 260.0f});
+        int32_t bonus = 0;
+        for (int t = 0; t < 160; ++t) {
+            rail_dw.step_kinematics_pre_physics();
+            rail_dw.step_interactions_post_physics(ball, rail_cw, bonus, nullptr);
+        }
+        EXPECT_TRUE(rail_dw.entities()[0].position.z < 125.0f);
+        EXPECT_TRUE(rail_dw.entities()[0].flag_up);
+        EXPECT_TRUE(rail_dw.entities()[0].sub_state == 0);
+
+        // Void fall -> hidden waiting -> clean fade-in respawn at home_pos
+        hb::core::MeshWorld void_mw;
+        add_quad(void_mw, "FarDeck",
+                 {2000.0f, 0.0f, 2000.0f}, {2000.0f, 0.0f, 2200.0f},
+                 {2200.0f, 0.0f, 2200.0f}, {2200.0f, 0.0f, 2000.0f});
+        void_mw.ref_points.push_back(make_ref("BADBALL", 0.0f, 0.0f, 0.0f));
+        hb::physics::CollisionWorld void_cw;
+        void_cw.build_from_meshworld(void_mw);
+        hb::game::DynamicWorld void_dw;
+        void_dw.build_from_meshworld(void_mw, "Level2");
+        hb::physics::BallPhysics::reset(ball, {2050.0f, 26.5f, 2050.0f});
+        bool saw_falling = false;
+        bool saw_waiting = false;
+        bool saw_respawn_fade = false;
+        for (int t = 0; t < 260; ++t) {
+            void_dw.step_kinematics_pre_physics();
+            void_dw.step_interactions_post_physics(ball, void_cw, bonus, nullptr);
+            const auto& vb = void_dw.entities()[0];
+            if (vb.sub_state == 1) saw_falling = true;
+            if (vb.sub_state == 2) saw_waiting = true;
+            if (saw_waiting && vb.sub_state == 0 && vb.ai_alpha < 0.5f) {
+                saw_respawn_fade = true;
+                EXPECT_TRUE((vb.position - vb.home_pos).length() < 1e-3f);
+                EXPECT_TRUE((vb.prev_position - vb.home_pos).length() < 1e-3f);
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_falling && saw_waiting && saw_respawn_fade);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // D. Real Level2 (Intermediate Race) & Level6 (Odd Race) safety checks
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path l2_path = levels_dir / "Level2.MESHWORLD";
+        if (fs::exists(l2_path)) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(l2_path.string());
+            EXPECT_TRUE(wres.ok);
+            if (wres.ok) {
+                hb::physics::CollisionWorld cw;
+                cw.build_from_meshworld(wres.world);
+                hb::game::DynamicWorld dw;
+                dw.build_from_meshworld(wres.world, "Level2");
+                EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::BadBall) == 1);
+                const hb::math::Vec3 home = dw.entities()[0].home_pos;
+
+                // SAFESPOTs near Level2 BadBall should be nudged off the 30u -Z cliff lip
+                const float dirs[8][2] = {
+                    {1.0f, 0.0f}, {-1.0f, 0.0f}, {0.0f, 1.0f}, {0.0f, -1.0f},
+                    {0.70710678f, 0.70710678f}, {-0.70710678f, 0.70710678f},
+                    {0.70710678f, -0.70710678f}, {-0.70710678f, -0.70710678f},
+                };
+                int checked_spots = 0;
+                for (const auto& sp : cw.safespots()) {
+                    if ((sp.position - home).length() <= 350.0f) {
+                        ++checked_spots;
+                        float min_edge = 999.0f;
+                        for (const auto& d : dirs) {
+                            for (float sd = 15.0f; sd <= 120.0f; sd += 15.0f) {
+                                const auto fh = cw.raycast(
+                                    {sp.position.x + d[0] * sd, sp.position.y + 40.0f, sp.position.z + d[1] * sd},
+                                    {0.0f, -1.0f, 0.0f}, 100.0f);
+                                if (!fh.has_value()) {
+                                    min_edge = std::min(min_edge, sd);
+                                    break;
+                                }
+                            }
+                        }
+                        EXPECT_TRUE(min_edge >= 45.0f);
+                    }
+                }
+                EXPECT_TRUE(checked_spots >= 1);
+
+                // Driving BadBall toward purple rail / -Z edge never leaves it floating over void
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {home.x - 160.0f, home.y, home.z - 280.0f});
+                int32_t bonus = 0;
+                for (int t = 0; t < 200; ++t) {
+                    dw.step_kinematics_pre_physics();
+                    dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+                    const auto& bb = dw.entities()[0];
+                    if (bb.sub_state == 0) {
+                        const auto fh = cw.raycast(
+                            {bb.position.x, bb.position.y + bb.radius, bb.position.z},
+                            {0.0f, -1.0f, 0.0f}, bb.radius * 3.0f);
+                        EXPECT_TRUE(fh.has_value());
+                    }
+                }
+            }
+        }
+
+        const fs::path l6_path = levels_dir / "Level6.MESHWORLD";
+        if (fs::exists(l6_path)) {
+            const auto wres = hb::core::MeshWorldLoader::load_from_file(l6_path.string());
+            EXPECT_TRUE(wres.ok);
+            if (wres.ok) {
+                hb::physics::CollisionWorld cw;
+                cw.build_from_meshworld(wres.world);
+                hb::game::DynamicWorld dw;
+                dw.build_from_meshworld(wres.world, "Level6");
+                // Mini BadBall near SAFESPOT(A) (67.2u away) must disengage without hitting respawning player
+                hb::physics::BallState ball;
+                hb::physics::BallPhysics::reset(ball, {-236.73f, -1459.0f, -2328.61f});
+                ball.safespot_filter = "(A";
+                EXPECT_TRUE(hb::physics::BallPhysics::respawn_at_safespot(ball, cw));
+                std::vector<hb::game::GameEvent> evs;
+                int32_t bonus = 0;
+                for (int t = 0; t < 150; ++t) {
+                    evs.clear();
+                    dw.step_kinematics_pre_physics();
+                    hb::physics::BallPhysics::step_fixed(ball, cw);
+                    dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+                    EXPECT_TRUE(!has_event(evs, hb::game::GameEvent::Kind::BumperHit));
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -8559,6 +8888,7 @@ int main() {
     test_subframe_interpolation_and_fluid_obstacle_motion();
     test_race8_sawblade_sweep_orientation_and_shatter();
     test_race15_cpa_curved_track_adhesion_and_dropoff();
+    test_eightball_respawn_protection_smooth_roll_and_rail_safety();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";
