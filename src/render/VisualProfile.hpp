@@ -176,4 +176,11 @@ struct BallShadowParams {
 [[nodiscard]] hb::core::MeshModel build_race10_extruded_sawblade_model(
     const hb::core::MeshWorld* source_world = nullptr);
 
+/**
+ * Builds a smooth 3D machined golden-chrome sphere mesh (base radius 25.0u) with
+ * brushed silver-steel equatorial/meridian bands so 3D quaternion rolling reads clearly
+ * for the 3 pipe-launched chrome balls in Race 9 (ODD RACE / Level6.MESHWORLD).
+ */
+[[nodiscard]] hb::core::MeshModel build_race9_chrome_ball_model();
+
 }  // namespace hb::render

@@ -8971,6 +8971,221 @@ void test_race15_looper_and_rotator_speed_tuning() {
 #endif
 }
 
+void test_race9_three_pipe_chrome_balls_launch_respawn_and_grace() {
+    auto add_quad = [](hb::core::MeshWorld& mw, const std::string& name,
+                       const hb::math::Vec3& a, const hb::math::Vec3& b,
+                       const hb::math::Vec3& c, const hb::math::Vec3& d) {
+        const uint32_t base = static_cast<uint32_t>(mw.vertices.size());
+        const hb::math::Vec3 n = (b - a).cross(c - a).normalized({0.0f, 1.0f, 0.0f});
+        for (const auto& p : {a, b, c, d}) {
+            hb::core::MeshVertex v{};
+            v.x = p.x; v.y = p.y; v.z = p.z;
+            v.nx = n.x; v.ny = n.y; v.nz = n.z;
+            mw.vertices.push_back(v);
+        }
+        hb::core::MeshGeom g;
+        g.name = name;
+        g.indices = {base, base + 1U, base + 2U, base, base + 2U, base + 3U};
+        g.triangle_count = 2;
+        mw.geoms.push_back(std::move(g));
+    };
+
+    auto quat_norm = [](const hb::math::Quat& q) {
+        return std::sqrt(q.w * q.w + q.x * q.x + q.y * q.y + q.z * q.z);
+    };
+
+    // 1. CI-safe synthetic 3-pipe arena verification
+    {
+        hb::core::MeshWorld mw;
+        add_quad(mw, "Deck",
+                 {-450.0f, 0.0f, -450.0f}, {-450.0f, 0.0f, 450.0f},
+                 {450.0f, 0.0f, 450.0f}, {450.0f, 0.0f, -450.0f});
+        mw.ref_points.push_back(make_ref("LAUNCH01", -200.0f, 16.0f, -150.0f));
+        mw.ref_points.push_back(make_ref("LAUNCH02", -200.0f, 16.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("LAUNCH03", -200.0f, 16.0f, 150.0f));
+        mw.ref_points.push_back(make_ref("CHROMESHADOW", 150.0f, 0.0f, 0.0f));
+        mw.ref_points.push_back(make_ref("SAFESPOT", 100.0f, 0.0f, 0.0f));
+
+        hb::physics::CollisionWorld cw;
+        cw.build_from_meshworld(mw);
+        hb::game::DynamicWorld dw;
+        dw.build_from_meshworld(mw, "Level6");
+        EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::PipeBall) == 3);
+
+        // Staggered launch: tick 30 only LAUNCH01 is emerging; by tick 300 all 3 landed on deck
+        hb::physics::BallState ball;
+        hb::physics::BallPhysics::reset(ball, {2000.0f, 2000.0f, 2000.0f});
+        int32_t bonus = 0;
+        int launch_order[3] = {-1, -1, -1};
+        int launch_seen = 0;
+        for (int t = 0; t < 310; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::PipeBall) == 3);
+            for (size_t i = 0; i < 3; ++i) {
+                const auto& pe = dw.entities()[i];
+                EXPECT_TRUE(is_finite_vec3(pe.position) && is_finite_vec3(pe.velocity));
+                if (pe.sub_state == 1) {
+                    bool already = false;
+                    for (int k = 0; k < launch_seen; ++k) {
+                        if (launch_order[k] == static_cast<int>(i)) already = true;
+                    }
+                    if (!already && launch_seen < 3) {
+                        launch_order[launch_seen++] = static_cast<int>(i);
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(launch_seen == 3);
+        EXPECT_TRUE(launch_order[0] == 0 && launch_order[1] == 1 && launch_order[2] == 2);
+        for (size_t i = 0; i < 3; ++i) {
+            const auto& pe = dw.entities()[i];
+            EXPECT_TRUE(pe.sub_state == 3 && pe.flag_up);
+            EXPECT_TRUE(std::abs(pe.position.y - pe.radius) < 1.5f);
+            EXPECT_TRUE(std::abs(quat_norm(pe.roll_quat) - 1.0f) < 1e-3f);
+            EXPECT_TRUE(std::abs(pe.roll_quat.w - 1.0f) > 1e-3f);
+        }
+
+        // Sub-frame interpolation & shadow pose parity for all 3 active chrome balls
+        std::vector<hb::game::DynamicRenderItem> it0, it5, it1;
+        dw.collect_render_items(0.0f, it0);
+        dw.collect_render_items(0.5f, it5);
+        dw.collect_render_items(1.0f, it1);
+        std::vector<hb::game::AiBallShadowSample> poses;
+        dw.collect_ai_ball_poses(0.5f, poses);
+        EXPECT_TRUE(it0.size() == 3 && it5.size() == 3 && it1.size() == 3 && poses.size() == 3);
+        for (size_t i = 0; i < 3; ++i) {
+            const hb::math::Vec3 p0{it0[i].model_matrix.at(3, 0), it0[i].model_matrix.at(3, 1), it0[i].model_matrix.at(3, 2)};
+            const hb::math::Vec3 pm{it5[i].model_matrix.at(3, 0), it5[i].model_matrix.at(3, 1), it5[i].model_matrix.at(3, 2)};
+            const hb::math::Vec3 p1{it1[i].model_matrix.at(3, 0), it1[i].model_matrix.at(3, 1), it1[i].model_matrix.at(3, 2)};
+            EXPECT_TRUE((pm - (p0 + p1) * 0.5f).length() < 1e-3f);
+            EXPECT_TRUE((poses[i].position - pm).length() < 1e-3f);
+            EXPECT_TRUE(it5[i].spec_intensity >= 0.85f && it5[i].spec_power >= 64.0f);
+            EXPECT_TRUE(is_finite_mat4(it5[i].model_matrix));
+        }
+
+        // Falling off the void edge despawns and cleanly re-launches with prev == curr (no streak)
+        auto& b0 = dw.entities_mut()[0];
+        b0.position = {900.0f, 24.0f, 0.0f};
+        b0.prev_position = b0.position;
+        b0.velocity = {2.0f, 0.0f, 0.0f};
+        bool saw_fall = false;
+        bool saw_wait = false;
+        bool saw_relaunch_snap = false;
+        for (int t = 0; t < 260; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+            EXPECT_TRUE(dw.count_kind(hb::game::DynamicEntityKind::PipeBall) == 3);
+            const auto& pe = dw.entities()[0];
+            if (pe.position.y < -100.0f) saw_fall = true;
+            if (saw_fall && pe.sub_state == 0) saw_wait = true;
+            if (saw_wait && pe.sub_state == 1) {
+                saw_relaunch_snap = ((pe.position - pe.prev_position).length() < 1e-3f);
+                break;
+            }
+        }
+        EXPECT_TRUE(saw_fall && saw_wait && saw_relaunch_snap);
+
+        // Respawn grace protection: PipeBall retreats without hitting player; normal Clink bump after expiry
+        for (int t = 0; t < 160; ++t) {
+            dw.step_kinematics_pre_physics();
+            dw.step_interactions_post_physics(ball, cw, bonus, nullptr);
+        }
+        auto& active_pb = dw.entities_mut()[1];
+        active_pb.sub_state = 3;
+        active_pb.ai_alpha = 1.0f;
+        active_pb.position = {140.0f, 24.0f, 0.0f};
+        active_pb.prev_position = active_pb.position;
+        hb::physics::BallPhysics::reset(ball, {100.0f, 26.5f, 0.0f});
+        EXPECT_TRUE(hb::physics::BallPhysics::respawn_at_safespot(ball, cw));
+        std::vector<hb::game::GameEvent> evs;
+        for (int t = 0; t < 120; ++t) {
+            evs.clear();
+            dw.step_kinematics_pre_physics();
+            hb::physics::BallPhysics::step_fixed(ball, cw);
+            dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+            for (const auto& ev : evs) {
+                EXPECT_TRUE(ev.sfx_hint != "Clink");
+            }
+        }
+        ball.is_stunned = false;
+        ball.respawn_grace_ticks = 0;
+        ball.position = active_pb.position + hb::math::Vec3{-(ball.radius + active_pb.radius - 4.0f), 0.0f, 0.0f};
+        ball.velocity = {1.0f, 0.0f, 0.0f};
+        evs.clear();
+        dw.step_interactions_post_physics(ball, cw, bonus, &evs);
+        bool saw_clink = false;
+        for (const auto& ev : evs) {
+            if (ev.sfx_hint == "Clink") saw_clink = true;
+        }
+        EXPECT_TRUE(saw_clink);
+    }
+
+#if defined(HAMSTERBALL_ASSETS_DIR)
+    // 2. Real Level6.MESHWORLD (ODD RACE) 3-pipe chrome balls & Level10 exclusion check
+    {
+        namespace fs = std::filesystem;
+        const fs::path levels_dir = fs::path(HAMSTERBALL_ASSETS_DIR) / "Levels";
+        const fs::path l6_path = levels_dir / "Level6.MESHWORLD";
+        const fs::path l10_path = levels_dir / "Level10.MESHWORLD";
+        if (fs::exists(l6_path) && fs::exists(l10_path)) {
+            const auto l6_res = hb::core::MeshWorldLoader::load_from_file(l6_path.string());
+            const auto l10_res = hb::core::MeshWorldLoader::load_from_file(l10_path.string());
+            EXPECT_TRUE(l6_res.ok && l10_res.ok);
+            if (!l6_res.ok || !l10_res.ok) return;
+
+            hb::game::DynamicWorld dw10;
+            dw10.build_from_meshworld(l10_res.world, "Level10");
+            EXPECT_TRUE(dw10.count_kind(hb::game::DynamicEntityKind::PipeBall) == 0);
+
+            hb::physics::CollisionWorld cw6;
+            cw6.build_from_meshworld(l6_res.world);
+            hb::game::DynamicWorld dw6;
+            dw6.build_from_meshworld(l6_res.world, "Level6");
+            EXPECT_TRUE(dw6.count_kind(hb::game::DynamicEntityKind::PipeBall) == 3);
+
+            std::vector<size_t> pb_idx;
+            for (size_t i = 0; i < dw6.size(); ++i) {
+                if (dw6.entities()[i].kind == hb::game::DynamicEntityKind::PipeBall) {
+                    pb_idx.push_back(i);
+                }
+            }
+            EXPECT_TRUE(pb_idx.size() == 3);
+
+            hb::physics::BallState ball;
+            hb::physics::BallPhysics::reset(ball, {9999.0f, 9999.0f, 9999.0f});
+            int32_t bonus = 0;
+            float max_y[3] = {-1e9f, -1e9f, -1e9f};
+            for (int t = 0; t < 360; ++t) {
+                dw6.step_kinematics_pre_physics();
+                dw6.step_interactions_post_physics(ball, cw6, bonus, nullptr);
+                for (size_t k = 0; k < 3; ++k) {
+                    const auto& pe = dw6.entities()[pb_idx[k]];
+                    EXPECT_TRUE(is_finite_vec3(pe.position) && is_finite_vec3(pe.velocity));
+                    max_y[k] = std::max(max_y[k], pe.position.y);
+                }
+            }
+            for (size_t k = 0; k < 3; ++k) {
+                const auto& pe = dw6.entities()[pb_idx[k]];
+                // Emerged well above white pipe rim top (Y = -2072.23) and landed cleanly on Y = -2154.65 arena
+                EXPECT_TRUE(max_y[k] > -2072.23f);
+                EXPECT_TRUE(pe.sub_state == 3 && pe.flag_up);
+                EXPECT_TRUE(std::abs(pe.position.y - (-2130.65f)) < 20.0f);
+                EXPECT_TRUE(std::abs(quat_norm(pe.roll_quat) - 1.0f) < 1e-3f);
+                EXPECT_TRUE(std::abs(pe.roll_quat.w - 1.0f) > 1e-3f);
+            }
+            for (size_t a = 0; a < 3; ++a) {
+                for (size_t b = a + 1; b < 3; ++b) {
+                    const float d = (dw6.entities()[pb_idx[a]].position -
+                                     dw6.entities()[pb_idx[b]].position).length();
+                    EXPECT_TRUE(d >= 46.0f);
+                }
+            }
+        }
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -9022,6 +9237,7 @@ int main() {
     test_race15_cpa_curved_track_adhesion_and_dropoff();
     test_eightball_respawn_protection_smooth_roll_and_rail_safety();
     test_race15_looper_and_rotator_speed_tuning();
+    test_race9_three_pipe_chrome_balls_launch_respawn_and_grace();
 
     if (g_failures > 0) {
         std::cerr << "test_entities_m3b FAILED with " << g_failures << " failure(s).\n";

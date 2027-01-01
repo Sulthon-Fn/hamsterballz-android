@@ -549,6 +549,16 @@ int main(int argc, char** argv) {
         const std::string dir_key = to_lower_str(rp.parent_path().string());
         const std::string file_name = rp.filename().string();
         std::string full_path;
+        if (to_lower_str(rel_path) == "procedural/chromeball") {
+            std::string uerr;
+            const hb::core::MeshModel chrome_model = hb::render::build_race9_chrome_ball_model();
+            if (!renderer.upload_mesh_model(chrome_model, model, uerr)) {
+                log_warn("Could not upload procedural chrome ball: " + uerr);
+            }
+            auto [ins_it, ok] = dynamic_model_cache.emplace(rel_path, std::move(model));
+            (void)ok;
+            return ins_it->second.valid() ? &ins_it->second : nullptr;
+        }
         if (dir_key == "meshes" && !opts.meshes_dir.empty()) {
             full_path = resolve_file_ci(opts.meshes_dir, file_name);
         } else if (dir_key == "levels" && !opts.levels_dir.empty()) {

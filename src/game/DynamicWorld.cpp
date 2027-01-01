@@ -960,6 +960,26 @@ void DynamicWorld::reset_ball_interactions() {
                 e.prev_world_rot = e.roll_quat;
                 e.world_rot = e.roll_quat;
                 break;
+            case DynamicEntityKind::PipeBall:
+                e.sub_state = 0;
+                e.state_ticks = 0;
+                e.cooldown_ticks = 0;
+                e.flag_up = false;
+                e.ai_respawn_ticks = e.action_ticks;
+                e.position = {e.home_pos.x, e.home_pos.y + 8.0f, e.home_pos.z};
+                e.prev_position = e.position;
+                e.velocity = {};
+                e.ai_steer_dir = e.aux_dir;
+                e.ground_normal = {0.0f, 1.0f, 0.0f};
+                e.ai_fall_vel_y = 0.0f;
+                e.ai_alpha = 0.0f;
+                e.prev_ai_alpha = 0.0f;
+                e.roll_quat = hb::math::Quat::identity();
+                e.prev_world_rot = e.roll_quat;
+                e.world_rot = e.roll_quat;
+                e.phase = e.initial_phase;
+                e.prev_phase = e.initial_phase;
+                break;
             case DynamicEntityKind::Mace:
                 e.phase = e.initial_phase;
                 e.prev_phase = e.initial_phase;
@@ -1580,6 +1600,52 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
             e.state_ticks = 0;
             e.cooldown_ticks = 0;
             e.flag_up = false; // true once grounded after launch
+        } else if (starts_with(match_name, "LAUNCH") && match_name.size() >= 7 &&
+                   std::isdigit(static_cast<unsigned char>(match_name[6])) != 0) {
+            // Race 9 (Level6 / Odd Race): LAUNCH01..03 vertical-pipe chrome ball spawners
+            // (explicitly ignores Race 14 LAUNCHPOINT).
+            int32_t pipe_idx = 0;
+            size_t d_end = 6;
+            while (d_end < match_name.size() &&
+                   std::isdigit(static_cast<unsigned char>(match_name[d_end])) != 0) {
+                ++d_end;
+            }
+            const int32_t parsed_num = std::atoi(match_name.substr(6, d_end - 6).c_str());
+            if (parsed_num >= 1) {
+                pipe_idx = parsed_num - 1;
+            } else {
+                for (const auto& prev_e : initial_entities_) {
+                    if (prev_e.kind == DynamicEntityKind::PipeBall) {
+                        ++pipe_idx;
+                    }
+                }
+            }
+            e.kind = DynamicEntityKind::PipeBall;
+            e.primary_asset = "Procedural/ChromeBall";
+            e.radius = kPipeBallRadius;
+            e.scale = e.radius / kBadBallMeshBaseRadius;
+            e.base_rot_rad = {0.0f, 0.0f, 0.0f};
+            e.home_pos = hb::math::Vec3(rp.position);
+            e.position = {e.home_pos.x, e.home_pos.y + 8.0f, e.home_pos.z};
+            e.prev_position = e.position;
+            e.roll_quat = hb::math::Quat::identity();
+            e.world_rot = e.roll_quat;
+            e.prev_world_rot = e.roll_quat;
+            e.ground_normal = {0.0f, 1.0f, 0.0f};
+            e.ai_steer_dir = {1.0f, 0.0f, 0.0f};
+            e.aux_dir = {1.0f, 0.0f, 0.0f};
+            e.ai_fall_vel_y = 0.0f;
+            e.action_ticks = 25 + pipe_idx * kPipeBallInitialStaggerTicks;
+            e.ai_respawn_ticks = e.action_ticks;
+            e.initial_phase = static_cast<float>(pipe_idx) * (2.0f * hb::math::kPi / 3.0f);
+            e.phase = e.initial_phase;
+            e.prev_phase = e.initial_phase;
+            e.ai_alpha = 0.0f;
+            e.prev_ai_alpha = 0.0f;
+            e.sub_state = 0;   // 0=WAITING_IN_PIPE, 1=RISING_IN_PIPE, 2=ARCING_OUT, 3=ACTIVE_ON_DECK
+            e.state_ticks = 0;
+            e.cooldown_ticks = 0;
+            e.flag_up = false;
         } else if (starts_with(match_name, "MOUSETRAP")) {
             e.kind = DynamicEntityKind::MouseTrap;
             e.primary_asset = "Levels/MouseTrap.MESHWORLD";
@@ -2288,13 +2354,37 @@ void DynamicWorld::build_from_meshworld(const hb::core::MeshWorld& world,
         vanishing_segments_ = initial_vanishing_segments_;
     }
 
+    // Aim Race 9 (Level6) pipe-launched chrome balls from LAUNCH01..03 toward CHROMESHADOW arena center.
+    const auto chrome_shadow_opt = find_ref_by_upper("CHROMESHADOW");
+    for (auto& e : initial_entities_) {
+        if (e.kind == DynamicEntityKind::PipeBall) {
+            if (chrome_shadow_opt.has_value()) {
+                e.aux_pos = *chrome_shadow_opt;
+                const hb::math::Vec3 d{
+                    chrome_shadow_opt->x - e.home_pos.x,
+                    0.0f,
+                    chrome_shadow_opt->z - e.home_pos.z,
+                };
+                e.aux_dir = (d.length_sq() > 1e-4f)
+                    ? d.normalized({1.0f, 0.0f, 0.0f})
+                    : hb::math::Vec3{1.0f, 0.0f, 0.0f};
+            } else {
+                e.aux_dir = {1.0f, 0.0f, 0.0f};
+                e.aux_pos = e.home_pos + e.aux_dir * 200.0f;
+            }
+            e.ai_steer_dir = e.aux_dir;
+        }
+    }
+
     entities_ = initial_entities_;
     reset_pokey_scheduler();
     reset_bridge_scheduler();
 }
 
 void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
-    if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
+    if (e.kind == DynamicEntityKind::BadBall ||
+        e.kind == DynamicEntityKind::FollowBall ||
+        e.kind == DynamicEntityKind::PipeBall) {
         e.prev_position = e.position;
         e.prev_scale = e.scale;
         e.prev_world_rot = e.roll_quat;
@@ -2994,6 +3084,7 @@ void DynamicWorld::step_kinematic_only(DynamicEntity& e) {
             break;
         case DynamicEntityKind::BadBall:
         case DynamicEntityKind::FollowBall:
+        case DynamicEntityKind::PipeBall:
         case DynamicEntityKind::TimeButton:
         case DynamicEntityKind::DFloor:
         case DynamicEntityKind::SkyPillar:
@@ -3066,7 +3157,9 @@ void DynamicWorld::step_kinematics_pre_physics() {
         if (!e.active) {
             continue;
         }
-        if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
+        if (e.kind == DynamicEntityKind::BadBall ||
+            e.kind == DynamicEntityKind::FollowBall ||
+            e.kind == DynamicEntityKind::PipeBall) {
             e.prev_position = e.position;
             e.prev_scale = e.scale;
             advance_visual_recoil(e);
@@ -3961,6 +4054,316 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
             continue;
         }
 
+        if (e.kind == DynamicEntityKind::PipeBall) {
+            const bool player_protected = ball.needs_respawn || ball.has_ai_respawn_protection();
+            const bool ai_can_hit_player = ball_interactable && !player_protected;
+            const float safe_standoff =
+                std::max(kAiRespawnSafeStandoffMin, (e.radius + ball.radius) * kAiRespawnSafeStandoffMult);
+
+            // State 0: waiting hidden inside vertical pipe before emerging
+            if (e.sub_state == 0) {
+                e.ai_alpha = 0.0f;
+                e.prev_ai_alpha = 0.0f;
+                if (e.ai_respawn_ticks > 0) {
+                    --e.ai_respawn_ticks;
+                }
+                if (e.ai_respawn_ticks <= 0) {
+                    e.position = {e.home_pos.x, e.home_pos.y + 8.0f, e.home_pos.z};
+                    e.prev_position = e.position;
+                    e.roll_quat = hb::math::Quat::identity();
+                    e.prev_world_rot = e.roll_quat;
+                    e.world_rot = e.roll_quat;
+                    e.ground_normal = {0.0f, 1.0f, 0.0f};
+                    e.ai_alpha = 0.0f;
+                    e.prev_ai_alpha = 0.0f;
+                    e.velocity = {0.0f, kPipeBallRiseSpeed, 0.0f};
+                    e.ai_fall_vel_y = kPipeBallRiseSpeed;
+                    e.ai_steer_dir = e.aux_dir;
+                    e.sub_state = 1;
+                    e.state_ticks = 0;
+                    e.flag_up = false;
+                    if ((ball.position - e.home_pos).length() <= 1400.0f) {
+                        push_event(out_events, GameEvent::Kind::PipePopOut, "", 0, e.home_pos, "Popout");
+                    }
+                }
+                continue;
+            }
+
+            ++e.state_ticks;
+
+            // State 1: smooth vertical emergence through pipe throat (no snag against inner cylinder)
+            if (e.sub_state == 1) {
+                e.position.x = e.home_pos.x;
+                e.position.z = e.home_pos.z;
+                e.position.y += kPipeBallRiseSpeed;
+                e.velocity = {0.0f, kPipeBallRiseSpeed, 0.0f};
+                e.ai_alpha = std::min(1.0f, e.ai_alpha + 0.12f);
+                const hb::math::Vec3 spin_axis =
+                    hb::math::Vec3{0.0f, 1.0f, 0.0f}.cross(e.aux_dir).normalized({1.0f, 0.0f, 0.0f});
+                e.roll_quat = (hb::math::Quat::from_axis_angle(spin_axis, 0.08f) * e.roll_quat).normalized();
+                e.world_rot = e.roll_quat;
+                if (e.position.y >= e.home_pos.y + kPipeBallLipClearanceY) {
+                    e.position.y = e.home_pos.y + kPipeBallLipClearanceY;
+                    e.velocity = {
+                        e.aux_dir.x * kPipeBallLaunchHorizSpeed,
+                        0.0f,
+                        e.aux_dir.z * kPipeBallLaunchHorizSpeed,
+                    };
+                    e.ai_fall_vel_y = kPipeBallLaunchUpSpeed;
+                    e.sub_state = 2;
+                    e.state_ticks = 0;
+                }
+                continue;
+            }
+
+            // State 2: parabolic launch arc over the white pipe lip down onto the arena floor
+            if (e.sub_state == 2) {
+                e.ai_alpha = 1.0f;
+                e.ai_fall_vel_y -= kPipeBallGravity;
+                e.velocity.x *= 0.996f;
+                e.velocity.z *= 0.996f;
+                const float dist_home_xz = std::hypot(
+                    e.position.x - e.home_pos.x, e.position.z - e.home_pos.z);
+                if (!world.solid_triangles().empty() && dist_home_xz > 46.0f) {
+                    sweep_ai_ball_horizontal(world, e.position, e.velocity, e.radius, 0.55f);
+                } else {
+                    e.position.x += e.velocity.x;
+                    e.position.z += e.velocity.z;
+                }
+                e.position.y += e.ai_fall_vel_y;
+
+                if (!world.solid_triangles().empty()) {
+                    const hb::math::Vec3 ray_origin{
+                        e.position.x, e.position.y + e.radius * 0.5f, e.position.z};
+                    const float ray_len = e.radius * 1.8f + std::max(0.0f, -e.ai_fall_vel_y) + 8.0f;
+                    const auto floor_hit = world.raycast(ray_origin, {0.0f, -1.0f, 0.0f}, ray_len, false);
+                    const float post_dist_home_xz = std::hypot(
+                        e.position.x - e.home_pos.x, e.position.z - e.home_pos.z);
+                    const bool is_pipe_rim =
+                        floor_hit.has_value() &&
+                        floor_hit->point.y > e.home_pos.y + 35.0f &&
+                        post_dist_home_xz < 48.0f;
+                    if (floor_hit.has_value() && !is_pipe_rim &&
+                        floor_hit->normal.y > 0.35f &&
+                        e.ai_fall_vel_y <= 0.5f &&
+                        e.position.y <= floor_hit->point.y + e.radius + 1.5f) {
+                        e.position.y = floor_hit->point.y + e.radius;
+                        e.ground_normal = floor_hit->normal.normalized({0.0f, 1.0f, 0.0f});
+                        if (-e.ai_fall_vel_y > 2.2f) {
+                            e.ai_fall_vel_y = -e.ai_fall_vel_y * 0.38f;
+                            e.flag_up = false;
+                            if ((ball.position - e.position).length() <= 1400.0f) {
+                                push_event(out_events, GameEvent::Kind::FloorLand, "", 0, e.position, "PipeBump1");
+                            }
+                        } else {
+                            e.ai_fall_vel_y = 0.0f;
+                            e.flag_up = true;
+                            e.sub_state = 3;
+                            e.state_ticks = 0;
+                        }
+                    }
+                } else {
+                    const float floor_y = e.aux_pos.y;
+                    if (e.ai_fall_vel_y <= 0.0f && e.position.y <= floor_y + e.radius) {
+                        e.position.y = floor_y + e.radius;
+                        if (-e.ai_fall_vel_y > 2.2f) {
+                            e.ai_fall_vel_y = -e.ai_fall_vel_y * 0.38f;
+                        } else {
+                            e.ai_fall_vel_y = 0.0f;
+                            e.flag_up = true;
+                            e.sub_state = 3;
+                            e.state_ticks = 0;
+                        }
+                    }
+                }
+
+                if (e.position.y < e.home_pos.y - kPipeBallFallDespawnDepth || e.state_ticks > 260) {
+                    e.sub_state = 0;
+                    e.state_ticks = 0;
+                    e.ai_respawn_ticks = kPipeBallRespawnDelayTicks;
+                    e.ai_alpha = 0.0f;
+                    e.prev_ai_alpha = 0.0f;
+                    e.velocity = {};
+                    e.ai_fall_vel_y = 0.0f;
+                    continue;
+                }
+                apply_ai_ball_roll_from_delta(e);
+            } else {
+                // State 3: active chrome ball rolling/intercepting on arena deck
+                e.ai_alpha = 1.0f;
+                hb::math::Vec3 to_ball{ball.position.x - e.position.x, 0.0f,
+                                       ball.position.z - e.position.z};
+                const float dist_ball = to_ball.length();
+                const float player_arena_dist = std::hypot(
+                    ball.position.x - e.aux_pos.x, ball.position.z - e.aux_pos.z);
+
+                hb::math::Vec3 raw_desired_dir{};
+                float accel_gain = 0.0f;
+                if (player_protected && dist_ball < safe_standoff) {
+                    raw_desired_dir = (dist_ball > 1e-3f)
+                        ? (-to_ball * (1.0f / dist_ball))
+                        : -e.aux_dir;
+                    accel_gain = kPipeBallRetreatAccel;
+                } else if (ai_can_hit_player &&
+                           std::abs(ball.position.y - e.position.y) < 180.0f &&
+                           player_arena_dist < 480.0f &&
+                           dist_ball > 1e-3f) {
+                    raw_desired_dir = to_ball * (1.0f / dist_ball);
+                    accel_gain = kPipeBallAccel;
+                } else {
+                    const hb::math::Vec3 patrol_target{
+                        e.aux_pos.x + std::cos(e.phase * 0.75f) * 145.0f,
+                        e.position.y,
+                        e.aux_pos.z + std::sin(e.phase * 0.75f) * 145.0f,
+                    };
+                    hb::math::Vec3 to_patrol{patrol_target.x - e.position.x, 0.0f,
+                                             patrol_target.z - e.position.z};
+                    const float dist_patrol = to_patrol.length();
+                    if (dist_patrol > 8.0f) {
+                        raw_desired_dir = to_patrol * (1.0f / dist_patrol);
+                        accel_gain = kPipeBallAccel * 0.72f;
+                    }
+                }
+
+                // Soft edge lookahead so idle patrol stays on the checkerboard arena
+                if (!world.solid_triangles().empty() && raw_desired_dir.length_sq() > 1e-4f) {
+                    const float ref_floor_y = e.position.y - e.radius;
+                    const float look_d = e.radius * 1.25f + std::hypot(e.velocity.x, e.velocity.z) * 5.0f;
+                    if (!has_safe_floor_at(world, e.position.x + raw_desired_dir.x * look_d,
+                                           ref_floor_y, e.position.z + raw_desired_dir.z * look_d,
+                                           e.radius)) {
+                        constexpr float kAvoidAngles[4] = {
+                            60.0f * hb::math::kDegToRad,
+                            -60.0f * hb::math::kDegToRad,
+                            110.0f * hb::math::kDegToRad,
+                            -110.0f * hb::math::kDegToRad,
+                        };
+                        hb::math::Vec3 best_dir{};
+                        for (float ang : kAvoidAngles) {
+                            const hb::math::Vec3 cand = rotate_xz(raw_desired_dir, ang);
+                            if (has_safe_floor_at(world, e.position.x + cand.x * look_d,
+                                                  ref_floor_y, e.position.z + cand.z * look_d,
+                                                  e.radius)) {
+                                best_dir = cand;
+                                break;
+                            }
+                        }
+                        if (best_dir.length_sq() > 1e-4f) {
+                            raw_desired_dir = best_dir;
+                        } else {
+                            hb::math::Vec3 to_arena{e.aux_pos.x - e.position.x, 0.0f,
+                                                    e.aux_pos.z - e.position.z};
+                            if (to_arena.length_sq() > 1e-4f) {
+                                raw_desired_dir = to_arena.normalized();
+                            } else {
+                                raw_desired_dir = {};
+                                accel_gain = 0.0f;
+                            }
+                        }
+                    }
+                }
+
+                const float steer_alpha = 1.0f - std::exp(-kPipeBallTurnDampRate * kDt);
+                e.ai_steer_dir.x += (raw_desired_dir.x - e.ai_steer_dir.x) * steer_alpha;
+                e.ai_steer_dir.z += (raw_desired_dir.z - e.ai_steer_dir.z) * steer_alpha;
+                e.ai_steer_dir.y = 0.0f;
+                if (accel_gain > 0.0f) {
+                    e.velocity.x += e.ai_steer_dir.x * accel_gain;
+                    e.velocity.z += e.ai_steer_dir.z * accel_gain;
+                }
+                e.velocity.x *= kPipeBallRollingDrag;
+                e.velocity.z *= kPipeBallRollingDrag;
+                e.velocity.y = 0.0f;
+                const float hspd = std::hypot(e.velocity.x, e.velocity.z);
+                if (hspd > kPipeBallMaxSpeed && hspd > 1e-4f) {
+                    const float soft_spd = std::max(kPipeBallMaxSpeed, hspd * 0.90f);
+                    const float sc = soft_spd / hspd;
+                    e.velocity.x *= sc;
+                    e.velocity.z *= sc;
+                }
+                clamp_vec_finite(e.velocity, 5.2f);
+
+                if (!world.solid_triangles().empty()) {
+                    sweep_ai_ball_horizontal(world, e.position, e.velocity, e.radius, 0.55f);
+                    const hb::math::Vec3 ray_origin{
+                        e.position.x, e.position.y + e.radius * 0.6f, e.position.z};
+                    const float ray_len = e.radius * 2.5f + std::max(0.0f, -e.ai_fall_vel_y);
+                    const auto floor_hit = world.raycast(ray_origin, {0.0f, -1.0f, 0.0f}, ray_len, false);
+                    if (floor_hit.has_value() && floor_hit->normal.y > 0.35f &&
+                        e.position.y <= floor_hit->point.y + e.radius + 10.0f) {
+                        e.position.y = floor_hit->point.y + e.radius;
+                        e.ai_fall_vel_y = 0.0f;
+                        e.ground_normal = floor_hit->normal.normalized({0.0f, 1.0f, 0.0f});
+                        e.flag_up = true;
+                        e.velocity.x += floor_hit->normal.x * kPipeBallGravity;
+                        e.velocity.z += floor_hit->normal.z * kPipeBallGravity;
+                    } else {
+                        e.ai_fall_vel_y -= kPipeBallGravity;
+                        e.position.y += e.ai_fall_vel_y;
+                        e.flag_up = false;
+                        if (e.position.y < e.home_pos.y - kPipeBallFallDespawnDepth) {
+                            e.sub_state = 0;
+                            e.state_ticks = 0;
+                            e.ai_respawn_ticks = kPipeBallRespawnDelayTicks;
+                            e.ai_alpha = 0.0f;
+                            e.prev_ai_alpha = 0.0f;
+                            e.velocity = {};
+                            e.ai_fall_vel_y = 0.0f;
+                            continue;
+                        }
+                    }
+                } else {
+                    e.position += e.velocity;
+                    e.position.y = e.aux_pos.y + e.radius;
+                    e.flag_up = true;
+                }
+
+                apply_ai_ball_roll_from_delta(e);
+            }
+
+            // Player bump interaction (respects respawn grace protection & LGP lock)
+            if (ai_can_hit_player && (e.sub_state == 2 || e.sub_state == 3) && e.ai_alpha >= 0.85f) {
+                const hb::math::Vec3 delta = ball.position - e.position;
+                const float min_dist = ball.radius + e.radius;
+                const float dist_sq = delta.length_sq();
+                if (dist_sq < min_dist * min_dist) {
+                    const float dist = std::sqrt(std::max(dist_sq, 1e-6f));
+                    const hb::math::Vec3 n =
+                        (dist > 1e-3f) ? (delta * (1.0f / dist)) : hb::math::Vec3{1.0f, 0.0f, 0.0f};
+                    const float overlap = min_dist - dist;
+                    ball.position += n * (overlap * 0.60f);
+                    if (!world.solid_triangles().empty()) {
+                        hb::math::Vec3 sep_vel{-n.x * (overlap * 0.40f), 0.0f, -n.z * (overlap * 0.40f)};
+                        sweep_ai_ball_horizontal(world, e.position, sep_vel, e.radius, 0.0f);
+                    } else {
+                        e.position -= n * (overlap * 0.40f);
+                    }
+
+                    const hb::math::Vec3 rel_vel = ball.velocity - e.velocity;
+                    const float vn = rel_vel.dot(n);
+                    if (vn < 0.0f) {
+                        const float impulse = -1.85f * vn;
+                        ball.velocity += n * (impulse * 0.65f);
+                        e.velocity -= n * (impulse * 0.35f);
+                    }
+                    const float post_vn = ball.velocity.dot(n);
+                    if (post_vn < 1.65f) {
+                        ball.velocity += n * (1.65f - post_vn);
+                    }
+                    clamp_vec_finite(ball.velocity, hb::physics::BallState::kDefaultMaxSpeed * 2.4f);
+                    clamp_vec_finite(e.velocity, 5.2f);
+                    ball.ai_bump_lgp_lock_ticks = hb::physics::BallState::kAiBumpLgpLockTicks;
+
+                    if (e.cooldown_ticks == 0) {
+                        e.cooldown_ticks = 20;
+                        trigger_visual_recoil(e);
+                        push_event(out_events, GameEvent::Kind::BumperHit, "", 0, e.position, "Clink");
+                    }
+                }
+            }
+            continue;
+        }
+
         if (!ball_interactable) {
             if (e.kind == DynamicEntityKind::SpeedCylinder && e.sub_state != 0) {
                 e.sub_state = 0;
@@ -4776,6 +5179,50 @@ void DynamicWorld::step_interactions_post_physics(hb::physics::BallState& ball,
             ball.velocity = {};
         }
     }
+
+    // Pairwise elastic collision between active Race 9 PipeBall chrome spheres (never stack/overlap).
+    for (size_t i = 0; i < entities_.size(); ++i) {
+        auto& a = entities_[i];
+        if (!a.active || a.kind != DynamicEntityKind::PipeBall || (a.sub_state != 2 && a.sub_state != 3)) {
+            continue;
+        }
+        for (size_t j = i + 1; j < entities_.size(); ++j) {
+            auto& b = entities_[j];
+            if (!b.active || b.kind != DynamicEntityKind::PipeBall || (b.sub_state != 2 && b.sub_state != 3)) {
+                continue;
+            }
+            const hb::math::Vec3 delta = b.position - a.position;
+            const float min_d = a.radius + b.radius;
+            const float d2 = delta.length_sq();
+            if (d2 >= min_d * min_d) {
+                continue;
+            }
+            const float d = std::sqrt(std::max(d2, 1e-6f));
+            const hb::math::Vec3 n =
+                (d > 1e-3f) ? (delta * (1.0f / d)) : hb::math::Vec3{1.0f, 0.0f, 0.0f};
+            const float overlap = (min_d - d) * 0.5f;
+            if (!world.solid_triangles().empty()) {
+                hb::math::Vec3 sep_a{-n.x * overlap, 0.0f, -n.z * overlap};
+                hb::math::Vec3 sep_b{n.x * overlap, 0.0f, n.z * overlap};
+                sweep_ai_ball_horizontal(world, a.position, sep_a, a.radius, 0.0f);
+                sweep_ai_ball_horizontal(world, b.position, sep_b, b.radius, 0.0f);
+            } else {
+                a.position.x -= n.x * overlap;
+                a.position.z -= n.z * overlap;
+                b.position.x += n.x * overlap;
+                b.position.z += n.z * overlap;
+            }
+            const float vn = (b.velocity.x - a.velocity.x) * n.x +
+                             (b.velocity.z - a.velocity.z) * n.z;
+            if (vn < 0.0f) {
+                const float jimp = -0.92f * vn;
+                a.velocity.x -= n.x * jimp;
+                a.velocity.z -= n.z * jimp;
+                b.velocity.x += n.x * jimp;
+                b.velocity.z += n.z * jimp;
+            }
+        }
+    }
 }
 
 void DynamicWorld::collect_render_items(float interp_alpha,
@@ -4816,6 +5263,9 @@ void DynamicWorld::collect_render_items(float interp_alpha,
         if (e.kind == DynamicEntityKind::FollowBall && (e.sub_state == 0 || e.sub_state >= 3)) {
             continue;
         }
+        if (e.kind == DynamicEntityKind::PipeBall && e.sub_state == 0) {
+            continue;
+        }
 
         const hb::math::Vec3 pos = hb::math::Vec3::lerp(e.prev_position, e.position, t);
         const float interp_phase = e.prev_phase + (e.phase - e.prev_phase) * t;
@@ -4828,10 +5278,13 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                                            ? hb::math::Mat4::from_quat(entity_base_rotation_quat(e))
                                            : base_rotation_matrix(e.base_rot_rad));
 
-        if (e.kind == DynamicEntityKind::BadBall || e.kind == DynamicEntityKind::FollowBall) {
+        if (e.kind == DynamicEntityKind::BadBall ||
+            e.kind == DynamicEntityKind::FollowBall ||
+            e.kind == DynamicEntityKind::PipeBall) {
             const hb::math::Quat ball_rot = hb::math::Quat::slerp(e.prev_world_rot, e.roll_quat, t);
             const float vis_alpha = std::clamp(
                 e.prev_ai_alpha + (e.ai_alpha - e.prev_ai_alpha) * t, 0.0f, 1.0f);
+            const bool is_chrome = (e.kind == DynamicEntityKind::PipeBall);
             out_items.push_back(DynamicRenderItem{
                 e.primary_asset,
                 hb::math::Mat4::translate(pos) *
@@ -4843,8 +5296,8 @@ void DynamicWorld::collect_render_items(float interp_alpha,
                 false,
                 {},
                 {0.0f, 0.0f, 0.0f, 0.0f},
-                kEightBallSpecIntensity,
-                kEightBallSpecPower,
+                is_chrome ? kChromeBallSpecIntensity : kEightBallSpecIntensity,
+                is_chrome ? kChromeBallSpecPower : kEightBallSpecPower,
             });
             continue;
         }
@@ -5012,6 +5465,11 @@ void DynamicWorld::collect_ai_ball_poses(float interp_alpha,
             }
         } else if (e.kind == DynamicEntityKind::FollowBall) {
             if (e.sub_state == 0 || e.sub_state >= 3) {
+                continue;
+            }
+        } else if (e.kind == DynamicEntityKind::PipeBall) {
+            if (!(e.sub_state >= 2 ||
+                  (e.sub_state == 1 && e.position.y > e.home_pos.y + 60.0f))) {
                 continue;
             }
         } else {

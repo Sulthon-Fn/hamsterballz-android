@@ -895,6 +895,37 @@ void test_character_interpolation_kinematics_and_camera() {
     }
 }
 
+void test_race9_chrome_ball_mesh() {
+    const auto model = hb::render::build_race9_chrome_ball_model();
+    expect_true(model.objects.size() == 2,
+                "Race 9 chrome ball mesh has 2 sub-objects (gold shell + silver band)");
+    expect_true(model.total_triangle_count > 300,
+                "Race 9 chrome ball mesh is smoothly tessellated");
+
+    for (const auto& obj : model.objects) {
+        expect_true(obj.material.power >= 64.0f,
+                    "Race 9 chrome ball sub-object has glossy specular exponent");
+        for (const auto& v : obj.vertices) {
+            const float r = std::sqrt(v.x * v.x + v.y * v.y + v.z * v.z);
+            const float nl = std::sqrt(v.nx * v.nx + v.ny * v.ny + v.nz * v.nz);
+            expect_near(r, 25.0f, 0.05f, "Chrome ball vertex lies on radius=25 sphere");
+            expect_near(nl, 1.0f, 1e-3f, "Chrome ball vertex normal is unit-length");
+        }
+        for (size_t i = 0; i + 2 < obj.indices.size(); i += 3) {
+            const auto& a = obj.vertices[obj.indices[i]];
+            const auto& b = obj.vertices[obj.indices[i + 1]];
+            const auto& c = obj.vertices[obj.indices[i + 2]];
+            const hb::math::Vec3 va{a.x, a.y, a.z};
+            const hb::math::Vec3 vb{b.x, b.y, b.z};
+            const hb::math::Vec3 vc{c.x, c.y, c.z};
+            const hb::math::Vec3 centroid = (va + vb + vc) * (1.0f / 3.0f);
+            const hb::math::Vec3 face_n = (vb - va).cross(vc - va);
+            expect_true(face_n.dot(centroid) > 0.0f,
+                        "Chrome ball triangle winding faces outward (LH GL_CW)");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -906,6 +937,7 @@ int main() {
     test_hamster_and_ball_rolling_animation();
     test_race10_extruded_3d_sawblade();
     test_character_interpolation_kinematics_and_camera();
+    test_race9_chrome_ball_mesh();
 
     if (g_failures > 0) {
         std::cerr << "[FAIL] " << g_failures << " visual Stage 2 test(s) failed.\n";

@@ -59,6 +59,7 @@ enum class DynamicEntityKind : uint8_t {
     Pendulum,
     Looper,
     VacuumTube,
+    PipeBall,
 };
 
 /** Visual-only vanishing state machine for Race 7 yellow-bordered checkerboard segments. */
@@ -376,6 +377,23 @@ public:
     static constexpr float kAiRespawnSafeStandoffMult = 2.85f;
     static constexpr float kEightBallSpecIntensity = 0.92f;
     static constexpr float kEightBallSpecPower = 72.0f;
+    // Race 9 (Level6 / Odd Race): 3 vertical-pipe launching chrome balls (LAUNCH01..03)
+    static constexpr float kPipeBallRadius = 24.0f;
+    static constexpr float kPipeBallLipClearanceY = 92.0f;
+    static constexpr float kPipeBallRiseSpeed = 4.2f;
+    static constexpr float kPipeBallLaunchHorizSpeed = 2.65f;
+    static constexpr float kPipeBallLaunchUpSpeed = 2.35f;
+    static constexpr float kPipeBallGravity = 0.14f;
+    static constexpr float kPipeBallMaxSpeed = 3.45f;
+    static constexpr float kPipeBallAccel = 0.135f;
+    static constexpr float kPipeBallRetreatAccel = 0.165f;
+    static constexpr float kPipeBallRollingDrag = 0.962f;
+    static constexpr float kPipeBallTurnDampRate = 8.5f;
+    static constexpr float kPipeBallFallDespawnDepth = 380.0f;
+    static constexpr int32_t kPipeBallInitialStaggerTicks = 90;
+    static constexpr int32_t kPipeBallRespawnDelayTicks = 110;
+    static constexpr float kChromeBallSpecIntensity = 0.96f;
+    static constexpr float kChromeBallSpecPower = 80.0f;
     // Race 15 (LevelImpossible): Gear_ctor/CreateMechanicalObjects spin rates (deg/tick @ 100 Hz)
     static constexpr float kGearAngularSpeed = 1.0f * hb::math::kDegToRad;     // GEAR: 1.0 deg/tick
     static constexpr float kBigGearAngularSpeed = 0.5f * hb::math::kDegToRad;  // BIGGEAR (+0x10F4 = 0.5): 0.5 deg/tick

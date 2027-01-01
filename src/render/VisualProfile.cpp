@@ -989,4 +989,112 @@ hb::core::MeshModel build_race10_extruded_sawblade_model(const hb::core::MeshWor
     return model;
 }
 
+hb::core::MeshModel build_race9_chrome_ball_model() {
+    hb::core::MeshModel model;
+
+    constexpr int kLatSegs = 16;
+    constexpr int kLonSegs = 24;
+    constexpr float kRadius = 25.0f;
+
+    hb::core::MeshSubObject gold_obj;
+    gold_obj.name = "ChromeShellGold";
+    gold_obj.material.has_texture = false;
+    gold_obj.material.ambient = {0.72f, 0.50f, 0.14f, 1.0f};
+    gold_obj.material.diffuse = {0.96f, 0.72f, 0.24f, 1.0f};
+    gold_obj.material.specular = {1.00f, 0.94f, 0.72f, 1.0f};
+    gold_obj.material.emissive = {0.0f, 0.0f, 0.0f, 1.0f};
+    gold_obj.material.power = 72.0f;
+
+    hb::core::MeshSubObject band_obj;
+    band_obj.name = "ChromeBandSilver";
+    band_obj.material.has_texture = false;
+    band_obj.material.ambient = {0.68f, 0.72f, 0.78f, 1.0f};
+    band_obj.material.diffuse = {0.88f, 0.91f, 0.96f, 1.0f};
+    band_obj.material.specular = {1.00f, 1.00f, 1.00f, 1.0f};
+    band_obj.material.emissive = {0.0f, 0.0f, 0.0f, 1.0f};
+    band_obj.material.power = 84.0f;
+
+    auto sphere_pt = [&](int lat_i, int lon_i) -> hb::math::Vec3 {
+        const float v = static_cast<float>(lat_i) / static_cast<float>(kLatSegs);
+        const float u = static_cast<float>(lon_i) / static_cast<float>(kLonSegs);
+        const float phi = hb::math::kPi * v;         // 0 (+Y pole) .. pi (-Y pole)
+        const float theta = 2.0f * hb::math::kPi * u;
+        const float sp = std::sin(phi);
+        return {
+            kRadius * sp * std::cos(theta),
+            kRadius * std::cos(phi),
+            kRadius * sp * std::sin(theta),
+        };
+    };
+
+    // Enforce outward LH GL_CW winding: ((b - a) x (c - a)) . centroid > 0.
+    auto push_outward_tri = [&](hb::core::MeshSubObject& dst,
+                                const hb::math::Vec3& a_in,
+                                const hb::math::Vec3& b_in,
+                                const hb::math::Vec3& c_in) {
+        const hb::math::Vec3 e1 = b_in - a_in;
+        const hb::math::Vec3 e2 = c_in - a_in;
+        const hb::math::Vec3 cr = e1.cross(e2);
+        if (cr.length_sq() <= 1e-8f) {
+            return;
+        }
+        const hb::math::Vec3 centroid = (a_in + b_in + c_in) * (1.0f / 3.0f);
+        hb::math::Vec3 b = b_in;
+        hb::math::Vec3 c = c_in;
+        if (cr.dot(centroid) < 0.0f) {
+            std::swap(b, c);
+        }
+        const auto base = static_cast<uint32_t>(dst.vertices.size());
+        const hb::math::Vec3 pts[3] = {a_in, b, c};
+        for (const auto& p : pts) {
+            const hb::math::Vec3 n = p.normalized({0.0f, 1.0f, 0.0f});
+            hb::core::MeshVertex vert{};
+            vert.x = p.x;
+            vert.y = p.y;
+            vert.z = p.z;
+            vert.nx = n.x;
+            vert.ny = n.y;
+            vert.nz = n.z;
+            vert.u = 0.5f;
+            vert.v = 0.5f;
+            dst.vertices.push_back(vert);
+        }
+        dst.indices.push_back(base);
+        dst.indices.push_back(base + 1U);
+        dst.indices.push_back(base + 2U);
+        ++dst.triangle_count;
+    };
+
+    for (int lat = 0; lat < kLatSegs; ++lat) {
+        for (int lon = 0; lon < kLonSegs; ++lon) {
+            const bool is_band =
+                (lat == 7 || lat == 8 || lon == 0 || lon == 12 || lat == 0 || lat == kLatSegs - 1);
+            hb::core::MeshSubObject& dst = is_band ? band_obj : gold_obj;
+
+            const hb::math::Vec3 p00 = sphere_pt(lat, lon);
+            const hb::math::Vec3 p01 = sphere_pt(lat, lon + 1);
+            const hb::math::Vec3 p10 = sphere_pt(lat + 1, lon);
+            const hb::math::Vec3 p11 = sphere_pt(lat + 1, lon + 1);
+
+            if (lat > 0) {
+                push_outward_tri(dst, p00, p01, p11);
+            }
+            if (lat < kLatSegs - 1) {
+                push_outward_tri(dst, p00, p11, p10);
+            }
+        }
+    }
+
+    model.objects.push_back(std::move(gold_obj));
+    model.objects.push_back(std::move(band_obj));
+
+    for (const auto& obj : model.objects) {
+        model.total_vertex_count += obj.vertices.size();
+        model.total_triangle_count += obj.triangle_count;
+    }
+    model.computed_bounds = {{-kRadius, -kRadius, -kRadius}, {kRadius, kRadius, kRadius}};
+    model.file_bounds = model.computed_bounds;
+    return model;
+}
+
 }  // namespace hb::render
